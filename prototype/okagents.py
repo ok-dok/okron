@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""okagents — Agent Harness 注册表：注册 / 移除 / 列出 / 启动 worker。
+
+一个 harness 就是一份启动模板，占位符在触发时展开：
+    {{prompt}}        任务提示词
+    {{job}}           任务名
+    {{run_id}}        本次运行 ID
+    {{mcp_config}}    okdo 生成的 MCP 配置文件路径
+    {{gate_context}}  门控注入的上下文
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import subprocess
+import time
+from pathlib import Path
+
+import okcore
+from okcore import OKDO_HOME, append_log, ensure_dirs, read_json, write_json
+
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+PRESETS: dict[str, dict] = {
+    "claude": {"command": "claude", "args": ["-p", "{{prompt}}"], "prompt_mode": "argv",
+               "mcp_target": "claude", "description": "Claude Code headless (-p)"},
+    "codex": {"command": "codex", "args": ["exec", "{{prompt}}"], "prompt_mode": "argv",
+              "mcp_target": "codex", "description": "Codex CLI exec"},
+    "hermes": {"command": "hermes", "args": ["chat", "-q", "{{prompt}}"], "prompt_mode": "argv",
+               "mcp_target": "hermes", "description": "Hermes Agent one-shot"},
+    "echo": {"command": "/bin/cat", "args": [], "prompt_mode": "stdin",
+             "mcp_target": None, "description": "测试用：把提示词原样打印"},
+}
+
+
+def agent_path(name: str) -> Path:
+    return OKDO_HOME / "agents" / f"{name}.json"
+
+
+def load(name: str) -> dict:
+    data = read_json(agent_path(name))
+    if not data:
+        raise SystemExit(f"okdo: unknown agent {name!r} (okdo agent list)")
+    return data
+
+
+def load_all() -> list[dict]:
+    out = []
+    for path in sorted((OKDO_HOME / "agents").glob("*.json")):
+        data = read_json(path)
+        if data:
+            out.append(data)
+    return out
+
+
+def validate(spec: dict) -> dict:
+    name = str(spec.get("name") or "")
+    if not NAME_RE.match(name):
+        raise SystemExit(f"okdo: bad agent name {name!r} (lowercase letters, digits, - or _)")
+    command = str(spec.get("command") or "").strip()
+    if not command:
+        raise SystemExit("okdo: agent needs --command")
+    args = okcore.normalize_args(spec.get("args"))
+    mode = str(spec.get("prompt_mode") or "argv")
+    if mode not in ("argv", "stdin"):
+        raise SystemExit("okdo: --prompt-mode must be argv or stdin")
+    if mode == "argv" and not any("{{prompt}}" in a for a in args):
+        raise SystemExit("okdo: argv mode needs '{{prompt}}' somewhere in --args")
+    env = {}
+    for item in spec.get("env") or []:
+        if isinstance(item, dict):
+            env.update({str(k): str(v) for k, v in item.items()})
+        else:
+            k, _, v = str(item).partition("=")
+            if not k:
+                raise SystemExit(f"okdo: bad --env {item!r} (want K=V)")
+            env[k] = v
+    return {
+        "name": name, "command": command, "args": args, "prompt_mode": mode,
+        "env": env, "cwd": spec.get("cwd") or None,
+        "timeout_s": int(spec.get("timeout_s") or 1800),
+        "mcp_target": spec.get("mcp_target") or None,
+        "enabled": bool(spec.get("enabled", True)),
+        "description": spec.get("description") or "",
+    }
+
+
+def add(spec: dict) -> dict:
+    ensure_dirs()
+    spec = validate(spec)
+    write_json(agent_path(spec["name"]), spec)
+    append_log({"kind": "agent", "action": "add", "agent": spec["name"]})
+    return spec
+
+
+def remove(name: str) -> bool:
+    path = agent_path(name)
+    existed = path.exists()
+    path.unlink(missing_ok=True)
+    if existed:
+        append_log({"kind": "agent", "action": "remove", "agent": name})
+    return existed
+
+
+def expand(template: str, values: dict[str, str]) -> str:
+    out = template
+    for key, val in values.items():
+        out = out.replace("{{" + key + "}}", val)
+    return out
+
+
+def spawn(agent: dict, prompt: str, values: dict[str, str] | None = None,
+          timeout_s: int | None = None) -> dict:
+    """启动一个 worker，返回 {status, exit, ms, stdout, stderr, argv}。"""
+    ensure_dirs()
+    values = dict(values or {})
+    values.setdefault("prompt", prompt)
+    argv = [agent["command"]] + [expand(a, values) for a in agent.get("args", [])]
+    stdin_data = prompt if agent.get("prompt_mode") == "stdin" else None
+    env = dict(os.environ)
+    env.update({str(k): expand(str(v), values) for k, v in (agent.get("env") or {}).items()})
+    env.update({"OKDO_JOB": values.get("job", ""), "OKDO_RUN_ID": values.get("run_id", "")})
+    if values.get("mcp_config"):
+        env["OKDO_MCP_CONFIG"] = values["mcp_config"]
+
+    timeout = float(timeout_s or agent.get("timeout_s") or 1800)
+    started = time.monotonic()
+    try:
+        proc = subprocess.Popen(
+            argv, stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
+            cwd=agent.get("cwd") or None, env=env, start_new_session=True,
+        )
+    except OSError as exc:
+        return {"status": "error", "exit": -1, "ms": 0, "stdout": "", "stderr": str(exc), "argv": argv}
+
+    try:
+        out, err = proc.communicate(stdin_data, timeout=timeout)
+        status = "ok" if proc.returncode == 0 else "error"
+        rc = proc.returncode
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        out, err = proc.communicate()
+        status, rc = "timeout", 124
+
+    return {"status": status, "exit": rc, "ms": int((time.monotonic() - started) * 1000),
+            "stdout": (out or "")[-8000:], "stderr": (err or "")[-4000:], "argv": argv}
+
+
+def summary(spec: dict) -> str:
+    args = " ".join(spec.get("args", []))
+    return f"{spec['name']:16} {spec['command']} {args}"
+
+
+def load_preset(name: str) -> dict | None:
+    preset = PRESETS.get(name)
+    if not preset:
+        return None
+    return {"name": name, **preset}
+
+
+def as_json(spec: dict | list) -> str:
+    return json.dumps(spec, ensure_ascii=False, indent=1)

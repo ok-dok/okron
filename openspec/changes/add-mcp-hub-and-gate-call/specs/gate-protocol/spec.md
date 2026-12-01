@@ -1,0 +1,95 @@
+# Spec Delta
+
+## Purpose
+
+定义定时任务在唤起 Agent 之前必须通过的准入判定契约，使"没有活"的调度只付出一次本地脚本执行的成本，而不产生任何会话开销。
+
+## ADDED Requirements
+
+### Requirement: 判定结果以 stdout 最后一行为准
+
+门控脚本 MUST 通过 stdout **最后一行非空文本**输出一个 JSON 对象作为判定结果，字段至少包含 `decision`，取值为 `run` 或 `skip`。其余输出（日志、进度）可以自由写到前面的行或 stderr。
+
+#### Scenario: 跳过时输出 skip
+
+- **WHEN** 门控脚本判断没有待处理数据
+- **THEN** 最后一行输出 `{"v":1,"decision":"skip","reason":"inbox empty"}`
+- **AND** 宿主不创建 Agent 会话
+
+#### Scenario: 最后一行不是 JSON
+
+- **WHEN** 门控脚本崩溃或最后一行是普通文本
+- **THEN** 该输出不被当作判定，按失败策略处理
+- **AND** 审计日志记录 `parse_error`
+
+### Requirement: 判定对象支持可选的上下文与调度提示
+
+系统 MUST 接受判定对象中的可选字段：`context`（任意 JSON，作为任务提示词的补充材料）、`not_before`（epoch 秒，早于该时间不再复查）、`max_consecutive_skips`（本次覆盖跳过预算）、`reason`（人类可读原因）。
+
+#### Scenario: 携带上下文准入
+
+- **WHEN** 门控判定 `decision=run` 且 `context={"count":3,"ids":["a","b","c"]}`
+- **THEN** 上下文以固定格式追加到任务提示词
+- **AND** 上下文超过上限时按字符截断并注明截断
+
+### Requirement: 退出码只表示门控自身健康
+
+门控进程的退出码 MUST NOT 承载"跑/不跑"的语义，只能表示脚本是否正常完成。`0` 表示正常，非 `0` 表示门控故障；判定一律从 stdout 解析。
+
+#### Scenario: 两种退出码都能表达跳过
+
+- **WHEN** 脚本以 `0` 退出并输出 `skip`
+- **THEN** 判定为跳过
+- **AND** 脚本以 `10` 退出并输出 `skip` 时结果相同
+
+### Requirement: 支持三种宿主输出协议
+
+同一份门控逻辑 MUST 能以 `hermes`、`exit`、`json` 三种协议输出，供不同宿主消费：`hermes` 输出 `{"wakeAgent": false}` 表示跳过；`exit` 以退出码 `10` 且 stdout 为空表示跳过；`json` 原样输出判定对象。
+
+#### Scenario: 跨宿主复用
+
+- **WHEN** 同一门控以 `-p exit` 被调用且判定跳过
+- **THEN** 进程退出码为 `10` 且 stdout 为空
+- **AND** 以 `-p hermes` 调用时 stdout 为 `{"wakeAgent": false}`
+
+### Requirement: 失败策略必须显式可选
+
+门控超时、崩溃、输出不可解析时，系统 MUST 按 `on_error` 策略处理：`open`（视为有活，继续执行）为默认，适用于"问有没有活"；`closed`（视为无活，跳过并告警）适用于"问能不能安全执行"。
+
+#### Scenario: 门控崩溃时默认放行
+
+- **WHEN** 门控脚本因未捕获异常退出且 `on_error=open`
+- **THEN** 判定为 `run`，原因标记为门控故障
+- **AND** 审计日志记录 `crashed`
+
+#### Scenario: 安全场景失败即拒绝
+
+- **WHEN** 门控崩溃且 `on_error=closed`
+- **THEN** 判定为 `skip`，并记录失败原因
+- **AND** 连续失败达到预算时触发告警而不是静默
+
+### Requirement: 跳过预算防止"门控坏了却永远不跑"
+
+系统 MUST 维护每个门控的连续跳过计数；当计数达到 `max_consecutive_skips`（默认 6）时，下一次调度强制判定为 `run`，并在原因中注明是预算触发。
+
+#### Scenario: 连续跳过触发强制运行
+
+- **WHEN** 同一门控连续 6 次判定跳过
+- **THEN** 第 7 次判定为 `run`，原因包含预算说明
+- **AND** 计数在任一 `run` 后归零
+
+### Requirement: 水位线只在准入后推进
+
+门控状态（水位线、计数、最后准入时间）MUST 只在判定为 `run` 时推进，并向过去留出重叠窗口（默认 300 秒）；判定为 `skip` 时不得推进水位线。
+
+#### Scenario: 崩溃不丢窗口
+
+- **WHEN** 任务准入后 worker 执行失败
+- **THEN** 水位线不因失败回退，重叠窗口覆盖可能遗漏的数据
+- **AND** 下一次调度可以重复消费重叠窗口内的数据
+
+#### Scenario: 干跑不污染状态
+
+- **WHEN** 以 `check` 方式运行门控
+- **THEN** 不写状态、不写日志、不推进水位线
+- **AND** 输出与真实判定一致以便对比

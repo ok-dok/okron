@@ -1,0 +1,81 @@
+# Tasks
+
+## 1. 工程骨架
+
+- [ ] 1.1 创建 `pyproject.toml`（名称 `okdokit`、要求 Python ≥3.11、console script `okdo = okdokit.cli:main`），执行 `pip install -e .` 后 `okdo --version` 打印版本号
+- [ ] 1.2 建立 `src/okdokit/{__init__,core,gate,agents,mcp,jobs,cli}.py` 骨架并让 `python -c "import okdokit"` 通过
+- [ ] 1.3 配置 pytest（`tests/`、`OKDO_HOME` 指向临时目录的 fixture），`pytest -q` 在空测试集上退出码为 0
+- [ ] 1.4 把原型 `core/gate/agents/mcp/jobs` 迁入 `src/okdokit/`，保留函数名与行为，`okdo doctor` 输出与原型一致（人工比对路径与计数）
+
+## 2. GATE/1 协议
+
+- [ ] 2.1 写 `tests/test_gate_parse.py`：覆盖最后一行 JSON、前面有日志行、空输出、非 JSON 四种输入，先红后绿
+- [ ] 2.2 实现判定解析使 2.1 全绿，并在解析失败时返回 `parse_error` 而不是抛异常
+- [ ] 2.3 写 `tests/test_gate_protocols.py` 的三份 golden 输出（`hermes` / `exit` / `json`），实现后逐字节比对通过
+- [ ] 2.4 测试并实现失败策略：崩溃 + `open` 判 run、崩溃 + `closed` 判 skip，断言审计行含 `crashed`
+- [ ] 2.5 测试并实现跳过预算：连续 6 次跳过，第 7 次强制 run 且 reason 含预算说明；run 后计数归零
+- [ ] 2.6 测试并实现水位线：skip 不推进、run 推进并回退 300 秒重叠窗口；`check` 不写状态与日志
+- [ ] 2.7 在 README 增加一节门控协议说明（判定示例、三种协议、失败策略选择表），并让示例可直接复制运行
+
+## 3. Agent harness
+
+- [ ] 3.1 测试占位符展开：`{{prompt}}`/`{{job}}`/`{{run_id}}`/`{{mcp_config}}`/`{{gate_context}}` 全部替换，未提供者展开为空
+- [ ] 3.2 测试 `prompt_mode=stdin`：含换行的提示词从 stdin 完整到达，且不出现在 argv
+- [ ] 3.3 测试超时与进程组回收：worker 派生孙进程后超时，孙进程也被终止，状态为 `timeout`
+- [ ] 3.4 测试缺失 harness：`agent=ghost` 时 run 记录为 `error`，无子进程产生
+- [ ] 3.5 在 README 记录四个 preset（claude/codex/hermes/echo）的等价命令与适用场景
+
+## 4. MCP 定义与导出
+
+- [ ] 4.1 测试定义校验：`args` 以 `-` 开头、`args` 为 JSON 数组字符串、非法名字三种情况
+- [ ] 4.2 测试三种导出格式（claude/codex/hermes）golden 文本，包含只读过滤分支
+- [ ] 4.3 测试导出结果不含 token/cookie/password 字段（对含 `env` 的定义做正向断言）
+- [ ] 4.4 给 `mcp export` 加弃用提示，测试 stderr 含 "deprecated"，README 标注保留一个版本
+
+## 5. stdio hub
+
+- [ ] 5.1 写 `tests/fixtures/fake_mcp.py`（30 行 stdio server：2 个读工具、1 个写工具、1 个必失败调用），并能被 `python -m` 启动完成握手
+- [ ] 5.2 测试 `tools/list` 聚合与命名空间：两个假上游都叫 `search` 时返回 `a__search` 与 `b__search`
+- [ ] 5.3 实现 hub 的 server 端与 client 端，使 5.2 绿；`okdo mcp serve` 可被真实 MCP 客户端握手
+- [ ] 5.4 测试 `tools/call` 路由：调用 `a__search` 只命中上游 a，参数原样透传
+- [ ] 5.5 测试 profile 裁剪：`gate` 身份看不到写工具，直接调用写工具名返回拒绝；`agent` 身份可见
+- [ ] 5.6 测试故障隔离：三个上游中一个启动失败，其余工具可列出可调用，失败上游调用返回明确错误
+- [ ] 5.7 测试凭据路径：`secrets/*.json` 权限为 `0600`，hub 读到凭据但 `tools/list` 输出与日志中无凭据片段
+- [ ] 5.8 实现并发连接与单上游超时（默认 10 秒），测试一个上游卡住时 hub 在超时后仍返回其余工具
+
+## 6. okdo call
+
+- [ ] 6.1 测试输出契约：成功时 `{"ok":true,"result":...}` 且退出码 0，失败时 `{"ok":false,"error":{...}}` 且退出码非 0
+- [ ] 6.2 测试默认只读：调用写工具被拒，审计记录一次拒绝；任务声明 `allow_write=true` 且带 `--allow-write` 时放行
+- [ ] 6.3 测试凭据不落入调用方：门控子进程 env/argv 无凭据，调用仍成功；401 时输出不含凭据片段
+- [ ] 6.4 测试超时与输出上限：上游卡住 20 秒后返回超时错误，超长输出被截断并标注
+- [ ] 6.5 实现审计行（时间、server、工具、耗时、结果、run_id 关联），测试 3 次调用产生 3 行且可按 run_id 关联
+- [ ] 6.6 在 `okdo call --help` 与 README 写明"半可信代码、同一用户边界"的隔离说明
+
+## 7. 任务调度
+
+- [ ] 7.1 测试 schedule 解析：五段 cron、interval、非法表达式注册即拒绝
+- [ ] 7.2 测试到期判定：`*/5` 在 15:05 到期一次、15:06 不到期
+- [ ] 7.3 测试槽位去重：同槽第二次触发不产生新 run record
+- [ ] 7.4 测试单飞锁：长任务跨周期时下一轮跳过并记录 `locked`，stale 后可回收
+- [ ] 7.5 测试 run record 完整性：`ok/error/skipped/timeout` 四态各一条，输出超限时截断标注
+- [ ] 7.6 测试 `tick` 无常驻：连续两次调用互不影响，杀进程后再次调用可继续（用子进程模拟）
+
+## 8. 文档与发布
+
+- [ ] 8.1 重写 README：产品定位、五个能力一图、快速开始（安装 → 注册 agent → 注册 mcp → 建任务 → tick）、故障排查
+- [ ] 8.2 增加 `docs/gate-authoring.md`：门控脚本模板（Python/Shell）、常见判定、调试用 `check`
+- [ ] 8.3 增加 `CHANGELOG.md` 与 `v1.0.0` tag 说明，标注 `prototype/` 的删除计划
+- [ ] 8.4 写 `docs/install.md`：pipx / venv / 容器三种安装方式，含 `OKDO_HOME` 挂载说明
+
+## 9. 集成验证
+
+- [ ] 9.1 端到端：假上游 + 门控 + echo harness + `tick`，空跑 0 次 worker、有数据 1 次 worker，断言 run record
+- [ ] 9.2 Hermes 互操作回归：`--script` 指向 `okdo run` 时，跳过返回 `{"wakeAgent": false}`，准入返回 `{"wakeAgent": true}`
+- [ ] 9.3 跨宿主回归：同一门控分别以 `-p hermes/exit/json` 跑三种宿主消费路径，结果一致
+- [ ] 9.4 性能基线：记录 hub 冷启动（3 个本地上游）与 `okdo call` 单次耗时，写入 `docs/perf.md`
+
+## Workflow follow-up
+
+- 全部任务完成后执行 `openspec archive add-mcp-hub-and-gate-call`，把 delta 合并进主 specs
+- 推送到云效仓库并在 MR 里贴 `openspec validate --strict` 与 `pytest -q` 的输出

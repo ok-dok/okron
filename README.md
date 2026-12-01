@@ -1,0 +1,71 @@
+# okdokit
+
+> 定时任务先过闸，再唤起 Agent。空跑不花 token。
+
+`okdokit` 是一个与宿主无关的定时任务编排层：定时器只负责"到点"，门控脚本负责"该不该跑"，Agent 只在真正有活时被唤起。同一个任务可以交给 Claude Code、Codex、Hermes 或任意本地命令执行。
+
+```
+system cron ──每分钟──▶ okdo tick
+                          │
+                          ├─ 到期？ ──否──▶ 退出（0 成本）
+                          │
+                          ├─ 门控 ──skip──▶ 退出（0 会话 / 0 token）
+                          │
+                          └─ 准入 ──▶ spawn worker（claude -p / codex exec / hermes chat -q）
+                                          └─ 复用 okdo 管理的 MCP 定义
+```
+
+## 为什么
+
+cron + Agent 的常见形态是"到点就起一整轮会话"：system prompt、工具 schema、记忆、技能全部重付一遍，一次冷启动就是几万 token。多数定时任务在多数时间点上其实没活可干。
+
+把判定挪到会话创建**之前**，用本地脚本（毫秒级、0 token）回答"有活吗"，只有答案是"有"才付会话成本。
+
+## 状态
+
+- `prototype/`：v0.2 单目录原型，已在真机验收（门控协议、跨宿主输出、harness、MCP 导出、tick 去重）。**只读参考。**
+- `src/`：v1 包（进行中）。规划与规格见 `openspec/`。
+- 当前变更：`openspec/changes/add-mcp-hub-and-gate-call`
+
+## 快速开始（v0.2 原型）
+
+```bash
+# 注册执行者与 MCP server
+okdo agent add claude --preset claude
+okdo mcp add inbox --command /path/to/inbox-mcp --read-only
+
+# 注册任务：每 30 分钟问一次"有新工单吗"
+okdo job add inbox-triage \
+  --schedule "*/30 * * * *" \
+  --gate inbox-triage \
+  --agent claude \
+  --prompt "处理新工单"
+
+# 由系统 cron 每分钟驱动
+* * * * *  okdo tick >> ~/.okdokit/tick.log 2>&1
+```
+
+门控脚本只做一件事：把判定写到 stdout 最后一行。
+
+```python
+# ~/.okdokit/gates/inbox-triage.py
+print('{"v":1,"decision":"skip","reason":"inbox empty"}')   # 或 decision=run + context
+```
+
+## 设计要点
+
+- **判定先于会话**：门控在 Agent 会话创建前执行，跳过的成本是一次本地进程。
+- **协议不绑宿主**：同一门控可输出 `hermes` / `exit` / `json` 三种协议。
+- **无常驻调度器**：`okdo tick` 由系统 cron 驱动，跑完即退，崩了不留幽灵进程。
+- **传输只用 stdio**：MCP hub 不监听端口，凭据不出本机，见 `openspec` 中的决策记录。
+- **失败策略语义化**：问"有活吗"默认 fail-open；问"能不能安全执行"显式用 fail-closed。
+
+## 文档
+
+- 规格与决策：`openspec/`
+- 原型设计笔记：`prototype/README-v0.2.md`
+- 门控编写指南：`docs/gate-authoring.md`（规划中）
+
+## License
+
+Apache-2.0（待补 LICENSE 文件）。

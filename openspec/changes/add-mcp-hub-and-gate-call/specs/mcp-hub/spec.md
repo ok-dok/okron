@@ -1,0 +1,84 @@
+# Spec Delta
+
+## Purpose
+
+把 MCP 的定义、连接与凭据收敛到单一入口：Agent 只认识一个 stdio 条目，门控只通过 CLI 取数，长期凭据不再散落在每个宿主的凭据库里。
+
+## ADDED Requirements
+
+### Requirement: 注册 MCP server 定义
+
+系统 MUST 支持注册、查询、移除 MCP server 定义，传输类型至少覆盖 `stdio`、`http`、`sse`。每条定义 MUST 带有 `read_only` 标记，缺省为 `true`；`read_only=true` 的定义不得声明写工具。
+
+#### Scenario: 注册 stdio server
+
+- **WHEN** 用户注册命令为 `npx`、参数为 `["-y","@modelcontextprotocol/server-filesystem","/data"]` 的 server
+- **THEN** `mcp list` 显示该 server 及 `read_only=true`
+- **AND** 参数以数组形式保存，不经 shell 拼接
+
+#### Scenario: 参数以短横线开头
+
+- **WHEN** 用户提供的参数中包含 `-y`
+- **THEN** 系统正确保存该参数，不把它误判为命令行选项
+
+### Requirement: 导出为宿主要求的配置格式
+
+系统 MUST 能把已注册定义导出为 Claude Code、Codex、Hermes 三种配置格式，并支持只导出 `read_only` 的 server。导出结果 MUST NOT 包含任何凭据值。
+
+#### Scenario: 只导出只读 server
+
+- **WHEN** 用户以只读过滤导出一份配置
+- **THEN** 输出中只包含 `read_only=true` 的 server
+- **AND** 输出中不出现 token、cookie、密码字段
+
+### Requirement: stdio hub 以单条目聚合多个上游
+
+系统 MUST 提供 `mcp serve`，在标准输入输出上扮演一个 MCP server，内部连接到所有已启用的上游 server。工具名 MUST 以 `server__tool` 形式命名空间化，避免上游重名冲突。
+
+#### Scenario: 一个条目接入全部上游
+
+- **WHEN** Agent 以 `command=okdo, args=["mcp","serve"]` 启动 hub
+- **THEN** 握手后 `tools/list` 返回全部上游工具，名字带 server 前缀
+- **AND** `tools/call` 能路由到正确的上游
+
+#### Scenario: 上游重名工具
+
+- **WHEN** 两个上游都提供名为 `search` 的工具
+- **THEN** 工具列表中分别出现 `a__search` 与 `b__search`
+- **AND** 调用任一名字都路由到对应上游
+
+### Requirement: hub 按调用方身份裁剪工具面
+
+hub MUST 支持至少两种工具面：`gate` 只暴露 `read_only` 工具，`agent` 暴露全部工具。工具面 MUST 在 hub 侧强制执行，不能依赖客户端自觉。
+
+#### Scenario: 门控看不见写工具
+
+- **WHEN** 以 `gate` 身份连接 hub
+- **THEN** `tools/list` 不包含任何写工具
+- **AND** 直接调用写工具名返回拒绝错误
+
+### Requirement: 凭据只由 hub 持有
+
+上游需要的凭据 MUST 只存储在 hub 侧，权限为 `0600`，且不得出现在导出的配置、任务定义、run record 或审计日志中。凭据刷新 MUST 通过文件锁串行化，避免多进程同时刷新导致互相失效。
+
+#### Scenario: Agent 侧没有凭据
+
+- **WHEN** Agent 通过 hub 调用需要 OAuth 的上游工具
+- **THEN** Agent 的配置与环境变量中不存在该凭据
+- **AND** 刷新由 hub 完成，Agent 只看到工具结果
+
+#### Scenario: 并发刷新
+
+- **WHEN** 两个 hub 进程同时发现 token 过期
+- **THEN** 只有一个执行刷新，另一个等待并使用刷新后的结果
+- **AND** 不出现两份互相覆盖的 token
+
+### Requirement: 单个上游故障不得拖垮整个 hub
+
+任一上游启动失败或调用失败时，hub MUST 保持其余上游可用，并把错误限定在该上游的工具调用上。
+
+#### Scenario: 一个 server 起不来
+
+- **WHEN** 三个上游中有一个启动失败
+- **THEN** 其余两个的工具仍可列出与调用
+- **AND** 失败上游的工具调用返回明确错误并记录原因
