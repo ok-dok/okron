@@ -91,6 +91,26 @@ fi
 
 Shell 模板不需要 `set -e`：脚本出错时退出码非 0，okdokit 会按失败策略处理。
 
+## 门控能不能写
+
+默认不能。`okdo call` 按**工具**判断，不按 server：
+
+1. 工具自带 `annotations.readOnlyHint: true` → 只读，直接放行。
+2. 没有标注 → 看名字：`write_*`、`create_*`、`update_*`、`delete_*`、`send_*`、`run_*` … 一律当写工具。
+3. 当写工具处理时，必须同时有任务级 `allow_write` 与调用级 `--allow-write`：
+
+```bash
+okdo job add triage --schedule "*/10 * * * *" --gate triage-gate \
+  --agent claude --prompt "处理工单" --allow-write      # 任务级授权
+
+# 门控脚本里
+okdo call tickets close_ticket --args '{"id":"T-1"}' --allow-write   # 调用级授权
+```
+
+缺任何一个都会被拒绝（退出码 2，错误码 `task_not_allowed` / `write_not_allowed`）。写调用会落到 run record 的 `writes`，也能在 `log.jsonl` 里按 `run_id` 关联。
+
+标注优先：上游给了 `readOnlyHint` 就听它的，名字启发式只在没有标注时兜底。误判成写只会让你多打一个 flag，反过来则会静默放行写操作。
+
 ## 调试
 
 ```bash

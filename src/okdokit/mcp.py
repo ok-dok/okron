@@ -14,6 +14,45 @@ from . import core
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 
+# 命名约定兜底：工具没给 annotations 时，动词开头/结尾按写处理。
+# 宁可误判为写（调用方显式 --allow-write 即可放行），也不要把写工具当只读放过。
+WRITE_TOKENS = {
+    "write", "create", "update", "delete", "remove", "set", "add", "put", "patch",
+    "post", "import", "upload", "send", "publish", "exec", "execute", "run", "apply",
+    "approve", "reject", "cancel", "close", "drop", "move", "rename", "grant",
+    "revoke", "enable", "disable", "reset", "submit", "commit", "push", "merge",
+    "deploy", "start", "stop", "restart", "kill", "assign", "archive", "restore",
+    "sync", "save", "insert", "upsert", "modify", "edit", "replace", "clear",
+    "purge", "trigger", "invoke", "mark",
+}
+WRITE_SUFFIX_TOKENS = {"write", "update", "delete", "create", "remove", "upsert"}
+
+
+def _annotation(annotations, key: str):
+    if annotations is None:
+        return None
+    if isinstance(annotations, dict):
+        return annotations.get(key)
+    return getattr(annotations, key, None)
+
+
+def tool_is_read_only(name: str, annotations=None) -> bool:
+    """工具级只读判定：annotations 优先，其次命名约定。
+
+    ``readOnlyHint=True`` 是唯一能把它判成只读的正面证据；没标注时按动词猜，
+    猜不准一律归为写。
+    """
+    hint = _annotation(annotations, "readOnlyHint")
+    if hint is not None:
+        return bool(hint)
+    if _annotation(annotations, "destructiveHint"):
+        return False
+    base = str(name).split("__")[-1].lower()
+    tokens = [t for t in re.split(r"[^a-z0-9]+", base) if t]
+    if not tokens:
+        return True
+    return not (tokens[0] in WRITE_TOKENS or tokens[-1] in WRITE_SUFFIX_TOKENS)
+
 
 def server_path(name: str) -> Path:
     return core.home() / "mcp" / f"{name}.json"
@@ -129,12 +168,14 @@ def export_codex(servers: list[dict]) -> str:
             lines.append(f"command = {_toml_str(s['command'])}")
             if s.get("args"):
                 lines.append("args = [" + ", ".join(_toml_str(a) for a in s["args"]) + "]")
-            for k, v in (s.get("env") or {}).items():
-                lines.append(f"env = {{ {_toml_str(k)} = {_toml_str(v)} }}")
+            if s.get("env"):
+                pairs = ", ".join(f"{_toml_str(k)} = {_toml_str(v)}" for k, v in s["env"].items())
+                lines.append(f"env = {{ {pairs} }}")
         else:
             lines.append(f"url = {_toml_str(s['url'])}")
-            for k, v in (s.get("headers") or {}).items():
-                lines.append(f"http_headers = {{ {_toml_str(k)} = {_toml_str(v)} }}")
+            if s.get("headers"):
+                pairs = ", ".join(f"{_toml_str(k)} = {_toml_str(v)}" for k, v in s["headers"].items())
+                lines.append(f"http_headers = {{ {pairs} }}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 

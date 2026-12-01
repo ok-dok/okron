@@ -100,6 +100,7 @@ async def load_upstreams(profile: str = "agent") -> tuple[list[Upstream], list[A
 def build_server(upstreams: list[Upstream], profile: str = "agent") -> Server:
     server = Server("okdokit-hub")
     index: dict[str, tuple[Upstream, str]] = {}
+    blocked: dict[str, str] = {}
     tools: list[types.Tool] = []
 
     for up in upstreams:
@@ -107,6 +108,10 @@ def build_server(upstreams: list[Upstream], profile: str = "agent") -> Server:
             qualified = f"{up.name}__{tool.name}"
             if qualified in index:
                 continue
+            if not registry.tool_is_read_only(tool.name, tool.annotations):
+                if profile == "gate":
+                    blocked[qualified] = f"write tool {tool.name!r} is not exposed to gate sessions"
+                    continue
             index[qualified] = (up, tool.name)
             tools.append(types.Tool(
                 name=qualified,
@@ -121,6 +126,10 @@ def build_server(upstreams: list[Upstream], profile: str = "agent") -> Server:
 
     @server.call_tool()
     async def _call_tool(name: str, arguments: dict | None) -> types.CallToolResult:
+        if name in blocked:
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=f"refused: {blocked[name]}")],
+                isError=True)
         entry = index.get(name)
         if entry is None:
             raise ValueError(f"unknown tool {name!r} (available: {', '.join(sorted(index)[:5])}...)")
@@ -133,7 +142,6 @@ def build_server(upstreams: list[Upstream], profile: str = "agent") -> Server:
                 content=[types.TextContent(type="text", text=f"upstream {up.name} timed out")],
                 isError=True)
 
-    _ = profile  # 工具面在选上游时已裁剪，这里保留参数便于日志/扩展
     return server
 
 

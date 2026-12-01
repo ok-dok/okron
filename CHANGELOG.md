@@ -6,11 +6,20 @@
 
 ### 新增
 
-- `okdo mcp serve`：一个 stdio 条目聚合全部上游，工具名 `server__tool`，`--profile gate` 只暴露只读 server，单上游故障隔离。
+- `okdo mcp serve`：一个 stdio 条目聚合全部上游，工具名 `server__tool`，`--profile gate` 只暴露只读工具，单上游故障隔离。
 - `okdo call`：门控侧一次性调用，默认只读，超时与输出上限，每次调用落审计。
 - `src/okdokit/` 包结构：`core` / `gate` / `agents` / `mcp` / `hub` / `call` / `jobs` / `cli`。
-- 69 条 pytest：GATE/1 协议、失败策略、跳过预算、水位线、harness 超时树杀、MCP 导出、hub 路由与故障隔离、调用契约、调度去重。
+- 85 条 pytest：GATE/1 协议、失败策略、跳过预算、水位线、harness 超时树杀、MCP 导出、hub 路由与故障隔离、工具级只读策略、调用契约、调度去重。
 - `docs/gate-authoring.md`、`docs/install.md`。
+
+### 修复（review 第 1 轮）
+
+- **写保护落到工具级**：`read_only` 不再只是 server 标签。工具按 `annotations.readOnlyHint` 判定，没标注则按动词启发式；`gate` 工具面隐藏写工具并拒绝直调，`okdo call` 同样拒绝。
+- **任务级 `allow_write` 落地**：`job add --allow-write`，`okdo call` 校验「任务声明 + `--allow-write`」双条件；run record 新增 `writes` 计数。
+- **门控输出截断改为保留尾部**：日志再长也不会把最后一行判定切掉（此前会静默 fail-open 唤醒 Agent）。
+- **codex 导出修好**：多个 env 合并成一行表，产物可被 `tomllib` 解析。
+- 门控进程新增 `OKDO_JOB` / `OKDO_RUN_ID`，门控里的 `okdo call` 因此知道自己替哪个任务跑。
+- `okdo call` 对不存在的工具名返回 `unknown_tool` 而不是把上游错误原样抛出。
 
 ### 修复（相对原型）
 

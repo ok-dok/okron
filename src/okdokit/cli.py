@@ -213,7 +213,7 @@ def cmd_job(args) -> int:
         saved = jobs_mod.add({
             "name": args.name, "schedule": args.schedule, "gate": args.gate,
             "agent": args.agent, "prompt": args.prompt, "timeout_s": args.timeout,
-            "notify_command": args.notify_cmd,
+            "notify_command": args.notify_cmd, "allow_write": args.allow_write,
         })
         print(f"job {saved['name']} registered ({(saved['schedule'] or {}).get('raw')})")
         return 0
@@ -369,6 +369,8 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--prompt", required=True)
     q.add_argument("--timeout", type=int)
     q.add_argument("--notify-cmd")
+    q.add_argument("--allow-write", action="store_true",
+                   help="allow this job's gate to call write tools (still needs --allow-write per call)")
     q.set_defaults(func=cmd_job)
     for name in ("list", "show", "remove", "pause", "resume", "run"):
         q = j.add_parser(name)

@@ -75,6 +75,13 @@
 - [x] 9.3 跨宿主回归：同一门控分别以 `-p hermes/exit/json` 跑三种宿主消费路径，结果一致
 - [x] 9.4 性能基线：记录 hub 冷启动（3 个本地上游）与 `okdo call` 单次耗时，写入 `docs/perf.md`
 
+## 10. CR 第 1 轮修复
+
+- [x] 10.1 写保护落到工具级：`annotations.readOnlyHint` 优先 + 动词启发式，gate 工具面隐藏写工具并拒绝直调
+- [x] 10.2 任务级 `allow_write`：`job add --allow-write` + 调用级 `--allow-write` 双条件；run record 记录 `writes`
+- [x] 10.3 门控 stdout 截断改为保留尾部，长日志不再切掉判定
+- [x] 10.4 codex 导出合并 env 表，产物可被 TOML 解析器读取
+
 ## Workflow follow-up
 
 - 全部任务完成后执行 `openspec archive add-mcp-hub-and-gate-call`，把 delta 合并进主 specs

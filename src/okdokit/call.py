@@ -1,7 +1,8 @@
 """okdokit.call — 门控侧的一次性 MCP 调用（不经过常驻进程）。
 
 约定：
-- 默认只读；写工具需要注册时 `read_only=false` **且** 调用时 `--allow-write`
+- 默认只读；写调用必须同时满足「任务声明 ``allow_write=true``」＋「本次带 ``--allow-write``」
+- 写不写由**工具级**判定：``annotations.readOnlyHint`` 优先，没标注时按动词猜
 - 凭据由本进程从 `secrets/*.json` 读取，不进入门控脚本的环境与参数
 - 输出是一个 JSON 对象，退出码 0 成功 / 2 策略拒绝 / 3 超时 / 1 其它失败
 """
@@ -21,6 +22,30 @@ MAX_OUTPUT = core.env_int("OKDO_CALL_MAX_OUTPUT", 8192)
 DEFAULT_TIMEOUT = core.env_float("OKDO_CALL_TIMEOUT", 20.0)
 
 EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_TIMEOUT = 0, 1, 2, 3
+
+
+class _Refused(Exception):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class _UnknownTool(Exception):
+    pass
+
+
+def _task_grant() -> bool | None:
+    """True=任务已声明 allow_write；False=任务没声明；None=不在任务里（人工调用）。"""
+    job = os.environ.get("OKDO_JOB")
+    if not job:
+        return None
+    from . import jobs as jobs_mod
+    try:
+        spec = jobs_mod.load(job)
+    except SystemExit:
+        return False  # 找不到任务定义就当作没授权
+    return bool(spec.get("allow_write"))
 
 
 def _serialize(result) -> dict:
@@ -46,6 +71,18 @@ def _emit(payload: dict) -> None:
     print(text)
 
 
+def _first(exc: BaseException, cls):
+    """在 ExceptionGroup 里找第一个指定类型的异常（anyio 会把 body 异常包起来）。"""
+    if isinstance(exc, cls):
+        return exc
+    if isinstance(exc, BaseExceptionGroup):
+        for sub in exc.exceptions:
+            found = _first(sub, cls)
+            if found is not None:
+                return found
+    return None
+
+
 def _is_timeout(exc: BaseException) -> bool:
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
         return True
@@ -65,6 +102,11 @@ async def run(server: str, tool: str, arguments: dict | None = None,
                          "ms": int((time.monotonic() - started) * 1000),
                          "job": job, "run_id": run_id, **extra})
 
+    def refuse(code: str, message: str) -> int:
+        _emit({"ok": False, "error": {"code": code, "message": message}})
+        audit(False, {"error": code})
+        return EXIT_REFUSED
+
     try:
         spec = registry.load(server)
     except SystemExit as exc:
@@ -72,23 +114,53 @@ async def run(server: str, tool: str, arguments: dict | None = None,
         audit(False, {"error": "unknown_server"})
         return EXIT_ERROR
 
-    if not spec.get("read_only", True) and not allow_write:
-        _emit({"ok": False, "error": {"code": "write_not_allowed",
-                                      "message": f"server {server} is read-write; pass --allow-write"}})
-        audit(False, {"error": "refused_read_only"})
-        return EXIT_REFUSED
+    server_rw = not spec.get("read_only", True)
+    grant = _task_grant()
+    grant_message = f"job {job!r} does not declare allow_write=true"
+    if server_rw and not allow_write:
+        return refuse("write_not_allowed", f"server {server} is read-write; pass --allow-write")
+    if server_rw and grant is False:
+        return refuse("task_not_allowed", grant_message)
 
     timeout = float(timeout_s or DEFAULT_TIMEOUT)
+    write_call = server_rw
     try:
         async with asyncio.timeout(timeout):
             async with hub.connect(spec) as session:
+                listed = await session.list_tools()
+                found = next((t for t in listed.tools if t.name == tool), None)
+                if found is None:
+                    raise _UnknownTool(
+                        f"unknown tool {tool!r} on {server} (have: "
+                        f"{', '.join(sorted(t.name for t in listed.tools)[:8])})")
+                write_call = server_rw or not registry.tool_is_read_only(found.name, found.annotations)
+                if write_call:
+                    if not allow_write:
+                        raise _Refused("write_not_allowed",
+                                       f"tool {tool!r} is a write; pass --allow-write")
+                    if grant is False:
+                        raise _Refused("task_not_allowed", grant_message)
                 result = await session.call_tool(tool, arguments or {})
+    except _Refused as exc:
+        return refuse(exc.code, exc.message)
+    except _UnknownTool as exc:
+        _emit({"ok": False, "error": {"code": "unknown_tool", "message": str(exc)}})
+        audit(False, {"error": "unknown_tool"})
+        return EXIT_ERROR
     except (asyncio.TimeoutError, TimeoutError):
         _emit({"ok": False, "error": {"code": "timeout", "message": f"no answer in {timeout:.0f}s"}})
         audit(False, {"error": "timeout"})
         return EXIT_TIMEOUT
     except BaseExceptionGroup as exc:
-        # anyio 的 TaskGroup 会把超时包成 ExceptionGroup
+        # anyio 的 TaskGroup 会把 body 异常包成 ExceptionGroup
+        refused = _first(exc, _Refused)
+        if refused is not None:
+            return refuse(refused.code, refused.message)
+        unknown = _first(exc, _UnknownTool)
+        if unknown is not None:
+            _emit({"ok": False, "error": {"code": "unknown_tool", "message": str(unknown)}})
+            audit(False, {"error": "unknown_tool"})
+            return EXIT_ERROR
         if _is_timeout(exc):
             _emit({"ok": False, "error": {"code": "timeout",
                                           "message": f"no answer in {timeout:.0f}s"}})
@@ -102,10 +174,12 @@ async def run(server: str, tool: str, arguments: dict | None = None,
         audit(False, {"error": type(exc).__name__})
         return EXIT_ERROR
 
+    if write_call:
+        core.mark_write(run_id, tool)
     payload = _serialize(result)
     ok = not payload["is_error"]
     _emit({"ok": ok, "result": payload} if ok else {"ok": False, "error": payload})
-    audit(ok, {"error": "" if ok else "tool_error"})
+    audit(ok, {"error": "" if ok else "tool_error", "write": write_call})
     return EXIT_OK if ok else EXIT_ERROR
 
 

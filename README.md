@@ -111,7 +111,7 @@ Agent 只需要一个条目，就能用上所有已登记的上游：
 {"mcpServers": {"okdo": {"command": "okdo", "args": ["mcp", "serve"]}}}
 ```
 
-工具名是 `server__tool`（双下划线命名空间），`--profile gate` 只暴露标记为只读的 server。
+工具名是 `server__tool`（双下划线命名空间）。`--profile gate` 只暴露**只读工具**：优先看工具自带的 `annotations.readOnlyHint`，没标注就按名字里的动词判断（`write_*` / `delete_*` / `send_*` …），拿不准一律当写工具藏起来。
 
 门控取数走 CLI，不需要 MCP 客户端，也不需要自己管 token：
 
@@ -120,7 +120,9 @@ okdo call inbox list_new --args '{"limit":10}'
 # {"ok":true,"result":{"content":[{"type":"text","text":"..."}]}}
 ```
 
-默认只读：写工具要注册时 `--read-write`，调用时再显式 `--allow-write`，两道都要过。
+默认只读，而且是**工具级**的：只要工具看起来是写（`annotations.readOnlyHint` 没给 true，名字又是 `write_*`/`create_*`/`send_*` 这类动词），就必须同时满足两件事才能调用——任务用 `okdo job add --allow-write` 声明过，调用时再带 `--allow-write`。缺一个就是 `write_not_allowed` 或 `task_not_allowed`，退出码 2。
+
+写调用会记进 run record 的 `writes` 字段，事后能查到哪一次运行真的动了数据。
 
 **隔离边界**：门控是半可信代码，同一用户下它本来就能读到 `secrets/`。`okdo call` 保证的是凭据**不进入**门控的环境变量、命令行参数和日志，并且每次调用可审计——它不是沙箱。要强隔离得用独立 UID 或常驻 broker，那是另一个能力。
 

@@ -10,6 +10,8 @@
 
 系统 MUST 支持注册、查询、移除 MCP server 定义，传输类型至少覆盖 `stdio`、`http`、`sse`。每条定义 MUST 带有 `read_only` 标记，缺省为 `true`；`read_only=true` 的定义不得声明写工具。
 
+写工具 MUST 按**工具**判定，不能只按 server 标签：工具自带 `annotations.readOnlyHint=true` 视为只读；未标注时 MUST 按名称动词启发式判定（`write_*`、`create_*`、`delete_*`、`send_*` …），拿不准 MUST 归为写。
+
 #### Scenario: 注册 stdio server
 
 - **WHEN** 用户注册命令为 `npx`、参数为 `["-y","@modelcontextprotocol/server-filesystem","/data"]` 的 server

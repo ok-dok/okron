@@ -64,6 +64,7 @@ def validate(spec: dict) -> dict:
         "name": name, "schedule": schedule, "gate": gname or None,
         "agent": agent or None, "prompt": str(spec["prompt"]),
         "enabled": bool(spec.get("enabled", True)),
+        "allow_write": bool(spec.get("allow_write", False)),
         "timeout_s": int(spec["timeout_s"]) if spec.get("timeout_s") else None,
         "notify_command": spec.get("notify_command") or None,
         "created_at": spec.get("created_at") or time.time(),
@@ -137,11 +138,14 @@ def run_job(job: dict, force: bool = False, now: datetime | None = None) -> dict
     started = time.time()
     record = {"run_id": run_id, "job": job["name"], "agent": job.get("agent"),
               "started_at": started, "gate": None, "status": None, "exit": None,
-              "ms": 0, "stdout_tail": "", "stderr_tail": "", "prompt_chars": 0}
+              "ms": 0, "stdout_tail": "", "stderr_tail": "", "prompt_chars": 0, "writes": 0}
 
     verdict = None
     if job.get("gate"):
-        verdict = gate_mod.evaluate_gate(job["gate"])
+        # 让门控里的 `okdo call` 知道自己在替哪个任务跑（写授权按任务判定）
+        verdict = gate_mod.evaluate_gate(job["gate"],
+                                         env_extra={"OKDO_JOB": job["name"],
+                                                    "OKDO_RUN_ID": run_id})
         record["gate"] = {k: verdict.get(k) for k in ("gate", "decision", "reason", "source", "ms", "error")}
         if verdict["decision"] == "skip":
             if not force:
@@ -182,6 +186,7 @@ def run_job(job: dict, force: bool = False, now: datetime | None = None) -> dict
 def _finish(job: dict, record: dict, now: datetime) -> dict:
     job.update(last_run_at=now.timestamp(), last_slot=now.strftime("%Y-%m-%dT%H:%M"),
                last_status=record["status"])
+    record["writes"] = core.take_writes(record.get("run_id"))
     core.write_json(job_path(job["name"]), job)
     runs_dir = core.home() / "runs" / job["name"]
     core.write_json(runs_dir / f"{record['run_id']}.json", record)
@@ -227,8 +232,9 @@ def recent_runs(job: str | None = None, limit: int = 10) -> list[dict]:
 def summary(spec: dict) -> str:
     sched = spec.get("schedule") or {}
     when = sched.get("raw") or sched.get("expr") or "?"
+    rw = " rw" if spec.get("allow_write") else ""
     return (f"{spec['name']:20} {when:16} gate={str(spec.get('gate') or '-'):14} "
-            f"agent={str(spec.get('agent') or '-'):10} last={spec.get('last_status') or '-'}")
+            f"agent={str(spec.get('agent') or '-'):10} last={spec.get('last_status') or '-'}{rw}")
 
 
 def as_json(spec) -> str:

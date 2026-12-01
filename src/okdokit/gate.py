@@ -49,7 +49,8 @@ def save_gate_state(name: str, st: dict) -> None:
 # ------------------------------------------------------------------ 执行
 
 
-def run_gate_script(name: str, gate: Path, st: dict) -> tuple[bool, str, str, int, int]:
+def run_gate_script(name: str, gate: Path, st: dict,
+                    env_extra: dict | None = None) -> tuple[bool, str, str, int, int]:
     """跑门控脚本，返回 (ok, stdout, stderr, ms, returncode)。"""
     timeout = core.env_float("OKDO_TIMEOUT", 20.0)
     max_output = core.env_int("OKDO_MAX_OUTPUT", 8192)
@@ -64,6 +65,8 @@ def run_gate_script(name: str, gate: Path, st: dict) -> tuple[bool, str, str, in
         "GATE_LAST_ADMIT": core.iso(max(0.0, last_admit - overlap)),
         "GATE_LAST_ADMIT_TS": str(int(max(0.0, last_admit - overlap))),
     })
+    if env_extra:
+        env.update({str(k): str(v) for k, v in env_extra.items() if v is not None})
     started = time.monotonic()
     try:
         proc = subprocess.Popen(
@@ -83,7 +86,7 @@ def run_gate_script(name: str, gate: Path, st: dict) -> tuple[bool, str, str, in
             proc.kill()
         out, err = proc.communicate()
         ok, err = False, f"timeout after {timeout:.0f}s"
-    return ok, (out or "")[:max_output], (err or "")[-800:], int((time.monotonic() - started) * 1000), proc.returncode
+    return ok, (out or "")[-max_output:], (err or "")[-800:], int((time.monotonic() - started) * 1000), proc.returncode
 
 
 def parse_verdict(stdout: str) -> dict | None:
@@ -123,14 +126,14 @@ def format_context(ctx) -> str:
 # ------------------------------------------------------------------ 判定
 
 
-def decide(name: str, gate: Path, st: dict) -> dict:
+def decide(name: str, gate: Path, st: dict, env_extra: dict | None = None) -> dict:
     now = time.time()
     nb = float(st.get("not_before") or 0)
     if nb > now:
         return {"decision": "skip", "reason": f"backoff until {core.iso(nb)}",
                 "context": None, "ms": 0, "error": "", "source": "backoff"}
 
-    ok, out, err, ms, rc = run_gate_script(name, gate, st)
+    ok, out, err, ms, rc = run_gate_script(name, gate, st, env_extra=env_extra)
     verdict = parse_verdict(out) if ok else None
 
     skip_exit = core.env_int("OKDO_SKIP_EXIT", 10)
@@ -169,11 +172,11 @@ def apply_gate_state(st: dict, verdict: dict) -> dict:
     return st
 
 
-def evaluate_gate(name: str) -> dict:
+def evaluate_gate(name: str, env_extra: dict | None = None) -> dict:
     core.ensure_dirs()
     gate = resolve_gate(name)
     st = load_gate_state(name)
-    verdict = decide(name, gate, st)
+    verdict = decide(name, gate, st, env_extra=env_extra)
     save_gate_state(name, apply_gate_state(st, verdict))
     core.append_log({"kind": "gate", "gate": name, "decision": verdict["decision"],
                      "reason": verdict.get("reason", ""), "source": verdict.get("source", ""),

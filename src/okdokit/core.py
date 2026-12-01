@@ -105,6 +105,39 @@ def append_log(row: dict) -> None:
         pass
 
 
+# ------------------------------------------------------------------ 写操作标记
+
+
+def _writes_path(run_id: str) -> Path:
+    return home() / "state" / "writes" / f"{run_id}.jsonl"
+
+
+def mark_write(run_id: str | None, tool: str = "") -> None:
+    """记一次写调用，供 run record 汇总；没有 run_id（手工调用）就只进审计。"""
+    if not run_id:
+        return
+    try:
+        path = _writes_path(run_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": iso(time.time()), "tool": tool}, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def take_writes(run_id: str | None) -> int:
+    """读取并清空某个 run 的写标记，返回次数。"""
+    if not run_id:
+        return 0
+    path = _writes_path(run_id)
+    try:
+        count = len([ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()])
+    except OSError:
+        count = 0
+    path.unlink(missing_ok=True)
+    return count
+
+
 # ------------------------------------------------------------------ 锁
 
 
