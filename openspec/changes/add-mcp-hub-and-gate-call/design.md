@@ -85,6 +85,14 @@ Agent 拉起 hub 时并发连接所有上游，任一失败只影响该上游。
 
 *替代方案*：mock SDK 对象。否决——mock 会把"我理解的协议"当成协议。
 
+### D8. 凭据边界：注册时声明的连接参数可以导出，hub 持有的凭据永不导出
+
+`mcp add --env/--header` 是用户显式写下的"怎么连"，它属于定义，导出时必须保留，否则客户端根本连不上。与之相对，`secrets/<server>.json`（0600）是 hub 自己持有的登录态，它 MUST NOT 出现在导出、日志、run record 或工具输出里。
+
+这条边界决定了 `mcp-hub` 里"导出不得含凭据"的准确含义：**指 hub 持有的凭据，不是用户写在定义里的连接参数**。测试同时断言两个方向（`test_export_keeps_user_declared_env` 与 `test_export_never_leaks_hub_secrets`）。
+
+*替代方案*：注册时只存引用、由 hub 注入。否决——客户端拿到的配置无法解析占位符，迁移期会全断。
+
 ## Risks / Trade-offs
 
 - **SDK 版本漂移** → 只在 `hub.py` 依赖，锁上界版本；CI 跑协议回归。

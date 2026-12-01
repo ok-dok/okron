@@ -1,0 +1,91 @@
+# 安装
+
+三种方式，按使用场景选。核心要求只有一条：**`okdo` 在 PATH 上，且能 import 到 `okdokit`**。
+
+## pipx（推荐，单机日常）
+
+```bash
+pipx install "okdokit[hub]"
+okdo --version
+```
+
+升级：
+
+```bash
+pipx upgrade okdokit
+```
+
+## uv / venv（开发或固定版本）
+
+```bash
+git clone git@codeup.aliyun.com:65f3c291694f425d2772acd1/okdokit.git
+cd okdokit
+uv venv .venv --python 3.13
+source .venv/bin/activate
+uv pip install -e ".[hub,dev]"
+pytest -q
+```
+
+## 容器
+
+镜像里装一次即可，注意状态目录要挂出来，否则重建即丢任务：
+
+```dockerfile
+FROM python:3.13-slim
+RUN pip install --no-cache-dir "okdokit[hub]"
+ENV OKDO_HOME=/data/okdokit
+VOLUME /data/okdokit
+ENTRYPOINT ["okdo"]
+```
+
+```bash
+docker run --rm -v okdo:/data/okdokit okdokit doctor
+```
+
+容器里跑 `tick` 有两种方式：
+
+- 宿主机 cron 调 `docker run --rm -v okdo:/data/okdokit okdokit tick`；
+- 容器内用 supervisor/cron 每分钟调一次。
+
+不要用 `sleep 60 && okdo tick` 的循环——崩了会留幽灵进程，违背"调度器无常驻状态"的约定。
+
+## 依赖
+
+| 装法 | 依赖 |
+|---|---|
+| `okdokit`（核心） | 无第三方依赖，纯标准库 |
+| `okdokit[hub]` | `mcp>=1.0,<2`（只有 `mcp serve` / `call` 需要） |
+
+不装 `[hub]` 时，`okdo tick`、`run`、`job`、`agent`、`mcp add/list/export` 全部可用；只有 `mcp serve` 和 `call` 会报缺少 SDK。
+
+## 首次配置
+
+```bash
+okdo init                 # 建状态目录
+okdo agent add claude --preset claude
+okdo mcp add inbox --command /path/to/inbox-mcp --read-only
+okdo job add inbox-triage --schedule "*/30 * * * *" \
+  --gate inbox-triage --agent claude --prompt "处理新工单"
+```
+
+系统 cron 每分钟驱动一次：
+
+```cron
+* * * * *  /Users/you/.local/bin/okdo tick >> ~/.okdokit/tick.log 2>&1
+```
+
+## 目录
+
+```
+$OKDO_HOME/            # 默认 ~/.okdokit
+├── agents/            # harness 定义
+├── mcp/               # 上游 server 定义（不含凭据）
+├── jobs/              # 任务定义
+├── state/             # 门控状态（水位线、跳过计数）
+├── runs/              # 每次执行的 run record
+├── locks/             # 单飞锁
+├── generated/         # mcp export 的产物（弃用中）
+├── secrets/           # hub 持有的凭据，0600
+├── gates/             # 项目自己的门控脚本
+└── log.jsonl          # 审计日志（门控判定、运行、调用）
+```

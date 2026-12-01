@@ -1,0 +1,118 @@
+# 门控编写指南
+
+门控是一个**可执行脚本**：Python、Shell、Go 编译出来的二进制都行。它只回答一个问题——现在有活吗？
+
+## 契约
+
+| 项 | 规则 |
+|---|---|
+| 判定 | stdout **最后一行非空文本**必须是 JSON，含 `decision: run\|skip` |
+| 退出码 | 只表示脚本自身健康：`0` 正常，非 `0` 故障。**不要用退出码表达"跳过"** |
+| 超时 | 默认 20 秒（`OKDO_TIMEOUT`），超时按失败策略处理 |
+| 输出 | stdout 上限 8 KiB（`OKDO_MAX_OUTPUT`），超出截断 |
+| 状态 | 只有 `run` 才会推进水位线；`skip` 不推进 |
+
+### 判定对象
+
+```json
+{
+  "v": 1,
+  "decision": "run",
+  "reason": "3 new tickets",
+  "context": {"ids": ["a", "b", "c"]},
+  "not_before": 1796100000,
+  "max_consecutive_skips": 10
+}
+```
+
+- `context`：任意 JSON，会以 `## Gate Context` 追加到任务提示词，worker 不用再查一遍
+- `not_before`：epoch 秒。在这之前不再执行脚本，直接跳过（省一次进程）
+- `max_consecutive_skips`：本次覆盖跳过预算
+
+### 门控拿到的环境变量
+
+| 变量 | 含义 |
+|---|---|
+| `GATE_NAME` | 门控名 |
+| `GATE_STATE` | 状态目录，可放自己的小状态文件 |
+| `GATE_NOW` | 当前 epoch |
+| `GATE_LAST_ADMIT_TS` | 上次准入时间，**已扣除重叠窗口**（默认 300 秒） |
+| `GATE_LAST_ADMIT` | 同上，ISO 格式 |
+
+## 三种协议
+
+同一份逻辑可以输出给不同宿主，`okdo run <gate> -p <protocol>`：
+
+| 协议 | 准入 | 跳过 |
+|---|---|---|
+| `hermes` | `{"wakeAgent": true}` | `{"wakeAgent": false}` |
+| `exit` | 退出码 0 | 退出码 10，stdout 为空 |
+| `json` | 原样输出判定对象 | 同左 |
+
+写门控时只管 `decision`，协议转换交给 `okdo run`。
+
+## Python 模板
+
+```python
+#!/usr/bin/env python3
+import json, os
+from pathlib import Path
+
+since = float(os.environ.get("GATE_LAST_ADMIT_TS") or 0)
+inbox = Path(os.environ["INBOX_DIR"])
+
+def emit(**kw):
+    print(json.dumps({"v": 1, **kw}))
+
+if not inbox.is_dir():
+    emit(decision="skip", reason=f"no inbox at {inbox}")
+    raise SystemExit(0)
+
+fresh = sorted(p.name for p in inbox.iterdir()
+               if p.is_file() and p.stat().st_mtime > since)
+
+if not fresh:
+    emit(decision="skip", reason="nothing new")
+else:
+    emit(decision="run", reason=f"{len(fresh)} new", context={"files": fresh[:20]})
+```
+
+## Shell 模板
+
+```sh
+#!/bin/sh
+n=$(ls -1 "${INBOX_DIR}" 2>/dev/null | wc -l | tr -d ' ')
+if [ "$n" -eq 0 ]; then
+  echo '{"decision":"skip","reason":"inbox empty"}'
+else
+  echo "{\"decision\":\"run\",\"reason\":\"$n files\",\"context\":{\"count\":$n}}"
+fi
+```
+
+Shell 模板不需要 `set -e`：脚本出错时退出码非 0，okdokit 会按失败策略处理。
+
+## 调试
+
+```bash
+# 干跑：不写状态、不写日志、不推进水位线
+okdo check inbox-triage
+
+# 真跑一次，看它给宿主的输出
+okdo run inbox-triage -p json
+
+# 看历史准入/跳过比例
+okdo status
+
+# 手工把水位线推到现在（例如刚清空过 inbox）
+okdo commit inbox-triage --admit
+```
+
+## 常见错误
+
+| 症状 | 原因 |
+|---|---|
+| 永远走 `run` | 最后一行的 JSON 少 `decision`，或判定写在了 stderr |
+| 永远 `skip` | 输出的 JSON 前面有别的行以 `{` 开头但整体不是对象（只取最后一行，不会误读，但看起来像） |
+| 门控坏了却还在跑 | `OKDO_ON_ERROR=open`（默认）；安全场景设 `closed` |
+| 门控坏了却永远不跑 | 看 `okdo status` 的 skip 率和 `consecutive_skips`；预算默认 6 次会强制准入一次 |
+| 重复处理同一条数据 | 水位线按准入时间推进，重叠窗口 300 秒；幂等处理或调小 `OKDO_OVERLAP` |

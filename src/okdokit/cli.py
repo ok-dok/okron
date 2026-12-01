@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import sys
@@ -167,6 +168,13 @@ def cmd_mcp(args) -> int:
         })
         print(f"mcp {saved['name']} registered ({saved['transport']})")
         return 0
+    if args.mcp_cmd == "serve":
+        from . import hub
+        try:
+            asyncio.run(hub.serve(args.profile))
+        except KeyboardInterrupt:
+            return 0
+        return 0
     if args.mcp_cmd == "export":
         print("okdo: `mcp export` is deprecated and will be removed after v1; "
               "point clients at `okdo mcp serve` instead.", file=sys.stderr)
@@ -233,6 +241,11 @@ def cmd_job(args) -> int:
 
 
 # ---------------------------------------------------------------- 其它
+
+
+def cmd_call(args) -> int:
+    from . import call as call_mod
+    return call_mod.main(args.server, args.tool, args.args, args.allow_write, args.timeout)
 
 
 def cmd_tick(args) -> int:
@@ -341,6 +354,10 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--write", action="store_true")
     q.add_argument("--read-only", action="store_true", help="only servers marked read-only")
     q.set_defaults(func=cmd_mcp)
+    q = m.add_parser("serve")
+    q.add_argument("--profile", choices=("agent", "gate"), default="agent",
+                   help="gate: 只暴露 read_only server 的工具")
+    q.set_defaults(func=cmd_mcp)
 
     p = sub.add_parser("job", help="manage scheduled jobs")
     j = p.add_subparsers(dest="job_cmd", required=True)
@@ -364,6 +381,15 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("name", nargs="?")
     q.add_argument("--limit", type=int, default=10)
     q.set_defaults(func=cmd_job)
+
+    p = sub.add_parser("call", help="call one MCP tool once (for gate scripts; read-only by default)")
+    p.add_argument("server")
+    p.add_argument("tool")
+    p.add_argument("--args", help="JSON object passed as tool arguments")
+    p.add_argument("--allow-write", action="store_true",
+                   help="allow calling a read-write server (job must also opt in)")
+    p.add_argument("--timeout", type=float, help="seconds (default 20)")
+    p.set_defaults(func=cmd_call)
 
     p = sub.add_parser("tick", help="run due jobs (call every minute from system cron)")
     p.add_argument("--now", help="ISO time for testing")

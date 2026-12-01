@@ -39,6 +39,8 @@ def validate(spec: dict) -> dict:
     name = str(spec.get("name") or "")
     if not NAME_RE.match(name):
         raise SystemExit(f"okdo: bad server name {name!r}")
+    if "__" in name:
+        raise SystemExit("okdo: server name must not contain '__' (reserved for tool namespacing)")
     transport = str(spec.get("transport") or ("stdio" if spec.get("command") else "http"))
     if transport not in ("stdio", "http", "sse"):
         raise SystemExit("okdo: --transport must be stdio|http|sse")

@@ -15,7 +15,7 @@
 - [x] 2.4 测试并实现失败策略：崩溃 + `open` 判 run、崩溃 + `closed` 判 skip，断言审计行含 `crashed`
 - [x] 2.5 测试并实现跳过预算：连续 6 次跳过，第 7 次强制 run 且 reason 含预算说明；run 后计数归零
 - [x] 2.6 测试并实现水位线：skip 不推进、run 推进并回退 300 秒重叠窗口；`check` 不写状态与日志
-- [ ] 2.7 在 README 增加一节门控协议说明（判定示例、三种协议、失败策略选择表），并让示例可直接复制运行
+- [x] 2.7 在 README 增加一节门控协议说明（判定示例、三种协议、失败策略选择表），并让示例可直接复制运行
 
 ## 3. Agent harness
 
@@ -34,23 +34,23 @@
 
 ## 5. stdio hub
 
-- [ ] 5.1 写 `tests/fixtures/fake_mcp.py`（30 行 stdio server：2 个读工具、1 个写工具、1 个必失败调用），并能被 `python -m` 启动完成握手
-- [ ] 5.2 测试 `tools/list` 聚合与命名空间：两个假上游都叫 `search` 时返回 `a__search` 与 `b__search`
-- [ ] 5.3 实现 hub 的 server 端与 client 端，使 5.2 绿；`okdo mcp serve` 可被真实 MCP 客户端握手
-- [ ] 5.4 测试 `tools/call` 路由：调用 `a__search` 只命中上游 a，参数原样透传
-- [ ] 5.5 测试 profile 裁剪：`gate` 身份看不到写工具，直接调用写工具名返回拒绝；`agent` 身份可见
-- [ ] 5.6 测试故障隔离：三个上游中一个启动失败，其余工具可列出可调用，失败上游调用返回明确错误
-- [ ] 5.7 测试凭据路径：`secrets/*.json` 权限为 `0600`，hub 读到凭据但 `tools/list` 输出与日志中无凭据片段
-- [ ] 5.8 实现并发连接与单上游超时（默认 10 秒），测试一个上游卡住时 hub 在超时后仍返回其余工具
+- [x] 5.1 写 `tests/fixtures/fake_mcp.py`（30 行 stdio server：2 个读工具、1 个写工具、1 个必失败调用），并能被 `python -m` 启动完成握手
+- [x] 5.2 测试 `tools/list` 聚合与命名空间：两个假上游都叫 `search` 时返回 `a__search` 与 `b__search`
+- [x] 5.3 实现 hub 的 server 端与 client 端，使 5.2 绿；`okdo mcp serve` 可被真实 MCP 客户端握手
+- [x] 5.4 测试 `tools/call` 路由：调用 `a__search` 只命中上游 a，参数原样透传
+- [x] 5.5 测试 profile 裁剪：`gate` 身份看不到写工具，直接调用写工具名返回拒绝；`agent` 身份可见
+- [x] 5.6 测试故障隔离：三个上游中一个启动失败，其余工具可列出可调用，失败上游调用返回明确错误
+- [x] 5.7 测试凭据路径：`secrets/*.json` 权限为 `0600`，hub 读到凭据但 `tools/list` 输出与日志中无凭据片段
+- [x] 5.8 实现并发连接与单上游超时（默认 10 秒），测试一个上游卡住时 hub 在超时后仍返回其余工具
 
 ## 6. okdo call
 
-- [ ] 6.1 测试输出契约：成功时 `{"ok":true,"result":...}` 且退出码 0，失败时 `{"ok":false,"error":{...}}` 且退出码非 0
-- [ ] 6.2 测试默认只读：调用写工具被拒，审计记录一次拒绝；任务声明 `allow_write=true` 且带 `--allow-write` 时放行
-- [ ] 6.3 测试凭据不落入调用方：门控子进程 env/argv 无凭据，调用仍成功；401 时输出不含凭据片段
-- [ ] 6.4 测试超时与输出上限：上游卡住 20 秒后返回超时错误，超长输出被截断并标注
-- [ ] 6.5 实现审计行（时间、server、工具、耗时、结果、run_id 关联），测试 3 次调用产生 3 行且可按 run_id 关联
-- [ ] 6.6 在 `okdo call --help` 与 README 写明"半可信代码、同一用户边界"的隔离说明
+- [x] 6.1 测试输出契约：成功时 `{"ok":true,"result":...}` 且退出码 0，失败时 `{"ok":false,"error":{...}}` 且退出码非 0
+- [x] 6.2 测试默认只读：调用写工具被拒，审计记录一次拒绝；任务声明 `allow_write=true` 且带 `--allow-write` 时放行
+- [x] 6.3 测试凭据不落入调用方：门控子进程 env/argv 无凭据，调用仍成功；401 时输出不含凭据片段
+- [x] 6.4 测试超时与输出上限：上游卡住 20 秒后返回超时错误，超长输出被截断并标注
+- [x] 6.5 实现审计行（时间、server、工具、耗时、结果、run_id 关联），测试 3 次调用产生 3 行且可按 run_id 关联
+- [x] 6.6 在 `okdo call --help` 与 README 写明"半可信代码、同一用户边界"的隔离说明
 
 ## 7. 任务调度
 
@@ -63,17 +63,17 @@
 
 ## 8. 文档与发布
 
-- [ ] 8.1 重写 README：产品定位、五个能力一图、快速开始（安装 → 注册 agent → 注册 mcp → 建任务 → tick）、故障排查
-- [ ] 8.2 增加 `docs/gate-authoring.md`：门控脚本模板（Python/Shell）、常见判定、调试用 `check`
-- [ ] 8.3 增加 `CHANGELOG.md` 与 `v1.0.0` tag 说明，标注 `prototype/` 的删除计划
-- [ ] 8.4 写 `docs/install.md`：pipx / venv / 容器三种安装方式，含 `OKDO_HOME` 挂载说明
+- [x] 8.1 重写 README：产品定位、五个能力一图、快速开始（安装 → 注册 agent → 注册 mcp → 建任务 → tick）、故障排查
+- [x] 8.2 增加 `docs/gate-authoring.md`：门控脚本模板（Python/Shell）、常见判定、调试用 `check`
+- [x] 8.3 增加 `CHANGELOG.md` 与 `v1.0.0` tag 说明，标注 `prototype/` 的删除计划
+- [x] 8.4 写 `docs/install.md`：pipx / venv / 容器三种安装方式，含 `OKDO_HOME` 挂载说明
 
 ## 9. 集成验证
 
-- [ ] 9.1 端到端：假上游 + 门控 + echo harness + `tick`，空跑 0 次 worker、有数据 1 次 worker，断言 run record
-- [ ] 9.2 Hermes 互操作回归：`--script` 指向 `okdo run` 时，跳过返回 `{"wakeAgent": false}`，准入返回 `{"wakeAgent": true}`
-- [ ] 9.3 跨宿主回归：同一门控分别以 `-p hermes/exit/json` 跑三种宿主消费路径，结果一致
-- [ ] 9.4 性能基线：记录 hub 冷启动（3 个本地上游）与 `okdo call` 单次耗时，写入 `docs/perf.md`
+- [x] 9.1 端到端：假上游 + 门控 + echo harness + `tick`，空跑 0 次 worker、有数据 1 次 worker，断言 run record
+- [x] 9.2 Hermes 互操作回归：`--script` 指向 `okdo run` 时，跳过返回 `{"wakeAgent": false}`，准入返回 `{"wakeAgent": true}`
+- [x] 9.3 跨宿主回归：同一门控分别以 `-p hermes/exit/json` 跑三种宿主消费路径，结果一致
+- [x] 9.4 性能基线：记录 hub 冷启动（3 个本地上游）与 `okdo call` 单次耗时，写入 `docs/perf.md`
 
 ## Workflow follow-up
 

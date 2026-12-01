@@ -1,0 +1,152 @@
+"""okdokit.hub — 用一个 stdio MCP 条目聚合所有上游 server。
+
+对 Agent 是一个 server，对每个上游是 client。工具名以 ``server__tool``
+命名空间化；`profile=gate` 只暴露只读 server 的工具。单个上游起不来时，
+其余上游照常可用。
+
+只有这里 import MCP SDK；其余模块只调用 :func:`serve` 与 :func:`load_upstreams`。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass, field
+
+import mcp.types as types
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.server.lowlevel import Server
+from mcp.server.stdio import stdio_server
+
+from . import core
+from . import mcp as registry
+
+CONNECT_TIMEOUT_S = core.env_float("OKDO_HUB_CONNECT_TIMEOUT", 10.0)
+CALL_TIMEOUT_S = core.env_float("OKDO_HUB_CALL_TIMEOUT", 120.0)
+
+
+@dataclass
+class Upstream:
+    name: str
+    session: ClientSession
+    tools: list[types.Tool] = field(default_factory=list)
+    read_only: bool = True
+
+
+def _merge_secrets(spec: dict) -> dict:
+    """把 secrets/<name>.json 合并进 env（stdio）或 headers（http）。"""
+    data = core.read_json(core.home() / "secrets" / f"{spec['name']}.json", {}) or {}
+    if not isinstance(data, dict):
+        return {"env": spec.get("env") or {}, "headers": spec.get("headers") or {}}
+    if spec["transport"] == "stdio":
+        env = dict(spec.get("env") or {})
+        env.update({str(k): str(v) for k, v in data.items() if k not in ("headers",)})
+        return {"env": env, "headers": {}}
+    headers = dict(spec.get("headers") or {})
+    headers.update({str(k): str(v) for k, v in (data.get("headers") or data).items()})
+    return {"env": {}, "headers": headers}
+
+
+@asynccontextmanager
+async def connect(spec: dict):
+    """打开一个上游会话；退出时按相反顺序关闭。"""
+    merged = _merge_secrets(spec)
+    if spec["transport"] == "stdio":
+        env = dict(os.environ)
+        env.update(merged["env"])
+        params = StdioServerParameters(command=spec["command"], args=spec.get("args") or [], env=env)
+        transport_cm = stdio_client(params)
+    else:
+        from mcp.client.streamable_http import streamablehttp_client
+        transport_cm = streamablehttp_client(spec["url"], headers=merged["headers"] or None)
+
+    async with AsyncExitStack() as stack:
+        streams = await stack.enter_async_context(transport_cm)
+        read, write = streams[0], streams[1]
+        session = await stack.enter_async_context(ClientSession(read, write))
+        await session.initialize()
+        yield session
+
+
+async def load_upstreams(profile: str = "agent") -> tuple[list[Upstream], list[AsyncExitStack], list[dict]]:
+    """连接所有已启用上游；返回 (成功的上游, 需要关闭的栈, 失败清单)。"""
+    specs = [s for s in registry.load_all(only_enabled=True)
+             if profile != "gate" or s.get("read_only", True)]
+    upstreams: list[Upstream] = []
+    stacks: list[AsyncExitStack] = []
+    failures: list[dict] = []
+
+    for spec in specs:
+        stack = AsyncExitStack()
+        await stack.__aenter__()
+        try:
+            async with asyncio.timeout(CONNECT_TIMEOUT_S):
+                session = await stack.enter_async_context(connect(spec))
+                listed = await session.list_tools()
+        except Exception as exc:  # 单个上游失败不影响整体
+            await stack.aclose()
+            failures.append({"server": spec["name"], "error": f"{type(exc).__name__}: {exc}"})
+            core.append_log({"kind": "hub", "action": "upstream_failed",
+                             "server": spec["name"], "error": str(exc)[:200]})
+            continue
+        stacks.append(stack)
+        upstreams.append(Upstream(name=spec["name"], session=session, tools=list(listed.tools),
+                                  read_only=bool(spec.get("read_only", True))))
+    return upstreams, stacks, failures
+
+
+def build_server(upstreams: list[Upstream], profile: str = "agent") -> Server:
+    server = Server("okdokit-hub")
+    index: dict[str, tuple[Upstream, str]] = {}
+    tools: list[types.Tool] = []
+
+    for up in upstreams:
+        for tool in up.tools:
+            qualified = f"{up.name}__{tool.name}"
+            if qualified in index:
+                continue
+            index[qualified] = (up, tool.name)
+            tools.append(types.Tool(
+                name=qualified,
+                description=(f"[{up.name}] {tool.description}".strip() if tool.description else f"[{up.name}]"),
+                inputSchema=tool.inputSchema,
+                annotations=tool.annotations,
+            ))
+
+    @server.list_tools()
+    async def _list_tools() -> list[types.Tool]:
+        return tools
+
+    @server.call_tool()
+    async def _call_tool(name: str, arguments: dict | None) -> types.CallToolResult:
+        entry = index.get(name)
+        if entry is None:
+            raise ValueError(f"unknown tool {name!r} (available: {', '.join(sorted(index)[:5])}...)")
+        up, real = entry
+        try:
+            return await asyncio.wait_for(up.session.call_tool(real, arguments or {}),
+                                          timeout=CALL_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=f"upstream {up.name} timed out")],
+                isError=True)
+
+    _ = profile  # 工具面在选上游时已裁剪，这里保留参数便于日志/扩展
+    return server
+
+
+async def serve(profile: str = "agent") -> None:
+    upstreams, stacks, failures = await load_upstreams(profile)
+    server = build_server(upstreams, profile)
+    core.append_log({"kind": "hub", "action": "serve_start", "profile": profile,
+                     "upstreams": [u.name for u in upstreams],
+                     "tools": sum(len(u.tools) for u in upstreams),
+                     "failed": [f["server"] for f in failures]})
+    try:
+        async with stdio_server() as (read, write):
+            await server.run(read, write, server.create_initialization_options())
+    finally:
+        for stack in reversed(stacks):
+            await stack.aclose()

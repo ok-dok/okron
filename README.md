@@ -103,6 +103,27 @@ else:
 
 连续跳过达到 `OKDO_MAX_SKIPS`（默认 6）会强制准入一次，避免"门控坏了却永远不跑"。
 
+## 把 MCP 接给 Agent
+
+Agent 只需要一个条目，就能用上所有已登记的上游：
+
+```json
+{"mcpServers": {"okdo": {"command": "okdo", "args": ["mcp", "serve"]}}}
+```
+
+工具名是 `server__tool`（双下划线命名空间），`--profile gate` 只暴露标记为只读的 server。
+
+门控取数走 CLI，不需要 MCP 客户端，也不需要自己管 token：
+
+```bash
+okdo call inbox list_new --args '{"limit":10}'
+# {"ok":true,"result":{"content":[{"type":"text","text":"..."}]}}
+```
+
+默认只读：写工具要注册时 `--read-write`，调用时再显式 `--allow-write`，两道都要过。
+
+**隔离边界**：门控是半可信代码，同一用户下它本来就能读到 `secrets/`。`okdo call` 保证的是凭据**不进入**门控的环境变量、命令行参数和日志，并且每次调用可审计——它不是沙箱。要强隔离得用独立 UID 或常驻 broker，那是另一个能力。
+
 ## 设计要点
 
 - **判定先于会话**：门控在 Agent 会话创建前执行，跳过的成本是一次本地进程。
