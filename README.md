@@ -45,12 +45,63 @@ okdo job add inbox-triage \
 * * * * *  okdo tick >> ~/.okdokit/tick.log 2>&1
 ```
 
+内置四个 harness preset，等价的原始命令如下：
+
+| preset | 实际执行 | 提示词投递 |
+|---|---|---|
+| `claude` | `claude -p "{{prompt}}"` | argv |
+| `codex` | `codex exec "{{prompt}}"` | argv |
+| `hermes` | `hermes chat -q "{{prompt}}"` | argv |
+| `echo` | `/bin/cat` | stdin（测试用） |
+
 门控脚本只做一件事：把判定写到 stdout 最后一行。
 
 ```python
 # ~/.okdokit/gates/inbox-triage.py
 print('{"v":1,"decision":"skip","reason":"inbox empty"}')   # 或 decision=run + context
 ```
+
+## 门控怎么写
+
+一个门控就是一个可执行脚本（`.py` / `.sh` 都行），退出码只表示它自己有没有坏，决定写在 stdout 最后一行：
+
+```python
+#!/usr/bin/env python3
+import json, os, time
+from pathlib import Path
+
+inbox = Path(os.environ["INBOX_DIR"])
+since = float(os.environ.get("GATE_LAST_ADMIT_TS") or 0)   # 已扣除重叠窗口
+fresh = [p.name for p in inbox.iterdir() if p.is_file() and p.stat().st_mtime > since]
+
+if not fresh:
+    print(json.dumps({"v": 1, "decision": "skip", "reason": "inbox: nothing new"}))
+else:
+    print(json.dumps({
+        "v": 1, "decision": "run",
+        "reason": f"{len(fresh)} new file(s)",
+        "context": {"new_files": fresh, "checked_at": time.time()},
+    }))
+```
+
+`context` 会以 `## Gate Context` 段落追加到任务提示词后面，worker 不用再去查一遍。
+
+**三种输出协议**（`okdo run <gate> -p <protocol>`）：
+
+| 协议 | 准入 | 跳过 | 谁用 |
+|---|---|---|---|
+| `hermes` | `{"wakeAgent": true}` | `{"wakeAgent": false}` | Hermes cron、OpenClaw |
+| `exit` | 退出码 0 | 退出码 10，stdout 为空 | 只认退出码的调度器 |
+| `json` | 原样输出判定对象 | 同左 | 自己写的调度器 |
+
+**失败策略**（`OKDO_ON_ERROR`）：
+
+| 问题 | 策略 | 适用 |
+|---|---|---|
+| 有活吗？ | `open`（默认） | 漏跑比多跑贵时 |
+| 能不能安全执行？ | `closed` | 多跑一次会写脏数据时 |
+
+连续跳过达到 `OKDO_MAX_SKIPS`（默认 6）会强制准入一次，避免"门控坏了却永远不跑"。
 
 ## 设计要点
 

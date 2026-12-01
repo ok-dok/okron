@@ -1,0 +1,213 @@
+"""okdokit.core — 宿主无关的基础设施：路径、状态、日志、锁、cron 解析。
+
+GATE/1 判定与协议输出在 :mod:`okdokit.gate`，这里只放"谁都要用"的东西。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from datetime import datetime
+from pathlib import Path
+
+# ------------------------------------------------------------------ 路径
+
+
+def home() -> Path:
+    """状态目录。每次调用都读环境变量，方便测试与 `--home` 覆盖。"""
+    return Path(os.environ.get("OKDO_HOME") or (Path.home() / ".okdokit"))
+
+
+def install_dir() -> Path:
+    return Path(__file__).resolve().parent
+
+
+def gate_dirs() -> list[Path]:
+    """门控脚本搜索路径：`OKDO_GATE_DIRS`（路径分隔符分隔）→ 状态目录 → 安装目录。"""
+    dirs: list[Path] = []
+    extra = os.environ.get("OKDO_GATE_DIRS")
+    if extra:
+        dirs.extend(Path(p) for p in extra.split(os.pathsep) if p)
+    dirs.extend([home() / "gates", install_dir() / "gates"])
+    return dirs
+
+
+def env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def on_error_policy() -> str:
+    """门控故障时的策略：open（当作有活）/ closed（当作没活）。"""
+    return (os.environ.get("OKDO_ON_ERROR") or "open").strip().lower()
+
+
+def ensure_dirs() -> None:
+    for sub in ("agents", "mcp", "jobs", "state", "runs", "locks", "generated", "gates", "secrets"):
+        (home() / sub).mkdir(parents=True, exist_ok=True)
+
+
+def read_json(path: Path, default=None):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path: Path, obj) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(path)
+
+
+def iso(ts: float | None) -> str:
+    return "" if not ts else time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(ts))
+
+
+def normalize_args(values) -> list[str]:
+    """允许 `--args '["-y","pkg"]'` 的 JSON 写法，避免以短横线开头的参数被 argparse 吞掉。"""
+    if isinstance(values, str):
+        values = [values]
+    vals = list(values or [])
+    if len(vals) == 1 and str(vals[0]).strip().startswith("["):
+        try:
+            parsed = json.loads(vals[0])
+            if isinstance(parsed, list):
+                return [str(v) for v in parsed]
+        except ValueError:
+            pass
+    return [str(v) for v in vals]
+
+
+# ------------------------------------------------------------------ 日志
+
+
+def append_log(row: dict) -> None:
+    try:
+        path = home() / "log.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        row.setdefault("ts", iso(time.time()))
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+# ------------------------------------------------------------------ 锁
+
+
+def acquire_lock(name: str, stale_s: float = 7200) -> Path | None:
+    """O_EXCL 锁；持有者崩了按 mtime 判定 stale。返回锁路径或 None。"""
+    path = home() / "locks" / f"{name}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        try:
+            if time.time() - path.stat().st_mtime > stale_s:
+                path.unlink(missing_ok=True)
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            else:
+                return None
+        except OSError:
+            return None
+    with os.fdopen(fd, "w") as fh:
+        fh.write(f"{os.getpid()} {iso(time.time())}")
+    return path
+
+
+def release_lock(path: Path | None) -> None:
+    if path:
+        path.unlink(missing_ok=True)
+
+
+# ------------------------------------------------------------------ cron
+
+_FIELD_RE = re.compile(r"^\*(\/\d+)?$|^\d+(-\d+)?(\/\d+)?$")
+
+
+def _parse_field(text: str, lo: int, hi: int) -> set[int]:
+    values: set[int] = set()
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            raise ValueError("empty cron field")
+        step = 1
+        if "/" in part:
+            part, step_s = part.split("/", 1)
+            step = int(step_s)
+            if step <= 0:
+                raise ValueError("bad step")
+        if part == "*":
+            start, end = lo, hi
+        elif "-" in part:
+            a, b = part.split("-", 1)
+            start, end = int(a), int(b)
+        else:
+            start = end = int(part)
+        if start < lo or end > hi or start > end:
+            raise ValueError(f"out of range: {part}")
+        values.update(range(start, end + 1, step))
+    return values
+
+
+def parse_cron(expr: str) -> dict:
+    fields = expr.split()
+    if len(fields) != 5:
+        raise ValueError(f"need 5 cron fields, got {len(fields)}: {expr!r}")
+    return {
+        "minutes": _parse_field(fields[0], 0, 59),
+        "hours": _parse_field(fields[1], 0, 23),
+        "doms": _parse_field(fields[2], 1, 31),
+        "months": _parse_field(fields[3], 1, 12),
+        "dows": {d % 7 for d in _parse_field(fields[4], 0, 7)},
+        "dom_restricted": fields[2] != "*",
+        "dow_restricted": fields[4] != "*",
+    }
+
+
+def cron_matches(parsed: dict, dt: datetime) -> bool:
+    if dt.minute not in parsed["minutes"] or dt.hour not in parsed["hours"] or dt.month not in parsed["months"]:
+        return False
+    dom_ok = dt.day in parsed["doms"]
+    dow_ok = (dt.weekday() + 1) % 7 in parsed["dows"]  # Python Mon=0 → cron Sun=0
+    if parsed["dom_restricted"] and parsed["dow_restricted"]:
+        return dom_ok or dow_ok
+    return dom_ok and dow_ok
+
+
+_INTERVAL_RE = re.compile(r"^(?:every\s+)?(\d+)\s*([smh])$")
+
+
+def parse_schedule(text: str) -> dict:
+    text = (text or "").strip()
+    m = _INTERVAL_RE.match(text)
+    if m:
+        n, unit = int(m.group(1)), m.group(2)
+        return {"kind": "interval", "seconds": n * {"s": 1, "m": 60, "h": 3600}[unit], "raw": text}
+    parse_cron(text)  # validate
+    return {"kind": "cron", "expr": text, "raw": text}
+
+
+def job_is_due(job: dict, now: datetime | None = None) -> bool:
+    now = now or datetime.now()
+    sched = job.get("schedule") or {}
+    if sched.get("kind") == "interval":
+        last = float(job.get("last_run_at") or 0)
+        return (now.timestamp() - last) >= max(1, int(sched.get("seconds") or 60))
+    slot = now.strftime("%Y-%m-%dT%H:%M")
+    if job.get("last_slot") == slot:
+        return False
+    return cron_matches(parse_cron(sched.get("expr", "")), now)

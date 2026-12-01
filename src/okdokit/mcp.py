@@ -1,0 +1,175 @@
+"""okdokit.mcp — MCP server 定义注册表与多格式导出。
+
+okdo 只持有"怎么连"的定义（command/args/env 或 url/headers），
+凭据由 :mod:`okdokit.hub` 或宿主自己持有。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from . import core
+
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
+
+
+def server_path(name: str) -> Path:
+    return core.home() / "mcp" / f"{name}.json"
+
+
+def load(name: str) -> dict:
+    data = core.read_json(server_path(name))
+    if not data:
+        raise SystemExit(f"okdo: unknown mcp server {name!r} (okdo mcp list)")
+    return data
+
+
+def load_all(only_enabled: bool = False) -> list[dict]:
+    out = []
+    for path in sorted((core.home() / "mcp").glob("*.json")):
+        data = core.read_json(path)
+        if data and (not only_enabled or data.get("enabled", True)):
+            out.append(data)
+    return out
+
+
+def validate(spec: dict) -> dict:
+    name = str(spec.get("name") or "")
+    if not NAME_RE.match(name):
+        raise SystemExit(f"okdo: bad server name {name!r}")
+    transport = str(spec.get("transport") or ("stdio" if spec.get("command") else "http"))
+    if transport not in ("stdio", "http", "sse"):
+        raise SystemExit("okdo: --transport must be stdio|http|sse")
+    if transport == "stdio" and not spec.get("command"):
+        raise SystemExit("okdo: stdio server needs --command")
+    if transport in ("http", "sse") and not spec.get("url"):
+        raise SystemExit("okdo: http/sse server needs --url")
+    env = {}
+    for item in spec.get("env") or []:
+        if isinstance(item, dict):
+            env.update({str(k): str(v) for k, v in item.items()})
+        else:
+            k, _, v = str(item).partition("=")
+            if not k:
+                raise SystemExit(f"okdo: bad --env {item!r} (want K=V)")
+            env[k] = v
+    headers = {}
+    for item in spec.get("headers") or []:
+        if isinstance(item, dict):
+            headers.update({str(k): str(v) for k, v in item.items()})
+        else:
+            k, _, v = str(item).partition(":")
+            if not k:
+                raise SystemExit(f"okdo: bad --header {item!r} (want 'Name: value')")
+            headers[k.strip()] = v.strip()
+    return {
+        "name": name, "transport": transport,
+        "command": spec.get("command") or None,
+        "args": core.normalize_args(spec.get("args")),
+        "env": env,
+        "url": spec.get("url") or None,
+        "headers": headers,
+        "read_only": bool(spec.get("read_only", True)),
+        "enabled": bool(spec.get("enabled", True)),
+        "description": spec.get("description") or "",
+    }
+
+
+def add(spec: dict) -> dict:
+    core.ensure_dirs()
+    spec = validate(spec)
+    core.write_json(server_path(spec["name"]), spec)
+    core.append_log({"kind": "mcp", "action": "add", "server": spec["name"]})
+    return spec
+
+
+def remove(name: str) -> bool:
+    path = server_path(name)
+    existed = path.exists()
+    path.unlink(missing_ok=True)
+    if existed:
+        core.append_log({"kind": "mcp", "action": "remove", "server": name})
+    return existed
+
+
+# ---------------------------------------------------------------- 导出
+
+
+def _plain(server: dict) -> dict:
+    if server["transport"] == "stdio":
+        entry = {"command": server["command"], "args": server.get("args") or []}
+        if server.get("env"):
+            entry["env"] = server["env"]
+        return entry
+    entry = {"type": server["transport"], "url": server["url"]}
+    if server.get("headers"):
+        entry["headers"] = server["headers"]
+    return entry
+
+
+def export_claude(servers: list[dict]) -> str:
+    """Claude Code / Cursor / 多数客户端通用的 mcpServers JSON。"""
+    return json.dumps({"mcpServers": {s["name"]: _plain(s) for s in servers}},
+                      ensure_ascii=False, indent=1)
+
+
+def _toml_str(value: str) -> str:
+    return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def export_codex(servers: list[dict]) -> str:
+    lines = []
+    for s in servers:
+        lines.append(f"[mcp_servers.{s['name']}]")
+        if s["transport"] == "stdio":
+            lines.append(f"command = {_toml_str(s['command'])}")
+            if s.get("args"):
+                lines.append("args = [" + ", ".join(_toml_str(a) for a in s["args"]) + "]")
+            for k, v in (s.get("env") or {}).items():
+                lines.append(f"env = {{ {_toml_str(k)} = {_toml_str(v)} }}")
+        else:
+            lines.append(f"url = {_toml_str(s['url'])}")
+            for k, v in (s.get("headers") or {}).items():
+                lines.append(f"http_headers = {{ {_toml_str(k)} = {_toml_str(v)} }}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def export_hermes(servers: list[dict]) -> str:
+    lines = ["mcp_servers:"]
+    for s in servers:
+        lines.append(f"  {s['name']}:")
+        lines.append(f"    enabled: {'true' if s.get('enabled', True) else 'false'}")
+        if s["transport"] == "stdio":
+            lines.append(f"    command: {json.dumps(s['command'])}")
+            if s.get("args"):
+                lines.append("    args: " + json.dumps(s["args"], ensure_ascii=False))
+            if s.get("env"):
+                lines.append("    env: " + json.dumps(s["env"], ensure_ascii=False))
+        else:
+            lines.append(f"    url: {json.dumps(s['url'])}")
+            if s.get("headers"):
+                lines.append("    headers: " + json.dumps(s["headers"], ensure_ascii=False))
+    return "\n".join(lines) + "\n"
+
+
+EXPORTERS = {"claude": export_claude, "generic": export_claude, "codex": export_codex, "hermes": export_hermes}
+
+
+def export(target: str, only_readonly: bool = False) -> str:
+    if target not in EXPORTERS:
+        raise SystemExit(f"okdo: unknown target {target!r} (claude|generic|codex|hermes)")
+    servers = [s for s in load_all(only_enabled=True) if not only_readonly or s.get("read_only", True)]
+    return EXPORTERS[target](servers)
+
+
+def write_generated(target: str, only_readonly: bool = False) -> Path:
+    """把导出结果落盘，返回路径（供 {{mcp_config}} 展开）。"""
+    core.ensure_dirs()
+    text = export(target, only_readonly=only_readonly)
+    suffix = {"claude": "json", "generic": "json", "codex": "toml", "hermes": "yaml"}[target]
+    path = core.home() / "generated" / f"mcp.{target}.{suffix}"
+    path.write_text(text, encoding="utf-8")
+    return path

@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "okdokit"
+version = "0.9.0"
+description = "定时任务先过闸，再唤起 Agent：与宿主无关的门控编排层"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "meisheng" }]
+keywords = ["cron", "agent", "gate", "mcp", "automation"]
+classifiers = [
+  "Environment :: Console",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+dependencies = []
+
+[project.optional-dependencies]
+hub = ["mcp>=1.0,<2"]
+dev = ["pytest>=8", "pytest-timeout>=2"]
+
+[project.scripts]
+okdo = "okdokit.cli:main"
+
+[project.urls]
+Repository = "https://codeup.aliyun.com/65f3c291694f425d2772acd1/okdokit"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/okdokit"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+  "slow: 需要真实子进程或较长等待",
+]
