@@ -9,7 +9,9 @@ import json
 import os
 import re
 import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -106,6 +108,56 @@ def normalize_args(values) -> list[str]:
     return [str(v) for v in vals]
 
 
+# ------------------------------------------------------------------ 锁
+
+
+_LOCK_REGISTRY: dict[str, threading.Lock] = {}
+_REGISTRY_GUARD = threading.Lock()
+
+
+def _thread_lock(key: str) -> threading.Lock:
+    with _REGISTRY_GUARD:
+        return _LOCK_REGISTRY.setdefault(key, threading.Lock())
+
+
+@contextmanager
+def _flock(name: str):
+    """跨进程排他锁（``state/<name>.lock``）；没有 fcntl 的平台退化为不加锁。"""
+    path = home() / "state" / f"{name}.lock"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fh = path.open("a+")
+    except OSError:
+        yield
+        return
+    try:
+        try:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        except (ImportError, OSError):
+            pass
+        yield
+    finally:
+        try:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except (ImportError, OSError):
+            pass
+        fh.close()
+
+
+@contextmanager
+def file_lock(name: str):
+    """进程内线程锁 + 跨进程 flock。
+
+    `tick` 并发后，门控状态、日志这类"读—改—写"临界区必须串行化：
+    线程锁挡住同一进程里的多个任务，flock 挡住 cron tick 与手工 `okdo run`。
+    """
+    with _thread_lock(name):
+        with _flock(name):
+            yield
+
+
 # ------------------------------------------------------------------ 日志
 
 
@@ -113,10 +165,14 @@ def append_log(row: dict) -> None:
     try:
         path = home() / "log.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
-        _rotate_log(path)
         row.setdefault("ts", iso(time.time()))
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        line = json.dumps(row, ensure_ascii=False) + "\n"
+        # 轮转与写入必须在同一把锁里：否则 rename 走当前文件后，
+        # 还在写的线程会把行追加到归档文件里，甚至写进已被替换掉的 inode。
+        with file_lock("log"):
+            _rotate_log(path)
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
     except OSError:
         pass
 

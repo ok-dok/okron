@@ -227,7 +227,9 @@ def tick(now: datetime | None = None, max_parallel: int | None = None) -> list[d
         for future, name in futures.items():
             try:
                 results[name] = future.result()
-            except Exception as exc:  # 单个任务炸掉不影响本轮其余任务
+            except KeyboardInterrupt:
+                raise
+            except BaseException as exc:  # 含 SystemExit：坏任务不能掀翻整轮 tick
                 core.append_log({"kind": "run", "job": name, "status": "error",
                                  "error": f"{type(exc).__name__}: {exc}"})
                 results[name] = None

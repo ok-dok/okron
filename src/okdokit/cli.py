@@ -92,15 +92,22 @@ def cmd_status(args) -> int:
 
 
 def cmd_commit(args) -> int:
-    import time as _t
-    st = gate_mod.load_gate_state(args.gate)
-    if args.admit:
-        st["last_admit_at"] = _t.time()
-    if args.cursor is not None:
-        st["cursor"] = args.cursor
-    gate_mod.save_gate_state(args.gate, st)
+    cleared = False
+    with core.file_lock(f"gate-{args.gate}"):
+        st = gate_mod.load_gate_state(args.gate)
+        if args.admit:
+            st["last_admit_at"] = time.time()
+            # 人工放行 = 我已经知道门控坏过：顺手把断路器合上，
+            # 否则只能干等 not_before 到点（最长约 80 分钟）。
+            cleared = bool(st.pop("not_before", None)) or bool(st.get("consecutive_errors"))
+            st.pop("consecutive_errors", None)
+            st.pop("last_error", None)
+        if args.cursor is not None:
+            st["cursor"] = args.cursor
+        gate_mod.save_gate_state(args.gate, st)
     print(json.dumps({"committed": True, "gate": args.gate, "cursor": args.cursor,
-                      "last_admit_at": core.iso(st.get("last_admit_at"))}))
+                      "last_admit_at": core.iso(st.get("last_admit_at")),
+                      "circuit_cleared": cleared}))
     return 0
 
 

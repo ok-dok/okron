@@ -195,20 +195,23 @@ def apply_gate_state(st: dict, verdict: dict) -> dict:
 
 def evaluate_gate(name: str, env_extra: dict | None = None) -> dict:
     core.ensure_dirs()
-    gate = resolve_gate(name)
-    st = load_gate_state(name)
-    verdict = decide(name, gate, st, env_extra=env_extra)
-    st = apply_gate_state(st, verdict)
-    save_gate_state(name, st)
-    core.append_log({"kind": "gate", "gate": name, "decision": verdict["decision"],
-                     "reason": verdict.get("reason", ""), "source": verdict.get("source", ""),
-                     "ms": verdict.get("ms", 0), "error": (verdict.get("error") or "")[:200]})
-    if verdict.get("source") == "circuit":
-        core.append_log({"kind": "alert", "code": "circuit_open", "gate": name,
-                         "message": verdict.get("reason", ""),
-                         "errors": st.get("consecutive_errors", 0),
-                         "retry_at": core.iso(verdict.get("not_before")),
-                         "last_error": (st.get("last_error") or "")[:200]})
+    # 同一门控可能被多个任务共用：读—跑—写必须串行，否则并发的两次评估
+    # 会各自读到旧状态再互相覆盖（计数丢失、水位线回退），门控脚本也会被并发执行。
+    with core.file_lock(f"gate-{name}"):
+        gate = resolve_gate(name)
+        st = load_gate_state(name)
+        verdict = decide(name, gate, st, env_extra=env_extra)
+        st = apply_gate_state(st, verdict)
+        save_gate_state(name, st)
+        core.append_log({"kind": "gate", "gate": name, "decision": verdict["decision"],
+                         "reason": verdict.get("reason", ""), "source": verdict.get("source", ""),
+                         "ms": verdict.get("ms", 0), "error": (verdict.get("error") or "")[:200]})
+        if verdict.get("source") == "circuit":
+            core.append_log({"kind": "alert", "code": "circuit_open", "gate": name,
+                             "message": verdict.get("reason", ""),
+                             "errors": st.get("consecutive_errors", 0),
+                             "retry_at": core.iso(verdict.get("not_before")),
+                             "last_error": (st.get("last_error") or "")[:200]})
     verdict["gate"] = name
     return verdict
 

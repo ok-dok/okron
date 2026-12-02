@@ -87,9 +87,18 @@ okdo job add inbox-triage --schedule "*/30 * * * *" \
 }
 ```
 
-扁平写法仍然可用，按传输类型解释：stdio 全部当环境变量，http 全部当请求头。嵌套值会被跳过并记日志，不会把 `str(dict)` 塞进环境变量。
+扁平写法仍然可用，按传输类型解释：stdio 全部当环境变量，http 全部当请求头。嵌套值会被跳过并记日志，不会把 `str(dict)` 塞进环境变量。`env`/`headers` 写成了非对象（字符串、数组）同样只跳过并记 `secrets_bad_shape`，不会让连接崩掉。
 
 凭据只由 okdokit 进程读取，不进入门控脚本的 env/argv，也不会被 `mcp export` 导出。
+
+## 迁移：`sse` 传输已移除
+
+HTTP+SSE 在 2025-03-26 被规范弃用，`okdokit` 只支持 `stdio` 和 `http`。旧的 `$OKDO_HOME/mcp/*.json` 里如果还留着 `"transport": "sse"`，`okdo call` 和 `okdo mcp export` 会直接拒绝并提示重加，不会静默按 http 连接。迁移方式：
+
+```bash
+okdo mcp remove old
+okdo mcp add old --url https://example.com/mcp    # 默认 --transport http
+```
 
 ## 目录
 

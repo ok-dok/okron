@@ -9,6 +9,11 @@ from __future__ import annotations
 import os
 import time
 
+_START_LOG = os.environ.get("FAKE_START_LOG")
+if _START_LOG:
+    with open(_START_LOG, "a", encoding="utf-8") as _fh:
+        _fh.write(f"{os.environ.get('FAKE_NAME', 'fake')} {time.time()}\n")
+
 if os.environ.get("FAKE_STUCK"):
     time.sleep(float(os.environ["FAKE_STUCK"]))
 

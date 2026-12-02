@@ -135,5 +135,5 @@ okdo commit inbox-triage --admit
 | 永远 `skip` | 输出的 JSON 前面有别的行以 `{` 开头但整体不是对象（只取最后一行，不会误读，但看起来像） |
 | 门控坏了却还在跑 | `OKDO_ON_ERROR=open`（默认）；安全场景设 `closed` |
 | 门控坏了却永远不跑 | 看 `okdo status` 的 skip 率和 `consecutive_skips`；预算默认 6 次会强制准入一次 |
-| 连续报错后突然不跑了 | 断路器打开了：连续 `OKDO_MAX_ERRORS` 次失败会暂停门控并退避（默认 300s 起，指数增长）。`okdo status` 会打印 `⚠ circuit open` 和重试时间；修好脚本后可用 `okdo commit <gate> --admit` 立即恢复 |
+| 连续报错后突然不跑了 | 断路器打开了：连续 `OKDO_MAX_ERRORS` 次失败会暂停门控并退避（默认 300s 起，指数增长）。`okdo status` 会打印 `⚠ circuit open` 和重试时间；修好脚本后用 `okdo commit <gate> --admit` 立即恢复——它会同时清掉 `not_before` 和连续失败计数 |
 | 重复处理同一条数据 | 水位线按准入时间推进，重叠窗口 300 秒；幂等处理或调小 `OKDO_OVERLAP` |

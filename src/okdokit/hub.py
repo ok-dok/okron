@@ -30,8 +30,9 @@ MAX_PARALLEL_CONNECTS = core.env_int("OKDO_HUB_PARALLEL", 8)
 
 
 class _UpstreamFailed(Exception):
-    def __init__(self, name: str, exc: BaseException):
-        super().__init__(f"{type(exc).__name__}: {exc}")
+    def __init__(self, name: str, exc):
+        detail = exc if isinstance(exc, str) else f"{type(exc).__name__}: {exc}"
+        super().__init__(detail)
         self.name = name
         self.original = exc
 
@@ -66,6 +67,17 @@ def _warn_permissions(path, server: str) -> None:
                          "message": f"{path} is {oct(mode)}, should be 0o600"})
 
 
+def _section(name: str, label: str, value) -> dict:
+    """secrets 的 `env` / `headers` 必须是对象；写错形状只跳过并告警，不让整个连接炸掉。"""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        core.append_log({"kind": "alert", "code": "secrets_bad_shape", "server": name,
+                         "error": f"{label} is {type(value).__name__}"})
+        return {}
+    return value
+
+
 def _merge_secrets(spec: dict) -> dict:
     """secrets/<name>.json → 连接参数。
 
@@ -95,8 +107,8 @@ def _merge_secrets(spec: dict) -> dict:
         if extra:
             core.append_log({"kind": "hub", "action": "secret_ignored_keys",
                              "server": name, "keys": extra})
-        env.update(_scalar_map(name, "env", data.get("env") or {}))
-        headers.update(_scalar_map(name, "headers", data.get("headers") or {}))
+        env.update(_scalar_map(name, "env", _section(name, "env", data.get("env"))))
+        headers.update(_scalar_map(name, "headers", _section(name, "headers", data.get("headers"))))
     elif spec.get("transport") == "stdio":
         env.update(_scalar_map(name, "env", data))
     else:
@@ -107,8 +119,17 @@ def _merge_secrets(spec: dict) -> dict:
 @asynccontextmanager
 async def connect(spec: dict):
     """打开一个上游会话；退出时按相反顺序关闭。"""
+    transport = spec.get("transport")
+    if transport not in ("stdio", "http"):
+        # 历史定义里可能存着已删除的 sse：明确拒绝并给出迁移提示，
+        # 不能默默按 http 处理（那会变成"连不上"的网络问题假象）。
+        core.append_log({"kind": "alert", "code": "mcp_transport_removed",
+                         "server": spec.get("name"), "transport": str(transport)})
+        raise _UpstreamFailed(str(spec.get("name") or "?"),
+                              f"transport {transport!r} was removed (HTTP+SSE deprecated 2025-03-26); "
+                              "re-add this server with --transport http")
     merged = _merge_secrets(spec)
-    if spec["transport"] == "stdio":
+    if transport == "stdio":
         env = dict(os.environ)
         env.update(merged["env"])
         params = StdioServerParameters(command=spec["command"], args=spec.get("args") or [], env=env)

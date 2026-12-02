@@ -99,7 +99,8 @@ def test_hub_secrets_are_injected_but_never_listed(okdo_home, monkeypatch):
 
 
 def test_stuck_upstream_times_out_but_others_survive(okdo_home, monkeypatch):
-    monkeypatch.setenv("OKDO_HUB_CONNECT_TIMEOUT", "1")
+    # 3s 而不是 1s：Python 冷启动在负载下可能超过 1s，会把好上游一起判超时
+    monkeypatch.setenv("OKDO_HUB_CONNECT_TIMEOUT", "3")
     add_fake("stuck", extra_env=["FAKE_STUCK=5"])
     add_fake("good")
     tools = run_hub(okdo_home, "agent", names)
@@ -108,7 +109,7 @@ def test_stuck_upstream_times_out_but_others_survive(okdo_home, monkeypatch):
 
 
 def test_upstream_failure_is_logged(okdo_home, monkeypatch):
-    monkeypatch.setenv("OKDO_HUB_CONNECT_TIMEOUT", "1")
+    monkeypatch.setenv("OKDO_HUB_CONNECT_TIMEOUT", "3")
     add_fake("stuck", extra_env=["FAKE_STUCK=5"])
     add_fake("good")
     run_hub(okdo_home, "agent", names)

@@ -74,16 +74,23 @@ def load_all(only_enabled: bool = False) -> list[dict]:
     return out
 
 
+def check_transport(spec: dict) -> str:
+    """读侧校验：历史定义里可能留着已删除的 transport。"""
+    transport = str(spec.get("transport") or ("stdio" if spec.get("command") else "http"))
+    if transport not in ("stdio", "http"):
+        raise SystemExit(
+            f"okdo: mcp server {spec.get('name')!r} uses removed transport {transport!r}; "
+            "re-add it with --transport http (HTTP+SSE deprecated 2025-03-26)")
+    return transport
+
+
 def validate(spec: dict) -> dict:
     name = str(spec.get("name") or "")
     if not NAME_RE.match(name):
         raise SystemExit(f"okdo: bad server name {name!r}")
     if "__" in name:
         raise SystemExit("okdo: server name must not contain '__' (reserved for tool namespacing)")
-    transport = str(spec.get("transport") or ("stdio" if spec.get("command") else "http"))
-    if transport not in ("stdio", "http"):
-        raise SystemExit("okdo: --transport must be stdio|http"
-                         " (HTTP+SSE 传输已于 2025-03-26 弃用，请用 http)")
+    transport = check_transport(spec)
     if transport == "stdio" and not spec.get("command"):
         raise SystemExit("okdo: stdio server needs --command")
     if transport == "http" and not spec.get("url"):
@@ -206,6 +213,8 @@ def export(target: str, only_readonly: bool = False) -> str:
     if target not in EXPORTERS:
         raise SystemExit(f"okdo: unknown target {target!r} (claude|generic|codex|hermes)")
     servers = [s for s in load_all(only_enabled=True) if not only_readonly or s.get("read_only", True)]
+    for spec in servers:
+        check_transport(spec)  # 导出产物必须是客户端真能读的配置
     return EXPORTERS[target](servers)
 
 

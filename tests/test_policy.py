@@ -203,19 +203,23 @@ def add_stuck(name, seconds=5):
                   "env": [f"FAKE_NAME={name}", f"FAKE_STUCK={seconds}"]})
 
 
-def test_broken_upstreams_do_not_serialize(okdo_home, monkeypatch):
+def test_broken_upstreams_do_not_serialize(okdo_home, monkeypatch, tmp_path):
     monkeypatch.setenv("OKDO_HUB_CONNECT_TIMEOUT", "1")
     monkeypatch.setenv("OKDO_HUB_CLOSE_TIMEOUT", "1")
+    start_log = tmp_path / "starts.txt"
+    monkeypatch.setenv("FAKE_START_LOG", str(start_log))
     for name in ("s1", "s2", "s3"):
         add_stuck(name)
 
-    started = time.perf_counter()
-    names = hub_tool_names(okdo_home, "agent")
-    elapsed = time.perf_counter() - started
+    assert hub_tool_names(okdo_home, "agent") == []
 
-    assert names == []
-    # 串行要 3 × (连接超时 + 关闭) ≈ 6s；并发应接近单次
-    assert elapsed < 4.5, f"startup took {elapsed:.1f}s, upstreams are still serialized"
+    # 直接看三个上游的启动时间：并发时几乎同时拉起，串行时相差
+    # 一个 (连接超时 + 关闭) ≈ 2s。比"总耗时 < N 秒"耐负载。
+    starts = [float(line.split()[1]) for line in
+              start_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(starts) == 3, starts
+    spread = max(starts) - min(starts)
+    assert spread < 1.5, f"upstreams started {spread:.1f}s apart — still serialized"
 
 
 # ------------------------------------------------------------------ S6 截断语义

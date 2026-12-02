@@ -97,6 +97,16 @@
 - [x] 12.4 凭据文件统一 `{"env","headers"}` 形状，扁平写法兼容，嵌套值跳过并记日志，权限告警
 - [x] 12.5 `log.jsonl` 按大小轮转（`OKDO_LOG_MAX_BYTES` / `OKDO_LOG_BACKUPS`）
 
+## 13. review 第 5 轮
+
+- [x] 13.1 `commit --admit` 清断路器状态（`not_before` / `consecutive_errors` / `last_error`）
+- [x] 13.2 `evaluate_gate` 读—跑—写加锁（线程锁 + flock），并发 tick 共用门控不丢状态
+- [x] 13.3 日志写入与轮转同锁，消除并发下的归档/丢行
+- [x] 13.4 `secrets` 的 env/headers 形状校验（非对象跳过 + `secrets_bad_shape`）
+- [x] 13.5 历史 `sse` 定义读侧拒绝（connect / export 给迁移提示）
+- [x] 13.6 `tick` 单任务 `SystemExit` 隔离
+- [x] 13.7 `okdo call` 超时改按「到点」判定，不再依赖异常组类型
+
 ## Workflow follow-up
 
 - 全部任务完成后执行 `openspec archive add-mcp-hub-and-gate-call`，把 delta 合并进主 specs

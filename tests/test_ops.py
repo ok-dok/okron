@@ -52,13 +52,14 @@ def test_tick_runs_due_jobs_in_parallel(okdo_home):
     for name in ("alpha", "beta"):
         jobs.add({"name": name, "schedule": "*/1 * * * *", "agent": "slow", "prompt": "go"})
 
-    started = time.perf_counter()
     done = jobs.tick(now=datetime(2026, 12, 1, 15, 0))
-    elapsed = time.perf_counter() - started
 
     assert len(done) == 2
     assert all(rec["status"] == "ok" for rec in done)
-    assert elapsed < 1.8, f"tick took {elapsed:.1f}s — jobs are still serial"
+    # 看两个任务的实际启动时刻：并发时相差毫秒级；串行时第二个要等
+    # 第一个跑完（≥1s）才开始。比"总耗时 < N 秒"更抗整机负载。
+    spread = abs(done[0]["started_at"] - done[1]["started_at"])
+    assert spread < 0.6, f"jobs started {spread:.2f}s apart — tick is still serial"
 
 
 def test_tick_still_respects_single_flight_lock(okdo_home):

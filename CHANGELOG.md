@@ -9,7 +9,7 @@
 - `okdo mcp serve`：一个 stdio 条目聚合全部上游，工具名 `server__tool`，`--profile gate` 只暴露只读工具，单上游故障隔离。
 - `okdo call`：门控侧一次性调用，默认只读，超时与输出上限，每次调用落审计。
 - `src/okdokit/` 包结构：`core` / `gate` / `agents` / `mcp` / `hub` / `call` / `jobs` / `cli`。
-- 103 条 pytest：GATE/1 协议、失败策略、断路器、跳过预算、水位线、harness 超时树杀、MCP 导出、hub 路由/故障隔离/并发连接、工具级只读策略、调用契约、调度并发与去重、凭据形状、日志轮转。
+- 109 条 pytest：GATE/1 协议、失败策略、断路器、跳过预算、水位线、harness 超时树杀、MCP 导出、hub 路由/故障隔离/并发连接、工具级只读策略、调用契约、调度并发与去重、凭据形状、日志轮转、并发锁与读侧传输校验。
 - `docs/gate-authoring.md`、`docs/install.md`。
 
 ### 修复（review 第 1 轮）
@@ -35,6 +35,16 @@
 - **门控断路器**：连续 `OKDO_MAX_ERRORS`（默认 3）次失败后暂停该门控并按 `OKDO_ERROR_BACKOFF`（默认 300s，指数增长）退避，写 `circuit_open` 告警行；`okdo status` 列出打开的断路器，`okdo check` 显示连续失败数。
 - **凭据文件统一形状**：`{"env": …, "headers": …}` 两种 transport 通用，扁平写法仍按传输类型解释；嵌套值跳过并记日志；权限非 0600 记 `secrets_permissions` 告警。
 - **日志轮转**：`log.jsonl` 满 `OKDO_LOG_MAX_BYTES`（默认 5 MiB）轮转，保留 `OKDO_LOG_BACKUPS`（默认 3）份。
+
+### 修复（review 第 5 轮）
+
+- `okdo commit --admit` 现在会合上断路器（清 `not_before`、连续失败计数、`last_error`），文档承诺的"修好脚本立即恢复"真的成立。
+- 门控状态读—跑—写加锁（线程锁 + `flock`）：并发 tick 下多个任务共用同一门控不再丢计数，门控脚本也不会被并发执行。
+- 日志写入与轮转放在同一把锁里，避免并发时把行写进已被 rename 的归档文件或写进已删除的 inode。
+- `secrets` 的 `env`/`headers` 不是对象时跳过并记 `secrets_bad_shape`，不再 `AttributeError` 崩连接。
+- 历史 `sse` 定义在读侧拒绝：`okdo call` / `okdo mcp export` 报错并提示迁移，不再静默按 http 处理。
+- `tick` 捕获单个任务的 `SystemExit`：一个坏 job 不会掀翻整轮调度。
+- `okdo call` 超时改为按「到点」判定，不再依赖 anyio 异常组的类型；取消清理把 `TimeoutError` 换成别的异常时也不会误报成 `transport`。
 
 ### 修复（相对原型）
 

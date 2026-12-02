@@ -8,7 +8,7 @@
 
 ### Requirement: 注册 MCP server 定义
 
-系统 MUST 支持注册、查询、移除 MCP server 定义，传输类型支持 `stdio` 与 `http`（Streamable HTTP）。HTTP+SSE 传输已于 2025-03-26 弃用，系统 MUST NOT 接受 `sse` 传输类型。每条定义 MUST 带有 `read_only` 标记，缺省为 `true`；`read_only=true` 的定义不得声明写工具。
+系统 MUST 支持注册、查询、移除 MCP server 定义，传输类型支持 `stdio` 与 `http`（Streamable HTTP）。HTTP+SSE 传输已于 2025-03-26 弃用，系统 MUST NOT 接受 `sse` 传输类型：注册时拒绝，历史定义在连接与导出时也 MUST 拒绝并给出迁移提示，MUST NOT 静默按其它传输处理。每条定义 MUST 带有 `read_only` 标记，缺省为 `true`；`read_only=true` 的定义不得声明写工具。
 
 写工具 MUST 按**工具**判定，不能只按 server 标签：工具自带 `annotations.readOnlyHint=true` 视为只读；未标注时 MUST 按名称动词启发式判定（`write_*`、`create_*`、`delete_*`、`send_*` …），拿不准 MUST 归为写。
 
