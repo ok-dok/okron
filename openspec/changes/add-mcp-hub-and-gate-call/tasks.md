@@ -82,6 +82,13 @@
 - [x] 10.3 门控 stdout 截断改为保留尾部，长日志不再切掉判定
 - [x] 10.4 codex 导出合并 env 表，产物可被 TOML 解析器读取
 
+## 11. CR 🟡 批次
+
+- [x] 11.1 hub 并发连接上游 + 关闭超时兜底（不再线性叠加）
+- [x] 11.2 `call` 超限输出保留结果块，消除 `ok:true` + `error` 自相矛盾
+- [x] 11.3 `write_json` 改 `mkstemp` 原子写，消除固定 `.tmp` 名并发截断
+- [x] 11.4 `$OKDO_HOME` 下 JSON 与导出产物统一 0600
+
 ## Workflow follow-up
 
 - 全部任务完成后执行 `openspec archive add-mcp-hub-and-gate-call`，把 delta 合并进主 specs

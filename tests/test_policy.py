@@ -9,8 +9,10 @@ S4 codex 导出可解析     → 多个 env 合并成一行表
 import asyncio
 import json
 import os
+import stat
 import subprocess
 import sys
+import time
 import tomllib
 from pathlib import Path
 
@@ -191,3 +193,74 @@ def test_codex_export_is_valid_toml(okdo_home):
     proc = run_okdo(okdo_home, "mcp", "export", "--target", "codex")
     parsed = tomllib.loads(proc.stdout)
     assert parsed["mcp_servers"]["duo"]["env"] == {"A": "1", "B": "2"}
+
+
+# ------------------------------------------------------------------ S5 上游并发
+
+
+def add_stuck(name, seconds=5):
+    registry.add({"name": name, "command": sys.executable, "args": [str(FIXTURE)],
+                  "env": [f"FAKE_NAME={name}", f"FAKE_STUCK={seconds}"]})
+
+
+def test_broken_upstreams_do_not_serialize(okdo_home, monkeypatch):
+    monkeypatch.setenv("OKDO_HUB_CONNECT_TIMEOUT", "1")
+    monkeypatch.setenv("OKDO_HUB_CLOSE_TIMEOUT", "1")
+    for name in ("s1", "s2", "s3"):
+        add_stuck(name)
+
+    started = time.perf_counter()
+    names = hub_tool_names(okdo_home, "agent")
+    elapsed = time.perf_counter() - started
+
+    assert names == []
+    # 串行要 3 × (连接超时 + 关闭) ≈ 6s；并发应接近单次
+    assert elapsed < 4.5, f"startup took {elapsed:.1f}s, upstreams are still serialized"
+
+
+# ------------------------------------------------------------------ S6 截断语义
+
+
+def test_truncated_output_keeps_partial_result(okdo_home):
+    add_fake("demo")
+    proc = run_okdo(okdo_home, "call", "demo", "big")
+    payload = json.loads(proc.stdout)
+    assert payload["truncated"] is True
+    assert payload["ok"] is True
+    assert "error" not in payload
+    assert payload["result"]["content"], "result 被整体丢掉了"
+    assert len(payload["result"]["content"][0]["text"]) > 1000
+    assert len(proc.stdout) <= 8192 + 256
+
+
+# ------------------------------------------------------------------ S8/S9 原子写与权限
+
+
+def test_definition_files_are_private_and_leave_no_temp(okdo_home):
+    registry.add({"name": "tok", "command": "/bin/echo", "args": [],
+                  "env": ["TOKEN=s3cret"]})
+    path = okdo_home / "mcp" / "tok.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert [p.name for p in path.parent.iterdir() if p.name.endswith(".tmp")] == []
+
+
+def test_write_json_is_atomic_under_concurrency(okdo_home):
+    import threading
+
+    from okdokit import core
+
+    target = okdo_home / "state" / "race.json"
+
+    def hammer(tag):
+        for i in range(40):
+            core.write_json(target, {"tag": tag, "i": i, "pad": "x" * 2000})
+
+    threads = [threading.Thread(target=hammer, args=(n,)) for n in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    data = json.loads(target.read_text(encoding="utf-8"))
+    assert data["tag"] in (0, 1, 2)
+    assert [p.name for p in target.parent.iterdir() if p.name.endswith(".tmp")] == []

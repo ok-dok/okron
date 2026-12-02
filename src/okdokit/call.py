@@ -62,13 +62,69 @@ def _serialize(result) -> dict:
     }
 
 
+def _minimal(payload: dict, limit: int) -> str:
+    return json.dumps({
+        "ok": payload.get("ok", False),
+        "truncated": True,
+        "error": {"code": "output_too_large", "message": f"output exceeded {limit} chars"},
+    }, ensure_ascii=False)
+
+
+def _shrink(payload: dict, limit: int) -> str:
+    """超限时保留能装下的结果块，而不是把整个 result 丢掉。
+
+    门控脚本读的是 ``result.content``，直接换成 error 会让它以为调用失败或拿不到数据。
+    结构化字段通常只是 content 的副本，超限时先丢它，再截文本块。
+    """
+    marked = {**payload, "truncated": True}
+    result = marked.get("result")
+    if not isinstance(result, dict):
+        return _minimal(marked, limit)
+
+    result = dict(result)
+    structured = result.get("structured")
+    if structured is not None:
+        size = len(json.dumps(structured, ensure_ascii=False, default=str))
+        if size > limit // 2:
+            result["structured"] = None
+            result["structured_dropped"] = True
+
+    shell = {**marked, "result": {**result, "content": []}}
+    budget = max(256, limit - len(json.dumps(shell, ensure_ascii=False, default=str)) - 64)
+    kept: list = []
+    dropped = 0
+    for block in result.get("content") or []:
+        chunk = json.dumps(block, ensure_ascii=False, default=str)
+        if len(chunk) <= budget:
+            kept.append(block)
+            budget -= len(chunk)
+            continue
+        if not kept and isinstance(block, dict) and block.get("type") == "text":
+            room = max(64, budget - 40)
+            kept.append({**block, "text": str(block.get("text", ""))[:room] + "…"})
+            budget = 0
+            continue
+        dropped += 1
+
+    out = {**marked, "result": {**result, "content": kept, "dropped_blocks": dropped}}
+    for _ in range(3):
+        text = json.dumps(out, ensure_ascii=False, default=str)
+        if len(text) <= limit:
+            return text
+        if not kept or not isinstance(kept[0], dict) or kept[0].get("type") != "text":
+            break
+        current = str(kept[0].get("text", ""))
+        if len(current) <= 64:
+            break
+        over = len(text) - limit
+        kept[0] = {**kept[0], "text": current[: max(64, len(current) - over - 32)] + "…"}
+        out["result"]["content"] = kept
+    return _minimal(marked, limit)
+
+
 def _emit(payload: dict) -> None:
     text = json.dumps(payload, ensure_ascii=False, default=str)
-    if len(text) > MAX_OUTPUT:
-        payload = {"ok": payload.get("ok", False), "truncated": True,
-                   "error": {"message": f"output exceeded {MAX_OUTPUT} chars"}}
-        text = json.dumps(payload, ensure_ascii=False)
-    print(text)
+    print(text if len(text) <= MAX_OUTPUT else _shrink(payload, MAX_OUTPUT))
 
 
 def _first(exc: BaseException, cls):

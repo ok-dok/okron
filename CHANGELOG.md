@@ -21,6 +21,13 @@
 - 门控进程新增 `OKDO_JOB` / `OKDO_RUN_ID`，门控里的 `okdo call` 因此知道自己替哪个任务跑。
 - `okdo call` 对不存在的工具名返回 `unknown_tool` 而不是把上游错误原样抛出。
 
+### 修复（review 第 1 轮 🟡 批次）
+
+- **上游并发连接**：`hub.load_upstreams` 用 `asyncio.gather`（上限 `OKDO_HUB_PARALLEL`，默认 8），失败清理加 `OKDO_HUB_CLOSE_TIMEOUT`（默认 2s）。两个卡死上游的握手从 7.0s 降到 3.5s，坏上游不再线性叠加。
+- **`call` 截断保留结果**：超限时先丢 `structured`（通常是 content 的副本），再截文本块，最后才退化成错误对象；不再出现 `{"ok":true,"truncated":true,"error":...}` 且没有 `result` 的自相矛盾输出。
+- **状态文件原子写**：`write_json` 改用 `tempfile.mkstemp`（唯一临时名 + 0600）再 `os.replace`，两个进程同时写同一份 state 不会互相截断。
+- **定义文件权限 0600**：`mcp/*.json` 及 `generated/` 下的导出产物都收紧到 0600（可能含用户声明的 env/header）。
+
 ### 修复（相对原型）
 
 - 未提供的占位符保留原文 → 现在展开为空。

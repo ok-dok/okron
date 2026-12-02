@@ -215,4 +215,5 @@ def write_generated(target: str, only_readonly: bool = False) -> Path:
     suffix = {"claude": "json", "generic": "json", "codex": "toml", "hermes": "yaml"}[target]
     path = core.home() / "generated" / f"mcp.{target}.{suffix}"
     path.write_text(text, encoding="utf-8")
+    path.chmod(0o600)  # 可能含用户声明的 env/header
     return path

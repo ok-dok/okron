@@ -25,6 +25,15 @@ from . import mcp as registry
 
 CONNECT_TIMEOUT_S = core.env_float("OKDO_HUB_CONNECT_TIMEOUT", 10.0)
 CALL_TIMEOUT_S = core.env_float("OKDO_HUB_CALL_TIMEOUT", 120.0)
+CLOSE_TIMEOUT_S = core.env_float("OKDO_HUB_CLOSE_TIMEOUT", 2.0)
+MAX_PARALLEL_CONNECTS = core.env_int("OKDO_HUB_PARALLEL", 8)
+
+
+class _UpstreamFailed(Exception):
+    def __init__(self, name: str, exc: BaseException):
+        super().__init__(f"{type(exc).__name__}: {exc}")
+        self.name = name
+        self.original = exc
 
 
 @dataclass
@@ -70,30 +79,58 @@ async def connect(spec: dict):
         yield session
 
 
-async def load_upstreams(profile: str = "agent") -> tuple[list[Upstream], list[AsyncExitStack], list[dict]]:
-    """连接所有已启用上游；返回 (成功的上游, 需要关闭的栈, 失败清单)。"""
-    specs = [s for s in registry.load_all(only_enabled=True)
-             if profile != "gate" or s.get("read_only", True)]
-    upstreams: list[Upstream] = []
-    stacks: list[AsyncExitStack] = []
-    failures: list[dict] = []
+async def _close_quietly(stack: AsyncExitStack, name: str) -> None:
+    """关不掉的子进程不值得卡住启动路径。"""
+    try:
+        async with asyncio.timeout(CLOSE_TIMEOUT_S):
+            await stack.aclose()
+    except (asyncio.TimeoutError, TimeoutError):
+        core.append_log({"kind": "hub", "action": "upstream_close_timeout", "server": name})
+    except Exception:
+        pass
 
-    for spec in specs:
+
+async def _connect_one(spec: dict, slots: asyncio.Semaphore) -> tuple[Upstream, AsyncExitStack]:
+    async with slots:
         stack = AsyncExitStack()
         await stack.__aenter__()
         try:
             async with asyncio.timeout(CONNECT_TIMEOUT_S):
                 session = await stack.enter_async_context(connect(spec))
                 listed = await session.list_tools()
-        except Exception as exc:  # 单个上游失败不影响整体
-            await stack.aclose()
-            failures.append({"server": spec["name"], "error": f"{type(exc).__name__}: {exc}"})
+        except Exception as exc:
+            await _close_quietly(stack, spec["name"])
+            raise _UpstreamFailed(spec["name"], exc) from exc
+    return (Upstream(name=spec["name"], session=session, tools=list(listed.tools),
+                     read_only=bool(spec.get("read_only", True))), stack)
+
+
+async def load_upstreams(profile: str = "agent") -> tuple[list[Upstream], list[AsyncExitStack], list[dict]]:
+    """并发连接所有已启用上游；返回 (成功的上游, 需要关闭的栈, 失败清单)。
+
+    并发是硬要求：一个卡死的上游不该拖慢其他上游的握手，N 个坏上游更不该把
+    Agent 侧的 MCP 握手拖到超时。
+    """
+    specs = [s for s in registry.load_all(only_enabled=True)
+             if profile != "gate" or s.get("read_only", True)]
+    slots = asyncio.Semaphore(max(1, MAX_PARALLEL_CONNECTS))
+    results = await asyncio.gather(*(_connect_one(spec, slots) for spec in specs),
+                                   return_exceptions=True)
+
+    upstreams: list[Upstream] = []
+    stacks: list[AsyncExitStack] = []
+    failures: list[dict] = []
+    for spec, result in zip(specs, results):
+        if isinstance(result, BaseException):
+            name = result.name if isinstance(result, _UpstreamFailed) else spec["name"]
+            detail = str(result)
+            failures.append({"server": name, "error": detail})
             core.append_log({"kind": "hub", "action": "upstream_failed",
-                             "server": spec["name"], "error": str(exc)[:200]})
+                             "server": name, "error": detail[:200]})
             continue
+        upstream, stack = result
+        upstreams.append(upstream)
         stacks.append(stack)
-        upstreams.append(Upstream(name=spec["name"], session=session, tools=list(listed.tools),
-                                  read_only=bool(spec.get("read_only", True))))
     return upstreams, stacks, failures
 
 

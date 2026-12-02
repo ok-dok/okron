@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -66,10 +67,24 @@ def read_json(path: Path, default=None):
 
 
 def write_json(path: Path, obj) -> None:
+    """原子写：mkstemp 保证临时文件名唯一且 0600，写完 replace 覆盖目标。
+
+    固定临时文件名（`x.json.tmp`）在两个进程同时写同一份状态时会互相截断，
+    读到的坏 JSON 会被 ``read_json`` 静默当成默认值。
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, ensure_ascii=False, indent=1)
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def iso(ts: float | None) -> str:
