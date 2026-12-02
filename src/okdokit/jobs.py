@@ -13,6 +13,7 @@ import json
 import re
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -197,22 +198,46 @@ def _finish(job: dict, record: dict, now: datetime) -> dict:
     return record
 
 
-def tick(now: datetime | None = None) -> list[dict]:
-    """处理所有到期任务；每次返回本轮实际跑过的 record。"""
+def tick(now: datetime | None = None, max_parallel: int | None = None) -> list[dict]:
+    """处理所有到期任务；任务之间并发，默认上限 ``OKDO_TICK_PARALLEL``（4）。
+
+    并发是必需的：一个跑十分钟的 worker 不该把其余到期任务推到下一分钟。
+    同一任务仍由单飞锁保证不会被两次 tick 同时跑。
+    """
     now = now or datetime.now()
-    done = []
-    for job in load_all(only_enabled=True):
-        if not core.job_is_due(job, now):
-            continue
+    due = [job for job in load_all(only_enabled=True) if core.job_is_due(job, now)]
+    if not due:
+        return []
+
+    workers = max(1, int(max_parallel or core.env_int("OKDO_TICK_PARALLEL", 4)))
+    results: dict[str, dict | None] = {}
+
+    def run_one(job: dict) -> dict | None:
         lock = core.acquire_lock(f"job-{job['name']}",
                                  stale_s=(job.get("timeout_s") or 3600) + 300)
         if lock is None:
-            continue
+            return None
         try:
-            done.append(run_job(job, now=now))
+            return run_job(job, now=now)
         finally:
             core.release_lock(lock)
-    return done
+
+    with ThreadPoolExecutor(max_workers=min(workers, len(due))) as pool:
+        futures = {pool.submit(run_one, job): job["name"] for job in due}
+        for future, name in futures.items():
+            try:
+                results[name] = future.result()
+            except Exception as exc:  # 单个任务炸掉不影响本轮其余任务
+                core.append_log({"kind": "run", "job": name, "status": "error",
+                                 "error": f"{type(exc).__name__}: {exc}"})
+                results[name] = None
+
+    out: list[dict] = []
+    for job in due:
+        record = results.get(job["name"])
+        if record:
+            out.append(record)
+    return out
 
 
 def recent_runs(job: str | None = None, limit: int = 10) -> list[dict]:

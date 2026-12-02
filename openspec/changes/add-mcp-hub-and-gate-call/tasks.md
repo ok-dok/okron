@@ -89,6 +89,14 @@
 - [x] 11.3 `write_json` 改 `mkstemp` 原子写，消除固定 `.tmp` 名并发截断
 - [x] 11.4 `$OKDO_HOME` 下 JSON 与导出产物统一 0600
 
+## 12. review 决策批次
+
+- [x] 12.1 移除 `sse` 传输，只保留 `stdio|http`
+- [x] 12.2 `tick` 并发执行到期任务（`OKDO_TICK_PARALLEL`），单飞锁不变
+- [x] 12.3 门控断路器：连续失败 N 次后暂停 + 指数退避 + `circuit_open` 告警 + status 展示
+- [x] 12.4 凭据文件统一 `{"env","headers"}` 形状，扁平写法兼容，嵌套值跳过并记日志，权限告警
+- [x] 12.5 `log.jsonl` 按大小轮转（`OKDO_LOG_MAX_BYTES` / `OKDO_LOG_BACKUPS`）
+
 ## Workflow follow-up
 
 - 全部任务完成后执行 `openspec archive add-mcp-hub-and-gate-call`，把 delta 合并进主 specs

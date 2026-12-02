@@ -144,10 +144,22 @@ def decide(name: str, gate: Path, st: dict, env_extra: dict | None = None) -> di
         verdict = {"v": 0, "decision": "skip", "reason": "empty output (no-work)"}
 
     if verdict is None:
+        errors = int(st.get("consecutive_errors") or 0) + 1
+        limit = max(1, core.env_int("OKDO_MAX_ERRORS", 3))
+        if errors >= limit:
+            base = max(1.0, core.env_float("OKDO_ERROR_BACKOFF", 300.0))
+            backoff = base * (2 ** min(errors - limit, 4))
+            until = now + backoff
+            return {"decision": "skip",
+                    "reason": f"circuit open: {errors} consecutive errors, "
+                              f"retry after {core.iso(until)}",
+                    "context": None, "ms": ms, "error": err or "unparseable verdict",
+                    "source": "circuit", "errors": errors, "not_before": until}
         open_policy = core.on_error_policy() != "closed"
         return {"decision": "run" if open_policy else "skip",
                 "reason": "gate error → wake (fail-open)" if open_policy else "gate error → skip (fail-closed)",
-                "context": None, "ms": ms, "error": err or "unparseable verdict", "source": "error"}
+                "context": None, "ms": ms, "error": err or "unparseable verdict",
+                "source": "error", "errors": errors}
 
     verdict.update(ms=ms, error="", source="gate")
 
@@ -161,6 +173,15 @@ def apply_gate_state(st: dict, verdict: dict) -> dict:
     now = time.time()
     st.update(last_decision=verdict["decision"], last_reason=verdict.get("reason", ""),
               last_evaluated_at=now, last_duration_ms=verdict.get("ms", 0))
+    source = verdict.get("source")
+    if source == "error":
+        st["consecutive_errors"] = int(st.get("consecutive_errors") or 0) + 1
+        st["last_error"] = (verdict.get("error") or "")[:400]
+    elif source == "circuit":
+        st["consecutive_errors"] = int(verdict.get("errors") or st.get("consecutive_errors") or 0)
+    elif source == "gate":
+        st["consecutive_errors"] = 0
+        st.pop("last_error", None)
     if verdict["decision"] == "run":
         st.update(consecutive_skips=0, last_admit_at=now, total_runs=int(st.get("total_runs") or 0) + 1)
         st.pop("not_before", None)
@@ -177,10 +198,17 @@ def evaluate_gate(name: str, env_extra: dict | None = None) -> dict:
     gate = resolve_gate(name)
     st = load_gate_state(name)
     verdict = decide(name, gate, st, env_extra=env_extra)
-    save_gate_state(name, apply_gate_state(st, verdict))
+    st = apply_gate_state(st, verdict)
+    save_gate_state(name, st)
     core.append_log({"kind": "gate", "gate": name, "decision": verdict["decision"],
                      "reason": verdict.get("reason", ""), "source": verdict.get("source", ""),
                      "ms": verdict.get("ms", 0), "error": (verdict.get("error") or "")[:200]})
+    if verdict.get("source") == "circuit":
+        core.append_log({"kind": "alert", "code": "circuit_open", "gate": name,
+                         "message": verdict.get("reason", ""),
+                         "errors": st.get("consecutive_errors", 0),
+                         "retry_at": core.iso(verdict.get("not_before")),
+                         "last_error": (st.get("last_error") or "")[:200]})
     verdict["gate"] = name
     return verdict
 

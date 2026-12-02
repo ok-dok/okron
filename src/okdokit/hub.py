@@ -44,18 +44,64 @@ class Upstream:
     read_only: bool = True
 
 
+def _scalar_map(server: str, section: str, data: dict) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for key, value in data.items():
+        if isinstance(value, (dict, list)):
+            core.append_log({"kind": "hub", "action": "secret_skipped", "server": server,
+                             "section": section, "key": str(key),
+                             "error": f"non-scalar {type(value).__name__}"})
+            continue
+        out[str(key)] = str(value)
+    return out
+
+
+def _warn_permissions(path, server: str) -> None:
+    try:
+        mode = path.stat().st_mode & 0o777
+    except OSError:
+        return
+    if mode & 0o077:
+        core.append_log({"kind": "alert", "code": "secrets_permissions", "server": server,
+                         "message": f"{path} is {oct(mode)}, should be 0o600"})
+
+
 def _merge_secrets(spec: dict) -> dict:
-    """把 secrets/<name>.json 合并进 env（stdio）或 headers（http）。"""
-    data = core.read_json(core.home() / "secrets" / f"{spec['name']}.json", {}) or {}
-    if not isinstance(data, dict):
-        return {"env": spec.get("env") or {}, "headers": spec.get("headers") or {}}
-    if spec["transport"] == "stdio":
-        env = dict(spec.get("env") or {})
-        env.update({str(k): str(v) for k, v in data.items() if k not in ("headers",)})
-        return {"env": env, "headers": {}}
+    """secrets/<name>.json → 连接参数。
+
+    推荐结构 ``{"env": {...}, "headers": {...}}``，两种 transport 都读得懂；
+    扁平结构按 transport 解释（stdio→env，http→headers），兼容早期写法。
+    嵌套值一律跳过，不把 ``str(dict)`` 塞进环境变量或请求头。
+    """
+    name = spec["name"]
+    path = core.home() / "secrets" / f"{name}.json"
+    env = dict(spec.get("env") or {})
     headers = dict(spec.get("headers") or {})
-    headers.update({str(k): str(v) for k, v in (data.get("headers") or data).items()})
-    return {"env": {}, "headers": headers}
+    if not path.exists():
+        return {"env": env, "headers": headers}
+
+    _warn_permissions(path, name)
+    data = core.read_json(path, None)
+    if data is None:
+        core.append_log({"kind": "alert", "code": "secrets_unreadable", "server": name})
+        return {"env": env, "headers": headers}
+    if not isinstance(data, dict):
+        core.append_log({"kind": "alert", "code": "secrets_bad_shape", "server": name,
+                         "error": type(data).__name__})
+        return {"env": env, "headers": headers}
+
+    if "env" in data or "headers" in data:
+        extra = sorted(set(data) - {"env", "headers"})
+        if extra:
+            core.append_log({"kind": "hub", "action": "secret_ignored_keys",
+                             "server": name, "keys": extra})
+        env.update(_scalar_map(name, "env", data.get("env") or {}))
+        headers.update(_scalar_map(name, "headers", data.get("headers") or {}))
+    elif spec.get("transport") == "stdio":
+        env.update(_scalar_map(name, "env", data))
+    else:
+        headers.update(_scalar_map(name, "headers", data))
+    return {"env": env, "headers": headers}
 
 
 @asynccontextmanager

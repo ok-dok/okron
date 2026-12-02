@@ -208,7 +208,7 @@ async def run(server: str, tool: str, arguments: dict | None = None,
         audit(False, {"error": "timeout"})
         return EXIT_TIMEOUT
     except BaseExceptionGroup as exc:
-        # anyio 的 TaskGroup 会把 body 异常包成 ExceptionGroup
+        # anyio 的 TaskGroup 会把 body 异常包成 ExceptionGroup；超时常常只剩 CancelledError
         refused = _first(exc, _Refused)
         if refused is not None:
             return refuse(refused.code, refused.message)
@@ -217,7 +217,8 @@ async def run(server: str, tool: str, arguments: dict | None = None,
             _emit({"ok": False, "error": {"code": "unknown_tool", "message": str(unknown)}})
             audit(False, {"error": "unknown_tool"})
             return EXIT_ERROR
-        if _is_timeout(exc):
+        if _is_timeout(exc) or (time.monotonic() - started >= timeout - 0.1
+                                and _first(exc, asyncio.CancelledError) is not None):
             _emit({"ok": False, "error": {"code": "timeout",
                                           "message": f"no answer in {timeout:.0f}s"}})
             audit(False, {"error": "timeout"})

@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 from . import __version__
@@ -41,6 +42,7 @@ def cmd_gate_check(args) -> int:
     print(f"source      : {verdict.get('source', '')}")
     print(f"duration    : {verdict.get('ms', 0)} ms")
     print(f"skips-so-far: {st.get('consecutive_skips', 0)}")
+    print(f"errors-so-far: {st.get('consecutive_errors', 0)}")
     if verdict.get("error"):
         print(f"error       : {verdict['error']}")
     body = gate_mod.format_context(verdict.get("context"))
@@ -75,6 +77,17 @@ def cmd_status(args) -> int:
         pct = f"{100 * g['skip'] / n:.0f}%" if n else "-"
         avg = f"{g['ms'] // n}" if n else "-"
         print(f"{name:28} {g['run']:5} {g['skip']:5} {pct:>6} {g['error']:4} {avg:>7}  {g['last']}")
+    now = time.time()
+    open_circuits = []
+    for path in sorted((core.home() / "state").glob("*.json")):
+        st = core.read_json(path, {}) or {}
+        until = float(st.get("not_before") or 0)
+        if until > now and int(st.get("consecutive_errors") or 0):
+            open_circuits.append((path.stem, until, st.get("last_error") or ""))
+    if open_circuits:
+        print("\n⚠ circuit open (门控连续失败后已暂停):")
+        for name, until, last_error in open_circuits:
+            print(f"  {name:28} retry after {core.iso(until)}  {last_error[:80]}")
     return 0
 
 
@@ -338,7 +351,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--command")
     q.add_argument("--args", action="append")
     q.add_argument("--url")
-    q.add_argument("--transport", choices=("stdio", "http", "sse"))
+    q.add_argument("--transport", choices=("stdio", "http"))
     q.add_argument("--env", action="append", default=[])
     q.add_argument("--header", action="append", default=[])
     q.add_argument("--read-write", action="store_true", help="not read-only (gates should avoid)")

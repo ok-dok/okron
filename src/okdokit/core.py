@@ -113,11 +113,33 @@ def append_log(row: dict) -> None:
     try:
         path = home() / "log.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
+        _rotate_log(path)
         row.setdefault("ts", iso(time.time()))
         with path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     except OSError:
         pass
+
+
+def _rotate_log(path: Path) -> None:
+    """按大小轮转：log.jsonl → .1 → .2 …，保留 OKDO_LOG_BACKUPS 份。"""
+    max_bytes = env_int("OKDO_LOG_MAX_BYTES", 5 * 1024 * 1024)
+    keep = max(0, env_int("OKDO_LOG_BACKUPS", 3))
+    if max_bytes <= 0 or keep == 0:
+        return
+    try:
+        if path.stat().st_size < max_bytes:
+            return
+    except OSError:
+        return
+    try:
+        for i in range(keep - 1, 0, -1):
+            src = path.with_name(f"{path.name}.{i}")
+            if src.exists():
+                os.replace(src, path.with_name(f"{path.name}.{i + 1}"))
+        os.replace(path, path.with_name(f"{path.name}.1"))
+    except OSError:
+        pass  # 另一个进程已经轮转过，继续写新文件即可
 
 
 # ------------------------------------------------------------------ 写操作标记

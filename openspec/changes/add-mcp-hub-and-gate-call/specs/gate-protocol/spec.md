@@ -93,3 +93,23 @@
 - **WHEN** 以 `check` 方式运行门控
 - **THEN** 不写状态、不写日志、不推进水位线
 - **AND** 输出与真实判定一致以便对比
+
+### Requirement: 连续失败后打开断路器
+
+门控进程连续失败（崩溃、超时、输出不可解析）达到 `OKDO_MAX_ERRORS`（默认 3）次时，系统 MUST 停止按失败策略唤起床，改为暂停该门控并在 `OKDO_ERROR_BACKOFF`（默认 300 秒）后重试；每次重试仍失败时退避时间按指数增长（上限 16 倍）。暂停 MUST 产生一条 `circuit_open` 告警审计行，并让 `okdo status` 显式列出处于打开状态的断路器。
+
+#### Scenario: 连续失败后暂停
+
+- **WHEN** 门控连续第 3 次崩溃且 `OKDO_ON_ERROR=open`
+- **THEN** 该次判定为 `skip` 且 `source=circuit`，不再唤醒 Agent
+- **AND** 写入 `{"kind":"alert","code":"circuit_open"}` 审计行
+
+#### Scenario: 冷却期内不重复执行
+
+- **WHEN** 断路器已打开且冷却时间未到
+- **THEN** 直接返回 `skip`（`source=backoff`），不执行门控脚本
+
+#### Scenario: 门控恢复后自动闭合
+
+- **WHEN** 冷却结束且门控本次执行成功
+- **THEN** 连续失败计数归零，恢复按正常判定结果处理

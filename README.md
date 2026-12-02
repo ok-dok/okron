@@ -133,12 +133,17 @@ okdo call inbox list_new --args '{"limit":10}'
 - **无常驻调度器**：`okdo tick` 由系统 cron 驱动，跑完即退，崩了不留幽灵进程。
 - **传输只用 stdio**：MCP hub 不监听端口，凭据不出本机，见 `openspec` 中的决策记录。
 - **失败策略语义化**：问"有活吗"默认 fail-open；问"能不能安全执行"显式用 fail-closed。
+- **断路器**：门控连续失败 `OKDO_MAX_ERRORS`（默认 3）次后自动暂停并退避，`okdo status` 会列出打开的断路器——坏掉的门控不会永远每 tick 唤醒 Agent。
+- **调度并发**：到期任务并发执行（`OKDO_TICK_PARALLEL`，默认 4），一个跑十分钟的 worker 不会把其他任务推迟到下一分钟。
+- **凭据与日志**：`secrets/<server>.json` 支持 `{"env":…,"headers":…}`，扁平写法按传输类型解释；`log.jsonl` 满 5 MiB 轮转，保留 3 份。
 
 ## 文档
 
 - 规格与决策：`openspec/`
 - 原型设计笔记：`prototype/README-v0.2.md`
-- 门控编写指南：`docs/gate-authoring.md`（规划中）
+- 门控编写指南：`docs/gate-authoring.md`
+- 安装与目录结构：`docs/install.md`
+- 评审记录：`docs/reviews/`
 
 ## License
 

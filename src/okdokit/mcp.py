@@ -81,12 +81,13 @@ def validate(spec: dict) -> dict:
     if "__" in name:
         raise SystemExit("okdo: server name must not contain '__' (reserved for tool namespacing)")
     transport = str(spec.get("transport") or ("stdio" if spec.get("command") else "http"))
-    if transport not in ("stdio", "http", "sse"):
-        raise SystemExit("okdo: --transport must be stdio|http|sse")
+    if transport not in ("stdio", "http"):
+        raise SystemExit("okdo: --transport must be stdio|http"
+                         " (HTTP+SSE 传输已于 2025-03-26 弃用，请用 http)")
     if transport == "stdio" and not spec.get("command"):
         raise SystemExit("okdo: stdio server needs --command")
-    if transport in ("http", "sse") and not spec.get("url"):
-        raise SystemExit("okdo: http/sse server needs --url")
+    if transport == "http" and not spec.get("url"):
+        raise SystemExit("okdo: http server needs --url")
     env = {}
     for item in spec.get("env") or []:
         if isinstance(item, dict):

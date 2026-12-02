@@ -9,7 +9,7 @@
 - `okdo mcp serve`：一个 stdio 条目聚合全部上游，工具名 `server__tool`，`--profile gate` 只暴露只读工具，单上游故障隔离。
 - `okdo call`：门控侧一次性调用，默认只读，超时与输出上限，每次调用落审计。
 - `src/okdokit/` 包结构：`core` / `gate` / `agents` / `mcp` / `hub` / `call` / `jobs` / `cli`。
-- 85 条 pytest：GATE/1 协议、失败策略、跳过预算、水位线、harness 超时树杀、MCP 导出、hub 路由与故障隔离、工具级只读策略、调用契约、调度去重。
+- 103 条 pytest：GATE/1 协议、失败策略、断路器、跳过预算、水位线、harness 超时树杀、MCP 导出、hub 路由/故障隔离/并发连接、工具级只读策略、调用契约、调度并发与去重、凭据形状、日志轮转。
 - `docs/gate-authoring.md`、`docs/install.md`。
 
 ### 修复（review 第 1 轮）
@@ -27,6 +27,14 @@
 - **`call` 截断保留结果**：超限时先丢 `structured`（通常是 content 的副本），再截文本块，最后才退化成错误对象；不再出现 `{"ok":true,"truncated":true,"error":...}` 且没有 `result` 的自相矛盾输出。
 - **状态文件原子写**：`write_json` 改用 `tempfile.mkstemp`（唯一临时名 + 0600）再 `os.replace`，两个进程同时写同一份 state 不会互相截断。
 - **定义文件权限 0600**：`mcp/*.json` 及 `generated/` 下的导出产物都收紧到 0600（可能含用户声明的 env/header）。
+
+### 变更（review 决策批次）
+
+- **移除 `sse` 传输**：`--transport` 只接受 `stdio|http`；HTTP+SSE 已于 2025-03-26 被规范弃用。
+- **`tick` 并发执行**：同一轮到期任务并发跑（`OKDO_TICK_PARALLEL`，默认 4），单任务单飞锁不变。
+- **门控断路器**：连续 `OKDO_MAX_ERRORS`（默认 3）次失败后暂停该门控并按 `OKDO_ERROR_BACKOFF`（默认 300s，指数增长）退避，写 `circuit_open` 告警行；`okdo status` 列出打开的断路器，`okdo check` 显示连续失败数。
+- **凭据文件统一形状**：`{"env": …, "headers": …}` 两种 transport 通用，扁平写法仍按传输类型解释；嵌套值跳过并记日志；权限非 0600 记 `secrets_permissions` 告警。
+- **日志轮转**：`log.jsonl` 满 `OKDO_LOG_MAX_BYTES`（默认 5 MiB）轮转，保留 `OKDO_LOG_BACKUPS`（默认 3）份。
 
 ### 修复（相对原型）
 

@@ -74,6 +74,23 @@ okdo job add inbox-triage --schedule "*/30 * * * *" \
 * * * * *  /Users/you/.local/bin/okdo tick >> ~/.okdokit/tick.log 2>&1
 ```
 
+## 凭据
+
+连接凭据放在 `$OKDO_HOME/secrets/<server>.json`，权限 0600（权限过宽会在 `log.jsonl` 里记一条 `secrets_permissions` 告警）。
+
+推荐结构，stdio 与 http 都能读懂：
+
+```json
+{
+  "env": {"INBOX_TOKEN": "..."},
+  "headers": {"Authorization": "Bearer ..."}
+}
+```
+
+扁平写法仍然可用，按传输类型解释：stdio 全部当环境变量，http 全部当请求头。嵌套值会被跳过并记日志，不会把 `str(dict)` 塞进环境变量。
+
+凭据只由 okdokit 进程读取，不进入门控脚本的 env/argv，也不会被 `mcp export` 导出。
+
 ## 目录
 
 ```
