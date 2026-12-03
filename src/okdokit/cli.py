@@ -53,24 +53,28 @@ def cmd_gate_check(args) -> int:
 
 
 def cmd_status(args) -> int:
-    path = core.home() / "log.jsonl"
-    if not path.exists():
-        print(f"no log yet at {path}")
+    home = core.home()
+    files = [home / f"log.jsonl.{i}" for i in range(max(0, core.env_int("OKDO_LOG_BACKUPS", 3)), 0, -1)]
+    files.append(home / "log.jsonl")
+    files = [path for path in files if path.exists()]
+    if not files:
+        print(f"no log yet at {home / 'log.jsonl'}")
         return 0
     agg: dict[str, dict] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if row.get("kind") != "gate":
-            continue
-        g = agg.setdefault(row["gate"], {"run": 0, "skip": 0, "error": 0, "ms": 0, "last": ""})
-        g[row["decision"]] = g.get(row["decision"], 0) + 1
-        if row.get("error"):
-            g["error"] += 1
-        g["ms"] += int(row.get("ms") or 0)
-        g["last"] = row.get("ts", "")
+    for path in files:  # 旧 → 新，`last` 最终落在当前文件上
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("kind") != "gate":
+                continue
+            g = agg.setdefault(row["gate"], {"run": 0, "skip": 0, "error": 0, "ms": 0, "last": ""})
+            g[row["decision"]] = g.get(row["decision"], 0) + 1
+            if row.get("error"):
+                g["error"] += 1
+            g["ms"] += int(row.get("ms") or 0)
+            g["last"] = row.get("ts", "")
     print(f"{'gate':28} {'run':>5} {'skip':>5} {'skip%':>6} {'err':>4} {'avg ms':>7}  last")
     for name, g in sorted(agg.items()):
         n = g["run"] + g["skip"]

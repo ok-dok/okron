@@ -154,7 +154,8 @@ def decide(name: str, gate: Path, st: dict, env_extra: dict | None = None) -> di
                     "reason": f"circuit open: {errors} consecutive errors, "
                               f"retry after {core.iso(until)}",
                     "context": None, "ms": ms, "error": err or "unparseable verdict",
-                    "source": "circuit", "errors": errors, "not_before": until}
+                    "source": "circuit", "errors": errors, "opened": errors == limit,
+                    "not_before": until}
         open_policy = core.on_error_policy() != "closed"
         return {"decision": "run" if open_policy else "skip",
                 "reason": "gate error → wake (fail-open)" if open_policy else "gate error → skip (fail-closed)",
@@ -206,7 +207,9 @@ def evaluate_gate(name: str, env_extra: dict | None = None) -> dict:
         core.append_log({"kind": "gate", "gate": name, "decision": verdict["decision"],
                          "reason": verdict.get("reason", ""), "source": verdict.get("source", ""),
                          "ms": verdict.get("ms", 0), "error": (verdict.get("error") or "")[:200]})
-        if verdict.get("source") == "circuit":
+        if verdict.get("source") == "circuit" and verdict.get("opened"):
+            # 一次故障事件只告警一次：后续重试仍失败只更新状态，
+            # 不然门控长期坏掉会按退避节奏一直刷告警。
             core.append_log({"kind": "alert", "code": "circuit_open", "gate": name,
                              "message": verdict.get("reason", ""),
                              "errors": st.get("consecutive_errors", 0),

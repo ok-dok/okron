@@ -107,6 +107,12 @@
 - [x] 13.6 `tick` 单任务 `SystemExit` 隔离
 - [x] 13.7 `okdo call` 超时改按「到点」判定，不再依赖异常组类型
 
+## 14. review 第 6 轮
+
+- [x] 14.1 断路器告警按故障事件去重（`opened` 只在首次打开时为真）
+- [x] 14.2 `okdo status` 统计跨日志轮转（当前文件 + `.1..N`）
+- [x] 14.3 任务启动前失败也落 run record 并更新 `last_status`
+
 ## Workflow follow-up
 
 - 全部任务完成后执行 `openspec archive add-mcp-hub-and-gate-call`，把 delta 合并进主 specs

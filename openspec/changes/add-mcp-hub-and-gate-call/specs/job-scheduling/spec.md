@@ -94,3 +94,13 @@
 
 - **WHEN** 某个任务已持有锁时本轮到期
 - **THEN** 该任务本轮被跳过，其余任务照常执行
+
+### Requirement: 任务没起来也要留 run record
+
+任务在 worker 启动前就失败（门控文件被删、agent 未注册、配置非法）时，系统 MUST 写一条 `status=error` 的 run record，并更新任务的 `last_status`，使 `okdo job logs` 能看到这次失败；MUST NOT 只留一行日志。
+
+#### Scenario: 门控文件缺失
+
+- **WHEN** 某个任务引用的门控脚本不存在
+- **THEN** 该任务本轮 `status=error`，run record 的 `stderr_tail` 说明原因
+- **AND** 同一轮其他任务照常执行

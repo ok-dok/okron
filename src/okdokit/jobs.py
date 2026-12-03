@@ -198,6 +198,27 @@ def _finish(job: dict, record: dict, now: datetime) -> dict:
     return record
 
 
+def _record_failure(job: dict, exc: BaseException, now: datetime) -> dict:
+    """worker 根本没起来（门控缺失、配置错）时也要留一条 run record。
+
+    否则 `okdo runs` 看不到这次失败，只剩一行日志——排查时以为任务没到期。
+    """
+    record = {
+        "run_id": f"{job['name']}-{now.strftime('%Y%m%dT%H%M%S')}",
+        "job": job["name"], "agent": job.get("agent"), "started_at": time.time(),
+        "gate": None, "status": "error", "exit": -1, "ms": 0, "stdout_tail": "",
+        "stderr_tail": f"{type(exc).__name__}: {exc}"[:4000], "prompt_chars": 0, "writes": 0,
+    }
+    job.update(last_run_at=now.timestamp(), last_slot=now.strftime("%Y-%m-%dT%H:%M"),
+               last_status="error")
+    core.write_json(job_path(job["name"]), job)
+    core.write_json(core.home() / "runs" / job["name"] / f"{record['run_id']}.json", record)
+    core.append_log({"kind": "run", "run_id": record["run_id"], "job": job["name"],
+                     "agent": job.get("agent"), "status": "error", "exit": -1, "ms": 0,
+                     "error": record["stderr_tail"][:200]})
+    return record
+
+
 def tick(now: datetime | None = None, max_parallel: int | None = None) -> list[dict]:
     """处理所有到期任务；任务之间并发，默认上限 ``OKDO_TICK_PARALLEL``（4）。
 
@@ -211,6 +232,7 @@ def tick(now: datetime | None = None, max_parallel: int | None = None) -> list[d
 
     workers = max(1, int(max_parallel or core.env_int("OKDO_TICK_PARALLEL", 4)))
     results: dict[str, dict | None] = {}
+    by_name = {job["name"]: job for job in due}
 
     def run_one(job: dict) -> dict | None:
         lock = core.acquire_lock(f"job-{job['name']}",
@@ -230,9 +252,7 @@ def tick(now: datetime | None = None, max_parallel: int | None = None) -> list[d
             except KeyboardInterrupt:
                 raise
             except BaseException as exc:  # 含 SystemExit：坏任务不能掀翻整轮 tick
-                core.append_log({"kind": "run", "job": name, "status": "error",
-                                 "error": f"{type(exc).__name__}: {exc}"})
-                results[name] = None
+                results[name] = _record_failure(by_name[name], exc, now)
 
     out: list[dict] = []
     for job in due:

@@ -9,7 +9,7 @@
 - `okdo mcp serve`：一个 stdio 条目聚合全部上游，工具名 `server__tool`，`--profile gate` 只暴露只读工具，单上游故障隔离。
 - `okdo call`：门控侧一次性调用，默认只读，超时与输出上限，每次调用落审计。
 - `src/okdokit/` 包结构：`core` / `gate` / `agents` / `mcp` / `hub` / `call` / `jobs` / `cli`。
-- 109 条 pytest：GATE/1 协议、失败策略、断路器、跳过预算、水位线、harness 超时树杀、MCP 导出、hub 路由/故障隔离/并发连接、工具级只读策略、调用契约、调度并发与去重、凭据形状、日志轮转、并发锁与读侧传输校验。
+- 113 条 pytest：GATE/1 协议、失败策略、断路器（含告警去重）、跳过预算、水位线、harness 超时树杀、MCP 导出、hub 路由/故障隔离/并发连接、工具级只读策略、调用契约、调度并发与去重、凭据形状、日志轮转与跨轮转统计、并发锁与读侧传输校验。
 - `docs/gate-authoring.md`、`docs/install.md`。
 
 ### 修复（review 第 1 轮）
@@ -45,6 +45,12 @@
 - 历史 `sse` 定义在读侧拒绝：`okdo call` / `okdo mcp export` 报错并提示迁移，不再静默按 http 处理。
 - `tick` 捕获单个任务的 `SystemExit`：一个坏 job 不会掀翻整轮调度。
 - `okdo call` 超时改为按「到点」判定，不再依赖 anyio 异常组的类型；取消清理把 `TimeoutError` 换成别的异常时也不会误报成 `transport`。
+
+### 修复（review 第 6 轮）
+
+- 断路器告警去重：同一轮故障事件只写一条 `circuit_open`（`opened` 只在失败次数刚好达到阈值时为真），修复后重试失败不再刷告警；计数归零后再次打开算新事件。
+- `okdo status` 统计跨日志轮转：读当前 `log.jsonl` + `log.jsonl.1..N`（旧→新），skip% 和 err 计数不再因为轮转突然变小。
+- 任务在 worker 启动前失败（门控缺失、agent 未注册）也会落 `status=error` 的 run record 并更新 `last_status`，`okdo job logs` 能看到这次失败。
 
 ### 修复（相对原型）
 

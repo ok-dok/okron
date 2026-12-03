@@ -161,6 +161,8 @@ def test_one_broken_job_does_not_abort_tick(okdo_home, scripts_dir, monkeypatch)
     path.unlink()
 
     done = jobs.tick(now=datetime(2026, 12, 1, 15, 0), max_parallel=2)
-    assert [record["job"] for record in done] == ["j2"]
+    assert [record["job"] for record in done] == ["j1", "j2"]
+    assert done[0]["status"] == "error"
+    assert done[1]["status"] == "ok"
     assert any(row.get("status") == "error" and row.get("job") == "j1"
                for row in log_rows(okdo_home))
