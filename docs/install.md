@@ -68,11 +68,51 @@ okdo job add inbox-triage --schedule "*/30 * * * *" \
   --gate inbox-triage --agent claude --prompt "处理新工单"
 ```
 
-系统 cron 每分钟驱动一次：
+## 定时驱动
+
+`okdo` 不常驻，靠外部定时器每分钟跑一次 `okdo tick`。`tick` 本身是幂等的：本轮没到期的任务直接跳过。
+
+### macOS（launchd，推荐）
+
+macOS 的 cron 受 TCC 限制，也不继承登录会话的环境（PATH、凭据、GUI 权限），所以用 launchd：
+
+```bash
+cat > ~/Library/LaunchAgents/com.okdokit.tick.plist <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.okdokit.tick</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/path/to/okdo</string>
+    <string>tick</string>
+  </array>
+  <key>StartInterval</key><integer>60</integer>
+  <key>RunAtLoad</key><false/>
+  <key>EnvironmentVariables</key>
+  <dict><key>OKDO_HOME</key><string>/Users/you/.okdokit</string></dict>
+  <key>StandardOutPath</key><string>/Users/you/.okdokit/tick.log</string>
+  <key>StandardErrorPath</key><string>/Users/you/.okdokit/tick.err.log</string>
+</dict>
+</plist>
+PLIST
+
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.okdokit.tick.plist
+launchctl print gui/$(id -u)/com.okdokit.tick | head -5   # 确认已加载
+```
+
+卸载：`launchctl bootout gui/$(id -u)/com.okdokit.tick && rm ~/Library/LaunchAgents/com.okdokit.tick.plist`。
+
+注意 `ProgramArguments` 里必须写 `okdo` 的**绝对路径**（launchd 不读 shell 的 PATH）；换了安装位置要同步改。
+
+### Linux（cron）
 
 ```cron
-* * * * *  /Users/you/.local/bin/okdo tick >> ~/.okdokit/tick.log 2>&1
+* * * * *  /path/to/okdo tick >> ~/.okdokit/tick.log 2>&1
 ```
+
+`tick` 每分钟最多跑一轮，单任务单飞锁保证不会重叠执行。macOS 上如果装了 cron 但 `tick.log` 一直不更新，多半是 TCC 拦了 `/usr/sbin/cron`——给它「完全磁盘访问权限」，或改用上面的 launchd。
 
 ## 凭据
 

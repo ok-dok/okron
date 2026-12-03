@@ -1,0 +1,105 @@
+# job-scheduling Specification
+
+## Purpose
+定义"什么时候该跑"以及任务如何把时间、准入与执行绑定在一起，使一台机器上的多个定时任务可以被统一注册、统一观测、互不干扰地调度。
+
+## Requirements
+
+### Requirement: 任务把时间、准入与执行绑定为一个可注册对象
+
+任务 MUST 至少包含名字、调度表达式、提示词三要素，并可选择绑定门控与 harness。名字匹配 `^[a-z0-9][a-z0-9_-]{0,63}$`，同名注册 MUST 覆盖而不是复制。
+
+#### Scenario: 注册一个带门控的任务
+
+- **WHEN** 用户注册 `inbox`，调度 `*/30 * * * *`，门控 `inbox-triage`，harness `claude`
+- **THEN** 任务可被列出，显示调度、门控、harness 与最近状态
+- **AND** 缺少指标时以 `-` 显示，不臆造数据
+
+#### Scenario: 缺少提示词
+
+- **WHEN** 用户注册任务但未提供提示词
+- **THEN** 注册被拒绝并提示需要 `--prompt`
+
+### Requirement: 调度表达式支持 cron 与固定间隔
+
+系统 MUST 支持五段 cron（分 时 日 月 周）与固定间隔两种表达式，按本机时区解释；解析失败 MUST 在注册时拒绝，而不是在运行时空转。
+
+#### Scenario: cron 到期
+
+- **WHEN** 任务调度为 `*/5 * * * *` 且当前时间为 15:05
+- **THEN** 该任务在 15:05 这一分钟到期一次
+
+#### Scenario: 非法表达式
+
+- **WHEN** 用户输入 `every 5 minutes`（不支持的语法）
+- **THEN** 注册被拒绝，错误说明支持的两种形式
+
+### Requirement: 同一时间槽只执行一次
+
+调度器 MUST 记录每个任务最近执行的槽位；同一槽位重复触发（例如两分钟内被调用两次）MUST 跳过，不得重复执行。
+
+#### Scenario: 重复触发去重
+
+- **WHEN** 15:00 已执行过，15:00:30 再次触发
+- **THEN** 第二次判定为已执行，直接返回
+- **AND** 不产生新的 run record
+
+### Requirement: 单任务单飞
+
+同一任务 MUST 在执行期间持有独占锁，第二个调度周期发现锁未释放时 MUST 跳过本轮；锁在超过 stale 阈值后 MUST 可被回收。
+
+#### Scenario: 长任务跨过下一个周期
+
+- **WHEN** 任务本轮仍在运行，下一分钟再次到期
+- **THEN** 新一轮被跳过，记录 `locked`
+- **AND** 本轮结束后下一周期可正常执行
+
+### Requirement: 每次执行都留下可复核的记录
+
+系统 MUST 为每次执行写一份 run record，包含运行标识、任务、harness、开始时间、门控判定、状态、退出码、耗时与输出尾部；状态取值至少包含 `ok`、`error`、`skipped`、`timeout`。
+
+#### Scenario: 跳过也有记录
+
+- **WHEN** 门控判定跳过
+- **THEN** 生成状态为 `skipped` 的 run record
+- **AND** 其中不包含 worker 输出，也不产生会话
+
+#### Scenario: 输出被截断
+
+- **WHEN** worker 输出超过上限
+- **THEN** record 只保留尾部并标注截断
+- **AND** 不因日志过大拖垮调度
+
+### Requirement: 调度器本身无常驻状态
+
+`tick` MUST 由外部定时器（系统 cron）周期性调用，执行完即退出；系统 MUST NOT 依赖常驻守护进程维持调度。
+
+#### Scenario: 进程崩溃后可恢复
+
+- **WHEN** 上一次 `tick` 被杀死
+- **THEN** 下一次 `tick` 依据文件状态继续工作
+- **AND** 不出现"幽灵调度器"继续触发任务
+
+### Requirement: 到期任务并发执行
+
+`tick` MUST 并发执行同一轮到期的多个任务，并发上限为 `OKDO_TICK_PARALLEL`（默认 4），避免单个长任务把其余到期任务推迟到下一分钟。并发 MUST NOT 破坏单任务单飞锁：同一任务被两次 `tick` 同时命中时只有一次执行。
+
+#### Scenario: 长任务不阻塞其他任务
+
+- **WHEN** 两个任务在同一分钟到期，各自的 worker 耗时 1 秒
+- **THEN** 本轮 `tick` 的总耗时接近 1 秒而不是 2 秒
+
+#### Scenario: 并发下的单飞
+
+- **WHEN** 某个任务已持有锁时本轮到期
+- **THEN** 该任务本轮被跳过，其余任务照常执行
+
+### Requirement: 任务没起来也要留 run record
+
+任务在 worker 启动前就失败（门控文件被删、agent 未注册、配置非法）时，系统 MUST 写一条 `status=error` 的 run record，并更新任务的 `last_status`，使 `okdo job logs` 能看到这次失败；MUST NOT 只留一行日志。
+
+#### Scenario: 门控文件缺失
+
+- **WHEN** 某个任务引用的门控脚本不存在
+- **THEN** 该任务本轮 `status=error`，run record 的 `stderr_tail` 说明原因
+- **AND** 同一轮其他任务照常执行

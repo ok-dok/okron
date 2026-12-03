@@ -147,4 +147,4 @@ okdo call inbox list_new --args '{"limit":10}'
 
 ## License
 
-Apache-2.0（待补 LICENSE 文件）。
+Apache-2.0，见 [LICENSE](LICENSE)。

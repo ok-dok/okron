@@ -28,13 +28,26 @@ def install_dir() -> Path:
 
 
 def gate_dirs() -> list[Path]:
-    """门控脚本搜索路径：`OKDO_GATE_DIRS`（路径分隔符分隔）→ 状态目录 → 安装目录。"""
+    """门控脚本搜索路径：`OKDO_GATE_DIRS`（路径分隔符分隔）→ 状态目录 → 安装目录。
+
+    同一目录可能同时出现在这三处（例如 `OKDO_GATE_DIRS=$OKDO_HOME/gates`），
+    按解析后的真实路径去重，避免 `okdo doctor` 里打印两遍、搜索也白跑一遍。
+    """
     dirs: list[Path] = []
     extra = os.environ.get("OKDO_GATE_DIRS")
     if extra:
         dirs.extend(Path(p) for p in extra.split(os.pathsep) if p)
     dirs.extend([home() / "gates", install_dir() / "gates"])
-    return dirs
+
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for path in dirs:
+        key = path.expanduser().resolve()
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(path)
+    return unique
 
 
 def env_float(name: str, default: float) -> float:

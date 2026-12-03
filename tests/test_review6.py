@@ -133,3 +133,16 @@ def test_broken_job_leaves_run_record(okdo_home, scripts_dir, monkeypatch):
     listing = run_okdo(okdo_home, "job", "logs", "j1")
     assert listing.returncode == 0
     assert "error" in listing.stdout and "j1-" in listing.stdout
+
+
+# ------------------------------------------------------------------ 路径去重
+
+
+def test_gate_dirs_are_deduplicated(okdo_home, monkeypatch):
+    shared = okdo_home / "gates"
+    shared.mkdir(exist_ok=True)
+    monkeypatch.setenv("OKDO_GATE_DIRS", str(shared))
+
+    keys = [path.resolve() for path in core.gate_dirs()]
+    assert len(keys) == len(set(keys)), keys
+    assert keys.count(shared.resolve()) == 1

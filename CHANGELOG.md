@@ -11,6 +11,13 @@
 - `src/okdokit/` 包结构：`core` / `gate` / `agents` / `mcp` / `hub` / `call` / `jobs` / `cli`。
 - 113 条 pytest：GATE/1 协议、失败策略、断路器（含告警去重）、跳过预算、水位线、harness 超时树杀、MCP 导出、hub 路由/故障隔离/并发连接、工具级只读策略、调用契约、调度并发与去重、凭据形状、日志轮转与跨轮转统计、并发锁与读侧传输校验。
 - `docs/gate-authoring.md`、`docs/install.md`。
+- Apache-2.0 `LICENSE`。
+- OpenSpec：`add-mcp-hub-and-gate-call` 已归档，主 specs（agent-harness / gate-protocol / gate-tool-access / job-scheduling / mcp-hub）从 delta 合并发布。
+
+### 新增（定时驱动）
+
+- 安装文档给出两套外部定时器：macOS launchd（`StartInterval=60`，推荐）与 Linux cron；launchd 必须写 `okdo` 绝对路径，cron 在 macOS 上可能被 TCC 拦住（表现为 `tick.log` 不更新）。
+- `okdo doctor` 的门控搜索路径按真实路径去重，`OKDO_GATE_DIRS` 与 `$OKDO_HOME/gates` 重合时不再打印两遍。
 
 ### 修复（review 第 1 轮）
 
