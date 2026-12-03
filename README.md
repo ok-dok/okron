@@ -32,7 +32,7 @@ cron + Agent 的常见形态是"到点就起一整轮会话"：system prompt、�
 ```bash
 # 注册执行者与 MCP server
 okdo agent add claude --preset claude
-okdo mcp add inbox --command /path/to/inbox-mcp --read-only
+okdo mcp add inbox --command /path/to/inbox-mcp   # 默认只读；需要写工具加 --read-write
 
 # 注册任务：每 30 分钟问一次"有新工单吗"
 okdo job add inbox-triage \

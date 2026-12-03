@@ -63,7 +63,7 @@ docker run --rm -v okdo:/data/okdokit okdokit doctor
 ```bash
 okdo init                 # 建状态目录
 okdo agent add claude --preset claude
-okdo mcp add inbox --command /path/to/inbox-mcp --read-only
+okdo mcp add inbox --command /path/to/inbox-mcp   # 默认只读；需要写工具加 --read-write
 okdo job add inbox-triage --schedule "*/30 * * * *" \
   --gate inbox-triage --agent claude --prompt "处理新工单"
 ```
