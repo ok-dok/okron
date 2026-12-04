@@ -139,7 +139,8 @@ def spawn(agent: dict, prompt: str, values: dict[str, str] | None = None,
             cwd=agent.get("cwd") or None, env=env, start_new_session=True,
         )
     except OSError as exc:
-        return {"status": "error", "exit": -1, "ms": 0, "stdout": "", "stderr": str(exc), "argv": argv}
+        return {"status": "error", "exit": -1, "ms": 0, "stdout": "", "stderr": str(exc),
+                "argv": argv, "truncated": False}
 
     try:
         out, err = proc.communicate(stdin_data, timeout=timeout)
@@ -153,8 +154,11 @@ def spawn(agent: dict, prompt: str, values: dict[str, str] | None = None,
         out, err = proc.communicate()
         status, rc = "timeout", 124
 
+    out_text = out or ""
+    err_text = err or ""
     return {"status": status, "exit": rc, "ms": int((time.monotonic() - started) * 1000),
-            "stdout": (out or "")[-8000:], "stderr": (err or "")[-4000:], "argv": argv}
+            "stdout": out_text[-8000:], "stderr": err_text[-4000:], "argv": argv,
+            "truncated": len(out_text) > 8000 or len(err_text) > 4000}
 
 
 def summary(spec: dict) -> str:

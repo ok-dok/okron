@@ -127,12 +127,15 @@ def validate(spec: dict) -> dict:
     agent = spec.get("agent")
     if agent:
         agents_mod.load(str(agent))
+    timeout_s = int(spec["timeout_s"]) if spec.get("timeout_s") else None
+    if timeout_s is not None and timeout_s < 1:
+        raise SystemExit("okdo: job timeout must be >= 1 second")
     return {
         "name": name, "schedule": schedule, "gate": gname or None,
         "agent": agent or None, "prompt": str(spec["prompt"]),
         "enabled": bool(spec.get("enabled", True)),
         "allow_write": bool(spec.get("allow_write", False)),
-        "timeout_s": int(spec["timeout_s"]) if spec.get("timeout_s") else None,
+        "timeout_s": timeout_s,
         "notify_command": spec.get("notify_command") or None,
         "created_at": spec.get("created_at") or time.time(),
         "last_run_at": spec.get("last_run_at"),
@@ -210,7 +213,8 @@ def run_job(job: dict, force: bool = False, now: datetime | None = None) -> dict
     started = time.time()
     record = {"run_id": run_id, "job": job["name"], "agent": job.get("agent"),
               "started_at": started, "gate": None, "status": None, "exit": None,
-              "ms": 0, "stdout_tail": "", "stderr_tail": "", "prompt_chars": 0, "writes": 0}
+              "ms": 0, "stdout_tail": "", "stderr_tail": "", "prompt_chars": 0, "writes": 0,
+              "truncated": False}
 
     verdict = None
     if job.get("gate"):
@@ -251,7 +255,8 @@ def run_job(job: dict, force: bool = False, now: datetime | None = None) -> dict
     result = agents_mod.spawn(agent, prompt, values=values,
                               timeout_s=job.get("timeout_s") or agent.get("timeout_s"))
     record.update(status=result["status"], exit=result["exit"], ms=result["ms"],
-                  stdout_tail=result["stdout"], stderr_tail=result["stderr"])
+                  stdout_tail=result["stdout"], stderr_tail=result["stderr"],
+                  truncated=bool(result.get("truncated")))
     return _finish(job, record, now)
 
 

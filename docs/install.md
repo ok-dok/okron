@@ -131,6 +131,8 @@ launchctl print gui/$(id -u)/com.okdokit.tick | head -5   # 确认已加载
 
 凭据只由 okdokit 进程读取，不进入门控脚本的 env/argv，也不会被 `mcp export` 导出。
 
+⚠️ 边界：门控脚本会继承调用它的进程（你的 shell / cron）的**全部**环境变量。okdokit 只保证 secrets 文件不被注入门控；如果你在 shell 里 `export` 了 token，门控读得到。不要给 cron 配全局凭据，也不要把长期 token 放在 `~/.zshenv`。
+
 ## 迁移：`sse` 传输已移除
 
 HTTP+SSE 在 2025-03-26 被规范弃用，`okdokit` 只支持 `stdio` 和 `http`。旧的 `$OKDO_HOME/mcp/*.json` 里如果还留着 `"transport": "sse"`，`okdo call` 和 `okdo mcp export` 会直接拒绝并提示重加，不会静默按 http 连接。迁移方式：

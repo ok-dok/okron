@@ -69,12 +69,22 @@ def cmd_status(args) -> int:
                 continue
             if row.get("kind") != "gate":
                 continue
-            g = agg.setdefault(row["gate"], {"run": 0, "skip": 0, "error": 0, "ms": 0, "last": ""})
-            g[row["decision"]] = g.get(row["decision"], 0) + 1
+            gate_name = row.get("gate")
+            if not isinstance(gate_name, str) or not gate_name:
+                continue  # 截断/旧格式行：跳过，别让一行坏数据掀翻整个 status
+            g = agg.setdefault(gate_name, {"run": 0, "skip": 0, "error": 0, "ms": 0, "last": ""})
+            decision = row.get("decision")
+            if decision in ("run", "skip"):
+                g[decision] += 1
+            else:
+                g["error"] += 1
             if row.get("error"):
                 g["error"] += 1
-            g["ms"] += int(row.get("ms") or 0)
-            g["last"] = row.get("ts", "")
+            try:
+                g["ms"] += int(row.get("ms") or 0)
+            except (TypeError, ValueError):
+                pass
+            g["last"] = str(row.get("ts") or g["last"])
     print(f"{'gate':28} {'run':>5} {'skip':>5} {'skip%':>6} {'err':>4} {'avg ms':>7}  last")
     for name, g in sorted(agg.items()):
         n = g["run"] + g["skip"]
@@ -193,9 +203,13 @@ def cmd_mcp(args) -> int:
         print(f"mcp {saved['name']} registered ({saved['transport']})")
         return 0
     if args.mcp_cmd == "serve":
-        from . import hub
         try:
+            from . import hub
             asyncio.run(hub.serve(args.profile))
+        except ImportError as exc:
+            print(f"okdo: MCP SDK not installed — pip install 'okdokit[hub]' ({exc})",
+                  file=sys.stderr)
+            return 2
         except KeyboardInterrupt:
             return 0
         return 0
@@ -234,11 +248,15 @@ def cmd_job(args) -> int:
         print(f"{spec['name']} {'enabled' if spec['enabled'] else 'paused'}")
         return 0
     if args.job_cmd == "add":
-        saved = jobs_mod.add({
-            "name": args.name, "schedule": args.schedule, "gate": args.gate,
-            "agent": args.agent, "prompt": args.prompt, "timeout_s": args.timeout,
-            "notify_command": args.notify_cmd, "allow_write": args.allow_write,
-        })
+        try:
+            saved = jobs_mod.add({
+                "name": args.name, "schedule": args.schedule, "gate": args.gate,
+                "agent": args.agent, "prompt": args.prompt, "timeout_s": args.timeout,
+                "notify_command": args.notify_cmd, "allow_write": args.allow_write,
+            })
+        except (ValueError, TypeError) as exc:
+            print(f"okdo: invalid job: {exc}", file=sys.stderr)
+            return 2
         print(f"job {saved['name']} registered ({(saved['schedule'] or {}).get('raw')})")
         return 0
     if args.job_cmd == "run":
@@ -255,6 +273,9 @@ def cmd_job(args) -> int:
             print("--- stderr ---\n" + rec["stderr_tail"][-1000:])
         return 0 if rec.get("status") in ("ok", "skipped") else 1
     if args.job_cmd == "logs":
+        if args.limit < 1:
+            print("okdo: --limit must be >= 1", file=sys.stderr)
+            return 2
         rows = jobs_mod.recent_runs(args.name, limit=args.limit)
         if not rows:
             print("no runs yet")
@@ -272,6 +293,9 @@ def cmd_job(args) -> int:
 
 def cmd_call(args) -> int:
     from . import call as call_mod
+    if args.timeout is not None and args.timeout <= 0:
+        print("okdo: --timeout must be > 0", file=sys.stderr)
+        return 2
     return call_mod.main(args.server, args.tool, args.args, args.allow_write, args.timeout)
 
 
@@ -279,6 +303,8 @@ def cmd_tick(args) -> int:
     from datetime import datetime
     now = datetime.fromisoformat(args.now) if args.now else None
     done = jobs_mod.tick(now=now)
+    if args.quiet:
+        return 0
     for rec in done:
         print(f"{rec['job']}: {rec['status']} ({(rec.get('gate') or {}).get('decision', '-')})")
     if not done:
@@ -422,6 +448,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("tick", help="run due jobs (call every minute from system cron)")
     p.add_argument("--now", help="ISO time for testing")
+    p.add_argument("--quiet", action="store_true", help="say nothing when no job was due")
     p.set_defaults(func=cmd_tick)
 
     p = sub.add_parser("init", help="create the state tree")

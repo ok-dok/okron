@@ -9,7 +9,7 @@
 - `okdo mcp serve`：一个 stdio 条目聚合全部上游，工具名 `server__tool`，`--profile gate` 只暴露只读工具，单上游故障隔离。
 - `okdo call`：门控侧一次性调用，默认只读，超时与输出上限，每次调用落审计。
 - `src/okdokit/` 包结构：`core` / `gate` / `agents` / `mcp` / `hub` / `call` / `jobs` / `cli`。
-- 123 条 pytest：GATE/1 协议、失败策略、断路器（含告警去重）、跳过预算、水位线、harness 超时树杀、MCP 导出、hub 路由/故障隔离/并发连接、工具级只读策略、调用契约、调度并发与去重、坏定义隔离、凭据形状、日志轮转与跨轮转统计、并发锁与读侧传输校验。
+- 131 条 pytest：GATE/1 协议、失败策略、断路器（含告警去重）、跳过预算、水位线、harness 超时树杀、MCP 导出、hub 路由/故障隔离/并发连接、工具级只读策略、调用契约、调度并发与去重、坏定义隔离、凭据形状、日志轮转与跨轮转统计、并发锁与读侧传输校验、CLI 健壮性。
 - `docs/gate-authoring.md`、`docs/install.md`。
 - Apache-2.0 `LICENSE`。
 - OpenSpec：`add-mcp-hub-and-gate-call` 已归档，主 specs（agent-harness / gate-protocol / gate-tool-access / job-scheduling / mcp-hub）从 delta 合并发布。
@@ -28,6 +28,16 @@
 - **Codex 导出合法化**：带 `.` 的 server 名加引号（避免变成嵌套表），字符串里的换行/制表符/控制字符正确转义。
 - **`generated/mcp.*` 原子写**：临时文件 + `os.replace`，并发读者不会读到半截配置。
 - **占位符单遍展开**：提示词正文里的 `{{...}}` 不再被误删（此前 `hello {{world}}` 会变成 `hello`）。
+
+### 修复（全面审计 P2）
+
+- **`okdo status` 容忍坏日志行**：缺 `gate`、`ms` 不是数字的截断行只跳过，不再 `KeyError` 整条命令失败。
+- **非法输入干净报错**：坏 schedule 打印 `invalid job`（不再 traceback）；`--timeout <= 0`、`--limit < 1` 直接拒绝；未装 `[hub]` 时提示 `pip install 'okdokit[hub]'` 而不是 ImportError 栈。
+- **审计码稳定**：门控失败在日志里带 `code`（`timeout` / `parse_error` / `crashed`）和 `exit`，便于按类型统计。
+- **截断有标记**：门控 `context` 超过 8 KiB 截断并加 `…(truncated)`；worker 输出被截断时 run record 记 `truncated=true`。
+- **只读声明不静默失效**：`read_only` server 实际暴露写工具时记 `read_only_server_has_write_tools` 告警（gate 面仍按工具级策略拒绝）。
+- **`okdo tick --quiet`**：没有到期任务时不打印，适合 cron 日志。
+- **文档纠偏**：README 快速开始补上「先创建门控文件」；`docs/install.md` 明确门控继承父进程环境变量这条边界。
 
 ### 修复（review 第 1 轮）
 

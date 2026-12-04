@@ -208,11 +208,15 @@ def build_server(upstreams: list[Upstream], profile: str = "agent") -> Server:
     tools: list[types.Tool] = []
 
     for up in upstreams:
+        write_tools_on_readonly = []
         for tool in up.tools:
             qualified = f"{up.name}__{tool.name}"
             if qualified in index:
                 continue
-            if not registry.tool_is_read_only(tool.name, tool.annotations):
+            is_read_only = registry.tool_is_read_only(tool.name, tool.annotations)
+            if not is_read_only:
+                if up.read_only:
+                    write_tools_on_readonly.append(tool.name)
                 if profile == "gate":
                     blocked[qualified] = f"write tool {tool.name!r} is not exposed to gate sessions"
                     continue
@@ -223,6 +227,11 @@ def build_server(upstreams: list[Upstream], profile: str = "agent") -> Server:
                 inputSchema=tool.inputSchema,
                 annotations=tool.annotations,
             ))
+        if write_tools_on_readonly:
+            # 声明 read_only 的 server 实际暴露写工具：不按声明放行，明确告警，
+            # 否则用户以为"这个 server 只读"，任务却能改数据。
+            core.append_log({"kind": "alert", "code": "read_only_server_has_write_tools",
+                             "server": up.name, "tools": write_tools_on_readonly[:10]})
 
     @server.list_tools()
     async def _list_tools() -> list[types.Tool]:

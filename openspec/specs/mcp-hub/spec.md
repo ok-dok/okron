@@ -60,19 +60,19 @@ hub MUST 支持至少两种工具面：`gate` 只暴露 `read_only` 工具，`ag
 
 ### Requirement: 凭据只由 hub 持有
 
-上游需要的凭据 MUST 只存储在 hub 侧，权限为 `0600`，且不得出现在导出的配置、任务定义、run record 或审计日志中。凭据刷新 MUST 通过文件锁串行化，避免多进程同时刷新导致互相失效。
+上游需要的凭据 MUST 只存储在 hub 侧，权限为 `0600`，且不得出现在导出的配置、任务定义、run record 或审计日志中。hub MUST 在每次 `mcp serve` 启动、建立上游连接时重新读取 secrets 文件，不在其它位置缓存，也不依赖宿主 Agent 的凭据库。
 
 #### Scenario: Agent 侧没有凭据
 
 - **WHEN** Agent 通过 hub 调用需要 OAuth 的上游工具
 - **THEN** Agent 的配置与环境变量中不存在该凭据
-- **AND** 刷新由 hub 完成，Agent 只看到工具结果
+- **AND** 调用由 hub 完成，Agent 只看到工具结果
 
-#### Scenario: 并发刷新
+#### Scenario: 更新凭据
 
-- **WHEN** 两个 hub 进程同时发现 token 过期
-- **THEN** 只有一个执行刷新，另一个等待并使用刷新后的结果
-- **AND** 不出现两份互相覆盖的 token
+- **WHEN** 用户替换了 secrets 文件里的 token
+- **THEN** 下一次启动 hub 时使用新值，注册定义无需改动
+- **AND** 旧值不再出现在新的连接参数中
 
 ### Requirement: 单个上游故障不得拖垮整个 hub
 

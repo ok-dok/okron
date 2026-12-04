@@ -23,16 +23,23 @@ cron + Agent 的常见形态是"到点就起一整轮会话"：system prompt、�
 
 ## 状态
 
-- `prototype/`：v0.2 单目录原型，已在真机验收（门控协议、跨宿主输出、harness、MCP 导出、tick 去重）。**只读参考。**
-- `src/`：v1 包（进行中）。规划与规格见 `openspec/`。
-- 当前变更：`openspec/changes/add-mcp-hub-and-gate-call`
+- `src/`：v1 包（0.9.x），规格见 `openspec/specs/`，变更已归档。
+- `prototype/`：v0.2 单目录原型，只读参考。
+- 测试：`pytest`（131 条）；规格校验：`openspec validate --all --strict`。
 
-## 快速开始（v0.2 原型）
+## 快速开始
 
 ```bash
 # 注册执行者与 MCP server
 okdo agent add claude --preset claude
 okdo mcp add inbox --command /path/to/inbox-mcp   # 默认只读；需要写工具加 --read-write
+
+# 先写门控：stdout 最后一行是判定；没这个文件 `job add --gate` 会拒绝
+mkdir -p ~/.okdokit/gates
+cat > ~/.okdokit/gates/inbox-triage.py <<'PY'
+print('{"v":1,"decision":"skip","reason":"inbox empty"}')
+PY
+chmod +x ~/.okdokit/gates/inbox-triage.py
 
 # 注册任务：每 30 分钟问一次"有新工单吗"
 okdo job add inbox-triage \
@@ -41,8 +48,8 @@ okdo job add inbox-triage \
   --agent claude \
   --prompt "处理新工单"
 
-# 由系统 cron 每分钟驱动
-* * * * *  okdo tick >> ~/.okdokit/tick.log 2>&1
+# 由系统 cron 每分钟驱动（--quiet：没到期任务时不写 tick.log）
+* * * * *  okdo tick --quiet >> ~/.okdokit/tick.log 2>&1
 ```
 
 内置四个 harness preset，等价的原始命令如下：

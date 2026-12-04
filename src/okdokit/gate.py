@@ -142,6 +142,29 @@ def format_context(ctx) -> str:
 # ------------------------------------------------------------------ 判定
 
 
+MAX_CONTEXT_CHARS = 8192
+
+
+def clip_context(ctx):
+    """门控 context 落 state：超长截断并显式标记，避免状态文件无限膨胀。"""
+    if ctx is None:
+        return None
+    text = ctx if isinstance(ctx, str) else json.dumps(ctx, ensure_ascii=False)
+    if len(text) <= MAX_CONTEXT_CHARS:
+        return ctx
+    return text[:MAX_CONTEXT_CHARS] + "…(truncated)"
+
+
+def error_code(err: str, rc: int | None) -> str:
+    """把失败归到稳定的审计码上：timeout / parse_error / crashed。"""
+    text = (err or "").lower()
+    if text.startswith("timeout"):
+        return "timeout"
+    if "invalid verdict" in text or "unparseable" in text:
+        return "parse_error"
+    return "crashed"
+
+
 def decide(name: str, gate: Path, st: dict, env_extra: dict | None = None) -> dict:
     now = time.time()
     nb = float(st.get("not_before") or 0)
@@ -165,6 +188,7 @@ def decide(name: str, gate: Path, st: dict, env_extra: dict | None = None) -> di
         verdict = {"v": 0, "decision": "skip", "reason": "empty output (no-work)"}
 
     if verdict is None:
+        detail = err or "unparseable verdict"
         errors = int(st.get("consecutive_errors") or 0) + 1
         limit = max(1, core.env_int("OKDO_MAX_ERRORS", 3))
         if errors >= limit:
@@ -174,16 +198,20 @@ def decide(name: str, gate: Path, st: dict, env_extra: dict | None = None) -> di
             return {"decision": "skip",
                     "reason": f"circuit open: {errors} consecutive errors, "
                               f"retry after {core.iso(until)}",
-                    "context": None, "ms": ms, "error": err or "unparseable verdict",
+                    "context": None, "ms": ms, "error": detail,
                     "source": "circuit", "errors": errors, "opened": errors == limit,
+                    "code": error_code(detail, rc), "exit": rc,
                     "not_before": until}
         open_policy = core.on_error_policy() != "closed"
         return {"decision": "run" if open_policy else "skip",
                 "reason": "gate error → wake (fail-open)" if open_policy else "gate error → skip (fail-closed)",
-                "context": None, "ms": ms, "error": err or "unparseable verdict",
-                "source": "error", "errors": errors}
+                "context": None, "ms": ms, "error": detail,
+                "source": "error", "errors": errors,
+                "code": error_code(detail, rc), "exit": rc}
 
     verdict.update(ms=ms, error="", source="gate")
+    if verdict.get("context") is not None:
+        verdict["context"] = clip_context(verdict["context"])
 
     budget = int(verdict.get("max_consecutive_skips") or core.env_int("OKDO_MAX_SKIPS", 6))
     if verdict["decision"] == "skip" and int(st.get("consecutive_skips") or 0) >= budget:
@@ -227,6 +255,7 @@ def evaluate_gate(name: str, env_extra: dict | None = None) -> dict:
         save_gate_state(name, st)
         core.append_log({"kind": "gate", "gate": name, "decision": verdict["decision"],
                          "reason": verdict.get("reason", ""), "source": verdict.get("source", ""),
+                         "code": verdict.get("code", ""),
                          "ms": verdict.get("ms", 0), "error": (verdict.get("error") or "")[:200]})
         if verdict.get("source") == "circuit" and verdict.get("opened"):
             # 一次故障事件只告警一次：后续重试仍失败只更新状态，
