@@ -104,11 +104,16 @@ def remove(name: str) -> bool:
     return existed
 
 
+_PLACEHOLDER_RE = re.compile(r"\{\{([a-z0-9_]+)\}\}")
+
+
 def expand(template: str, values: dict[str, str]) -> str:
-    out = template
-    for key, val in values.items():
-        out = out.replace("{{" + key + "}}", val)
-    return re.sub(r"\{\{[a-z0-9_]+\}\}", "", out)
+    """单遍替换占位符；未知占位符展开为空。
+
+    不能"先 replace 再全局 re.sub"——那样会把**注入进去的值**（提示词、gate context）
+    里长得像占位符的文本一起删掉（例如提示词里的 `{{world}}`）。
+    """
+    return _PLACEHOLDER_RE.sub(lambda m: str(values.get(m.group(1), "")), template)
 
 
 def spawn(agent: dict, prompt: str, values: dict[str, str] | None = None,

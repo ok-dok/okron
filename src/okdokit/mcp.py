@@ -164,14 +164,50 @@ def export_claude(servers: list[dict]) -> str:
                       ensure_ascii=False, indent=1)
 
 
+def _escape_toml_string(value: str) -> str:
+    out = []
+    for ch in str(value):
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\f":
+            out.append("\\f")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04X}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _toml_str(value: str) -> str:
-    return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return '"' + _escape_toml_string(value) + '"'
+
+
+def _toml_key(name: str) -> str:
+    """表名键：能当 bare key 就裸写，否则加引号。
+
+    带点的 server 名（`a.b`）裸写会被 TOML 解释成嵌套表 `a → b`，
+    与"名字叫 a.b 的 server"完全不是一回事。
+    """
+    text = str(name)
+    if re.match(r"^[A-Za-z0-9_-]+$", text):
+        return text
+    return _toml_str(text)
 
 
 def export_codex(servers: list[dict]) -> str:
     lines = []
     for s in servers:
-        lines.append(f"[mcp_servers.{s['name']}]")
+        lines.append(f"[mcp_servers.{_toml_key(s['name'])}]")
         if s["transport"] == "stdio":
             lines.append(f"command = {_toml_str(s['command'])}")
             if s.get("args"):
@@ -182,7 +218,7 @@ def export_codex(servers: list[dict]) -> str:
         else:
             lines.append(f"url = {_toml_str(s['url'])}")
             if s.get("headers"):
-                pairs = ", ".join(f"{_toml_str(k)} = {_toml_str(v)}" for k, v in s["headers"].items())
+                pairs = ", ".join(f"{_toml_key(k)} = {_toml_str(v)}" for k, v in s["headers"].items())
                 lines.append(f"http_headers = {{ {pairs} }}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
@@ -224,6 +260,6 @@ def write_generated(target: str, only_readonly: bool = False) -> Path:
     text = export(target, only_readonly=only_readonly)
     suffix = {"claude": "json", "generic": "json", "codex": "toml", "hermes": "yaml"}[target]
     path = core.home() / "generated" / f"mcp.{target}.{suffix}"
-    path.write_text(text, encoding="utf-8")
-    path.chmod(0o600)  # 可能含用户声明的 env/header
+    # tick 并发时多个任务会写同一份文件；原子替换避免 Agent 读到半截配置。
+    core.write_text_atomic(path, text, mode=0o600)  # 可能含用户声明的 env/header
     return path

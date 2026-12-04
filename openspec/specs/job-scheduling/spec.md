@@ -46,7 +46,7 @@
 
 ### Requirement: 单任务单飞
 
-同一任务 MUST 在执行期间持有独占锁，第二个调度周期发现锁未释放时 MUST 跳过本轮；锁在超过 stale 阈值后 MUST 可被回收。
+同一任务 MUST 在执行期间持有独占锁，第二个调度周期发现锁未释放时 MUST 跳过本轮，并在审计日志记录 `locked`；锁在超过 stale 阈值后 MUST 可被回收。手工 `okdo job run` 与调度周期共用同一把锁。
 
 #### Scenario: 长任务跨过下一个周期
 
@@ -93,6 +93,16 @@
 
 - **WHEN** 某个任务已持有锁时本轮到期
 - **THEN** 该任务本轮被跳过，其余任务照常执行
+
+### Requirement: 单个坏定义不得影响其他任务
+
+`tick` MUST 逐任务校验持久化定义并隔离失败：调度表达式非法、缺字段、类型错误时只跳过该任务，写一条 `job_invalid` 告警（同一问题只告警一次，修好后再坏算新事件），其余任务照常调度；MUST NOT 让整轮 `tick` 退出。
+
+#### Scenario: 手写的坏 cron
+
+- **WHEN** `jobs/` 下有一份 `{"schedule":{"kind":"cron","expr":"nope"}}` 的定义
+- **THEN** 该任务被跳过并记 `job_invalid` 告警
+- **AND** 同一分钟的其它任务照常执行，`tick` 退出码为 0
 
 ### Requirement: 任务没起来也要留 run record
 

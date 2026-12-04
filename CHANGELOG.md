@@ -9,7 +9,7 @@
 - `okdo mcp serve`：一个 stdio 条目聚合全部上游，工具名 `server__tool`，`--profile gate` 只暴露只读工具，单上游故障隔离。
 - `okdo call`：门控侧一次性调用，默认只读，超时与输出上限，每次调用落审计。
 - `src/okdokit/` 包结构：`core` / `gate` / `agents` / `mcp` / `hub` / `call` / `jobs` / `cli`。
-- 113 条 pytest：GATE/1 协议、失败策略、断路器（含告警去重）、跳过预算、水位线、harness 超时树杀、MCP 导出、hub 路由/故障隔离/并发连接、工具级只读策略、调用契约、调度并发与去重、凭据形状、日志轮转与跨轮转统计、并发锁与读侧传输校验。
+- 123 条 pytest：GATE/1 协议、失败策略、断路器（含告警去重）、跳过预算、水位线、harness 超时树杀、MCP 导出、hub 路由/故障隔离/并发连接、工具级只读策略、调用契约、调度并发与去重、坏定义隔离、凭据形状、日志轮转与跨轮转统计、并发锁与读侧传输校验。
 - `docs/gate-authoring.md`、`docs/install.md`。
 - Apache-2.0 `LICENSE`。
 - OpenSpec：`add-mcp-hub-and-gate-call` 已归档，主 specs（agent-harness / gate-protocol / gate-tool-access / job-scheduling / mcp-hub）从 delta 合并发布。
@@ -18,6 +18,16 @@
 
 - 安装文档给出两套外部定时器：macOS launchd（`StartInterval=60`，推荐）与 Linux cron；launchd 必须写 `okdo` 绝对路径，cron 在 macOS 上可能被 TCC 拦住（表现为 `tick.log` 不更新）。
 - `okdo doctor` 的门控搜索路径按真实路径去重，`OKDO_GATE_DIRS` 与 `$OKDO_HOME/gates` 重合时不再打印两遍。
+
+### 修复（全面审计 P0/P1）
+
+- **一个坏的任务定义不再拖垮整轮调度**：`tick` 逐任务校验持久化定义（名字/cron/interval/prompt/字段类型），坏定义只跳过自己并记一条 `job_invalid` 告警（同一问题只报一次）；此前一份手写坏 cron 会让整轮 `tick` 抛 `ValueError`，所有任务停摆。
+- **判定字段类型错误计入门控失败**：`not_before` 必须是 epoch 数字、`max_consecutive_skips` 必须是非负整数；类型不符走失败策略并累加连续失败，断路器照常打开。此前会抛 `ValueError` 越过状态保存，断路器永远不开。
+- **`run_id` 加随机后缀**：同一秒内两次执行不再互相覆盖 run record。
+- **手工 `okdo job run` 与 tick 共用单飞锁**：锁被占用时返回 1 并打印 `locked`，不再并发跑同一个任务。
+- **Codex 导出合法化**：带 `.` 的 server 名加引号（避免变成嵌套表），字符串里的换行/制表符/控制字符正确转义。
+- **`generated/mcp.*` 原子写**：临时文件 + `os.replace`，并发读者不会读到半截配置。
+- **占位符单遍展开**：提示词正文里的 `{{...}}` 不再被误删（此前 `hello {{world}}` 会变成 `hello`）。
 
 ### 修复（review 第 1 轮）
 

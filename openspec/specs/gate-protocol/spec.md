@@ -21,6 +21,16 @@
 - **THEN** 该输出不被当作判定，按失败策略处理
 - **AND** 审计日志记录 `parse_error`
 
+### Requirement: 判定字段类型错误按门控失败处理
+
+系统 MUST 校验判定对象中的 `not_before`（epoch 数字）与 `max_consecutive_skips`（非负整数）。字段类型不符 MUST 视为门控失败：走失败策略、计入连续失败、可触发断路器；MUST NOT 抛异常越过状态机（否则状态不保存、断路器永远不开）。
+
+#### Scenario: 时钟写成 ISO 字符串
+
+- **WHEN** 门控输出 `{"decision":"skip","not_before":"2026-01-01T00:00:00"}`
+- **THEN** 该次判定记为门控失败（`source=error`），连续失败计数 +1
+- **AND** 达到阈值后断路器正常打开，而不是每个 tick 重复崩溃、永不暂停
+
 ### Requirement: 判定对象支持可选的上下文与调度提示
 
 系统 MUST 接受判定对象中的可选字段：`context`（任意 JSON，作为任务提示词的补充材料）、`not_before`（epoch 秒，早于该时间不再复查）、`max_consecutive_skips`（本次覆盖跳过预算）、`reason`（人类可读原因）。

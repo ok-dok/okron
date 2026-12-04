@@ -137,3 +137,5 @@ okdo commit inbox-triage --admit
 | 门控坏了却永远不跑 | 看 `okdo status` 的 skip 率和 `consecutive_skips`；预算默认 6 次会强制准入一次 |
 | 连续报错后突然不跑了 | 断路器打开了：连续 `OKDO_MAX_ERRORS` 次失败会暂停门控并退避（默认 300s 起，指数增长）。`okdo status` 会打印 `⚠ circuit open` 和重试时间；修好脚本后用 `okdo commit <gate> --admit` 立即恢复——它会同时清掉 `not_before` 和连续失败计数。告警每次故障事件只发一条，重试再失败不会刷屏 |
 | 重复处理同一条数据 | 水位线按准入时间推进，重叠窗口 300 秒；幂等处理或调小 `OKDO_OVERLAP` |
+| `source=error` 且原因是 `invalid verdict` | `not_before` 写成 ISO 字符串、`max_consecutive_skips` 写成字符串/负数。类型错误按门控失败处理（会计入断路器），改成 epoch 数字/非负整数即可 |
+| 任务列表里某个任务突然不跑 | 看日志里的 `job_invalid`：定义文件被手改坏（坏 cron、缺字段、类型错）时只跳过该任务并告警一次，修好后自动恢复 |

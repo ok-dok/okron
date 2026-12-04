@@ -87,12 +87,21 @@ def write_json(path: Path, obj) -> None:
     固定临时文件名（`x.json.tmp`）在两个进程同时写同一份状态时会互相截断，
     读到的坏 JSON 会被 ``read_json`` 静默当成默认值。
     """
+    write_text_atomic(path, json.dumps(obj, ensure_ascii=False, indent=1))
+
+
+def write_text_atomic(path: Path, text: str, mode: int = 0o600) -> None:
+    """文本的原子写：同目录临时文件 + 0600 + `os.replace`。
+
+    直接 `path.write_text()` 会先截断再写，正在读这份文件的并发进程会看到空文件
+    或半截内容（典型场景：tick 里两个任务同时生成同一份 MCP 配置）。
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(obj, fh, ensure_ascii=False, indent=1)
-        os.chmod(tmp_name, 0o600)
+            fh.write(text)
+        os.chmod(tmp_name, mode)
         os.replace(tmp_name, path)
     except BaseException:
         try:

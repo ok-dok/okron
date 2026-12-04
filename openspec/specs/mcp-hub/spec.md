@@ -24,7 +24,7 @@
 
 ### Requirement: 导出为宿主要求的配置格式
 
-系统 MUST 能把已注册定义导出为 Claude Code、Codex、Hermes 三种配置格式，并支持只导出 `read_only` 的 server。导出结果 MUST NOT 包含任何凭据值。
+系统 MUST 能把已注册定义导出为 Claude Code、Codex、Hermes 三种配置格式，并支持只导出 `read_only` 的 server。导出结果 MUST NOT 包含任何凭据值，且 MUST 能被目标格式的解析器直接读取：server 名含 `.` 等非 bare-key 字符时 MUST 加引号，字符串中的换行/制表符/控制字符 MUST 转义。
 
 #### Scenario: 只导出只读 server
 

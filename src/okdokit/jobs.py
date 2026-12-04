@@ -13,6 +13,7 @@ import json
 import re
 import subprocess
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -35,13 +36,78 @@ def load(name: str) -> dict:
     return data
 
 
-def load_all(only_enabled: bool = False) -> list[dict]:
-    out = []
+def load_entries(only_enabled: bool = False) -> list[tuple[str, dict]]:
+    """按文件名 stem 返回 (key, 定义)，供 tick 做逐条隔离与告警去重。"""
+    out: list[tuple[str, dict]] = []
     for path in sorted((core.home() / "jobs").glob("*.json")):
         data = core.read_json(path)
         if data and (not only_enabled or data.get("enabled", True)):
-            out.append(data)
+            out.append((path.stem, data))
     return out
+
+
+def load_all(only_enabled: bool = False) -> list[dict]:
+    return [data for _, data in load_entries(only_enabled)]
+
+
+def definition_problem(job: dict) -> str | None:
+    """持久化定义的 schema 校验；返回问题描述，None 表示可用。
+
+    不能假设 jobs/ 下的文件都是本 CLI 写的：手写/半截写入/旧版本字段都会出现。
+    一个坏定义只能让它自己被跳过，不能拖垮整轮 tick。
+    """
+    name = job.get("name")
+    if not isinstance(name, str) or not NAME_RE.match(name):
+        return "name missing or invalid"
+    sched = job.get("schedule")
+    if not isinstance(sched, dict):
+        return "schedule must be an object"
+    kind = sched.get("kind")
+    if kind == "interval":
+        try:
+            seconds = int(sched.get("seconds") or 0)
+        except (TypeError, ValueError):
+            return "interval seconds must be an integer"
+        if seconds < 1:
+            return "interval seconds must be >= 1"
+    elif kind == "cron":
+        try:
+            core.parse_cron(str(sched.get("expr") or ""))
+        except ValueError as exc:
+            return f"bad cron expression: {exc}"
+    else:
+        return f"unknown schedule kind {kind!r}"
+    if not str(job.get("prompt") or "").strip():
+        return "prompt is empty"
+    for key in ("agent", "gate", "notify_command"):
+        value = job.get(key)
+        if value is not None and not isinstance(value, str):
+            return f"{key} must be a string"
+    if job.get("timeout_s") is not None:
+        try:
+            int(job["timeout_s"])
+        except (TypeError, ValueError):
+            return "timeout_s must be an integer"
+    return None
+
+
+def _health_path(key: str) -> Path:
+    safe = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(key))[:80] or "unknown"
+    return core.home() / "state" / "job_health" / f"{safe}.json"
+
+
+def _note_problem(key: str, problem: str) -> None:
+    """同一个问题只告警一次；修好后再坏算新事件。"""
+    path = _health_path(key)
+    previous = core.read_json(path, {}) or {}
+    if previous.get("problem") == problem:
+        return
+    core.append_log({"kind": "alert", "code": "job_invalid", "job": key, "error": problem})
+    core.write_json(path, {"problem": problem, "at": time.time()})
+
+
+def _clear_problem(key: str) -> None:
+    _health_path(key).unlink(missing_ok=True)
 
 
 def validate(spec: dict) -> dict:
@@ -131,11 +197,16 @@ def notify(job: dict, record: dict) -> None:
         pass
 
 
+def _new_run_id(job_name: str, now: datetime) -> str:
+    """run_id 到秒 + 随机后缀：同一秒内两次执行不能互相覆盖 record。"""
+    return f"{job_name}-{now.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:6]}"
+
+
 def run_job(job: dict, force: bool = False, now: datetime | None = None) -> dict:
     """执行一次：门控 → worker。返回 run record（同时落盘）。"""
     core.ensure_dirs()
     now = now or datetime.now()
-    run_id = f"{job['name']}-{now.strftime('%Y%m%dT%H%M%S')}"
+    run_id = _new_run_id(job["name"], now)
     started = time.time()
     record = {"run_id": run_id, "job": job["name"], "agent": job.get("agent"),
               "started_at": started, "gate": None, "status": None, "exit": None,
@@ -204,7 +275,7 @@ def _record_failure(job: dict, exc: BaseException, now: datetime) -> dict:
     否则 `okdo runs` 看不到这次失败，只剩一行日志——排查时以为任务没到期。
     """
     record = {
-        "run_id": f"{job['name']}-{now.strftime('%Y%m%dT%H%M%S')}",
+        "run_id": _new_run_id(job["name"], now),
         "job": job["name"], "agent": job.get("agent"), "started_at": time.time(),
         "gate": None, "status": "error", "exit": -1, "ms": 0, "stdout_tail": "",
         "stderr_tail": f"{type(exc).__name__}: {exc}"[:4000], "prompt_chars": 0, "writes": 0,
@@ -219,14 +290,48 @@ def _record_failure(job: dict, exc: BaseException, now: datetime) -> dict:
     return record
 
 
+def run_job_locked(job: dict, force: bool = False, now: datetime | None = None) -> dict | None:
+    """带单飞锁执行；锁被占用时返回 None（调用方负责报告 locked）。
+
+    tick 与手工 `okdo job run` 都走这里，否则手工 run 会和 cron 周期重叠执行。
+    """
+    lock = core.acquire_lock(f"job-{job['name']}",
+                             stale_s=(job.get("timeout_s") or 3600) + 300)
+    if lock is None:
+        core.append_log({"kind": "job", "action": "locked", "job": job["name"]})
+        return None
+    try:
+        return run_job(job, force=force, now=now)
+    finally:
+        core.release_lock(lock)
+
+
 def tick(now: datetime | None = None, max_parallel: int | None = None) -> list[dict]:
     """处理所有到期任务；任务之间并发，默认上限 ``OKDO_TICK_PARALLEL``（4）。
 
     并发是必需的：一个跑十分钟的 worker 不该把其余到期任务推到下一分钟。
     同一任务仍由单飞锁保证不会被两次 tick 同时跑。
+
+    逐任务隔离：坏定义（手写 JSON、旧字段、坏 cron）只跳过它自己并记一条
+    `job_invalid` 告警，不能因为一个文件让整轮 tick 崩掉。
     """
     now = now or datetime.now()
-    due = [job for job in load_all(only_enabled=True) if core.job_is_due(job, now)]
+    due: list[dict] = []
+    for stem, job in load_entries(only_enabled=True):
+        name = job.get("name")
+        key = name if isinstance(name, str) and NAME_RE.match(name) else stem
+        problem = definition_problem(job)
+        if problem:
+            _note_problem(key, problem)
+            continue
+        try:
+            is_due = core.job_is_due(job, now)
+        except BaseException as exc:  # 兜底：类型怪异的持久化字段
+            _note_problem(key, f"due check failed: {type(exc).__name__}: {exc}")
+            continue
+        _clear_problem(key)
+        if is_due:
+            due.append(job)
     if not due:
         return []
 
@@ -235,14 +340,7 @@ def tick(now: datetime | None = None, max_parallel: int | None = None) -> list[d
     by_name = {job["name"]: job for job in due}
 
     def run_one(job: dict) -> dict | None:
-        lock = core.acquire_lock(f"job-{job['name']}",
-                                 stale_s=(job.get("timeout_s") or 3600) + 300)
-        if lock is None:
-            return None
-        try:
-            return run_job(job, now=now)
-        finally:
-            core.release_lock(lock)
+        return run_job_locked(job, now=now)
 
     with ThreadPoolExecutor(max_workers=min(workers, len(due))) as pool:
         futures = {pool.submit(run_one, job): job["name"] for job in due}

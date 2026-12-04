@@ -243,7 +243,10 @@ def cmd_job(args) -> int:
         return 0
     if args.job_cmd == "run":
         job = jobs_mod.load(args.name)
-        rec = jobs_mod.run_job(job, force=args.force)
+        rec = jobs_mod.run_job_locked(job, force=args.force)
+        if rec is None:
+            print(f"job {job['name']} is already running (locked); nothing started")
+            return 1
         print(json.dumps({k: rec.get(k) for k in ("run_id", "status", "exit", "ms", "gate")},
                          ensure_ascii=False, indent=1))
         if rec.get("stdout_tail"):

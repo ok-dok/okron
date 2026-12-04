@@ -110,6 +110,22 @@ def parse_verdict(stdout: str) -> dict | None:
     return raw
 
 
+def verdict_problem(verdict: dict) -> str | None:
+    """校验判定对象的可选字段类型；返回问题描述，None 表示合法。
+
+    门控是半可信代码：把 `not_before` 写成 ISO 字符串这种错误必须在**判定层**
+    折算成「门控失败」，否则会在 apply_gate_state 里抛 ValueError，
+    越过断路器（状态没保存，连续失败计数永远不增加）。
+    """
+    nb = verdict.get("not_before")
+    if nb is not None and (isinstance(nb, bool) or not isinstance(nb, (int, float))):
+        return f"not_before must be epoch seconds (number), got {type(nb).__name__}"
+    budget = verdict.get("max_consecutive_skips")
+    if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or budget < 0):
+        return f"max_consecutive_skips must be a non-negative integer, got {budget!r}"
+    return None
+
+
 def format_context(ctx) -> str:
     if ctx is None or ctx == "" or ctx == {} or ctx == []:
         return ""
@@ -135,6 +151,11 @@ def decide(name: str, gate: Path, st: dict, env_extra: dict | None = None) -> di
 
     ok, out, err, ms, rc = run_gate_script(name, gate, st, env_extra=env_extra)
     verdict = parse_verdict(out) if ok else None
+    if verdict is not None:
+        problem = verdict_problem(verdict)
+        if problem:
+            verdict = None
+            err = f"invalid verdict: {problem}"
 
     skip_exit = core.env_int("OKDO_SKIP_EXIT", 10)
     # 兼容 exit-code 约定：10=skip；JSON 永远优先
