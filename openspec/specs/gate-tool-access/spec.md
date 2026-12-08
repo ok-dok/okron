@@ -7,11 +7,11 @@
 
 ### Requirement: call 以一次性命令返回结构化结果
 
-系统 MUST 提供 `okdo call <server> <tool> [--args JSON]`，在 stdout 输出一个 JSON 对象，包含 `ok`、`result` 或 `error`；退出码 `0` 表示调用成功，非 `0` 表示失败。
+系统 MUST 提供 `okcron call <server> <tool> [--args JSON]`，在 stdout 输出一个 JSON 对象，包含 `ok`、`result` 或 `error`；退出码 `0` 表示调用成功，非 `0` 表示失败。
 
 #### Scenario: 成功取数
 
-- **WHEN** 门控执行 `okdo call inbox list_new --args '{"limit":10}'`
+- **WHEN** 门控执行 `okcron call inbox list_new --args '{"limit":10}'`
 - **THEN** stdout 为 `{"ok":true,"result":...}`
 - **AND** 退出码为 `0`
 
@@ -39,12 +39,12 @@
 
 ### Requirement: 凭据不进入门控进程的环境与参数
 
-`okdo call` MUST 在自己的进程内从权限为 `0600` 的凭据存储读取所需凭据，并用它建立上游连接；门控脚本本身 MUST NOT 需要通过环境变量、命令行参数或配置文件持有凭据。任何成功或失败输出 MUST NOT 回显凭据。
+`okcron call` MUST 在自己的进程内从权限为 `0600` 的凭据存储读取所需凭据，并用它建立上游连接；门控脚本本身 MUST NOT 需要通过环境变量、命令行参数或配置文件持有凭据。任何成功或失败输出 MUST NOT 回显凭据。
 
 #### Scenario: 门控环境里没有凭据
 
-- **WHEN** 门控脚本执行 `okdo call` 并在自己的环境里不含任何 token 变量
-- **THEN** 调用仍然成功，因为凭据由 `okdo call` 自行读取
+- **WHEN** 门控脚本执行 `okcron call` 并在自己的环境里不含任何 token 变量
+- **THEN** 调用仍然成功，因为凭据由 `okcron call` 自行读取
 - **AND** 门控进程的 argv 与 env 中不出现凭据
 
 #### Scenario: 失败路径不回显凭据
@@ -59,7 +59,7 @@
 
 #### Scenario: 文档与错误信息不夸大保证
 
-- **WHEN** 用户查看 `okdo call --help` 或相关文档
+- **WHEN** 用户查看 `okcron call --help` 或相关文档
 - **THEN** 明确写出门控是半可信代码、隔离依赖同一用户边界
 - **AND** 不出现"沙箱""不可读取"之类表述
 

@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from okdokit import agents, core, jobs
+from okcron import agents, core, jobs
 
 
 def _job(name="t", **kw):

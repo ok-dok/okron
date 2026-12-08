@@ -5,8 +5,8 @@ import pytest
 
 @pytest.fixture()
 def okdo_home(tmp_path, monkeypatch):
-    """把状态目录指到临时目录，避免测试污染 ~/.okdokit。"""
-    home = tmp_path / "okdokit-home"
+    """把状态目录指到临时目录，避免测试污染 ~/.okcron。"""
+    home = tmp_path / "okcron-home"
     home.mkdir()
     monkeypatch.setenv("OKDO_HOME", str(home))
     return home

@@ -1,11 +1,11 @@
-#!/usr/bin/env python3
-"""okagents — Agent Harness 注册表：注册 / 移除 / 列出 / 启动 worker。
+"""okcron.agents — Agent Harness 注册表与 worker 启动。
 
 一个 harness 就是一份启动模板，占位符在触发时展开：
+
     {{prompt}}        任务提示词
     {{job}}           任务名
     {{run_id}}        本次运行 ID
-    {{mcp_config}}    okdo 生成的 MCP 配置文件路径
+    {{mcp_config}}    okcron 生成的 MCP 配置文件路径
     {{gate_context}}  门控注入的上下文
 """
 
@@ -19,8 +19,7 @@ import subprocess
 import time
 from pathlib import Path
 
-import okcore
-from okcore import OKDO_HOME, append_log, ensure_dirs, read_json, write_json
+from . import core
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
@@ -37,38 +36,57 @@ PRESETS: dict[str, dict] = {
 
 
 def agent_path(name: str) -> Path:
-    return OKDO_HOME / "agents" / f"{name}.json"
+    return core.home() / "agents" / f"{name}.json"
 
 
 def load(name: str) -> dict:
-    data = read_json(agent_path(name))
+    path = agent_path(name)
+    data, error = core.load_definition(path)
+    if error:
+        raise SystemExit(f"okcron: agent {name!r} is invalid: {error}")
     if not data:
-        raise SystemExit(f"okdo: unknown agent {name!r} (okdo agent list)")
+        raise SystemExit(f"okcron: unknown agent {name!r} (okcron agent list)")
+    if not isinstance(data.get("name"), str) or not NAME_RE.match(data["name"]):
+        raise SystemExit(f"okcron: agent {name!r} is invalid: name missing or invalid")
+    if not str(data.get("command") or "").strip():
+        raise SystemExit(f"okcron: agent {name!r} is invalid: command missing")
     return data
 
 
 def load_all() -> list[dict]:
     out = []
-    for path in sorted((OKDO_HOME / "agents").glob("*.json")):
-        data = read_json(path)
-        if data:
-            out.append(data)
+    for path in sorted((core.home() / "agents").glob("*.json")):
+        data, error = core.load_definition(path)
+        if error:
+            core.note_problem("agent", path.stem, error)
+            continue
+        if data is None:
+            continue
+        name = data.get("name")
+        if not isinstance(name, str) or not NAME_RE.match(name):
+            core.note_problem("agent", path.stem, "name missing or invalid")
+            continue
+        if not str(data.get("command") or "").strip():
+            core.note_problem("agent", path.stem, "command missing")
+            continue
+        core.clear_problem("agent", path.stem)
+        out.append(data)
     return out
 
 
 def validate(spec: dict) -> dict:
     name = str(spec.get("name") or "")
     if not NAME_RE.match(name):
-        raise SystemExit(f"okdo: bad agent name {name!r} (lowercase letters, digits, - or _)")
+        raise SystemExit(f"okcron: bad agent name {name!r} (lowercase letters, digits, - or _)")
     command = str(spec.get("command") or "").strip()
     if not command:
-        raise SystemExit("okdo: agent needs --command")
-    args = okcore.normalize_args(spec.get("args"))
+        raise SystemExit("okcron: agent needs --command")
+    args = core.normalize_args(spec.get("args"))
     mode = str(spec.get("prompt_mode") or "argv")
     if mode not in ("argv", "stdin"):
-        raise SystemExit("okdo: --prompt-mode must be argv or stdin")
+        raise SystemExit("okcron: --prompt-mode must be argv or stdin")
     if mode == "argv" and not any("{{prompt}}" in a for a in args):
-        raise SystemExit("okdo: argv mode needs '{{prompt}}' somewhere in --args")
+        raise SystemExit("okcron: argv mode needs '{{prompt}}' somewhere in --args")
     env = {}
     for item in spec.get("env") or []:
         if isinstance(item, dict):
@@ -76,7 +94,7 @@ def validate(spec: dict) -> dict:
         else:
             k, _, v = str(item).partition("=")
             if not k:
-                raise SystemExit(f"okdo: bad --env {item!r} (want K=V)")
+                raise SystemExit(f"okcron: bad --env {item!r} (want K=V)")
             env[k] = v
     return {
         "name": name, "command": command, "args": args, "prompt_mode": mode,
@@ -89,10 +107,10 @@ def validate(spec: dict) -> dict:
 
 
 def add(spec: dict) -> dict:
-    ensure_dirs()
+    core.ensure_dirs()
     spec = validate(spec)
-    write_json(agent_path(spec["name"]), spec)
-    append_log({"kind": "agent", "action": "add", "agent": spec["name"]})
+    core.write_json(agent_path(spec["name"]), spec)
+    core.append_log({"kind": "agent", "action": "add", "agent": spec["name"]})
     return spec
 
 
@@ -101,29 +119,38 @@ def remove(name: str) -> bool:
     existed = path.exists()
     path.unlink(missing_ok=True)
     if existed:
-        append_log({"kind": "agent", "action": "remove", "agent": name})
+        core.append_log({"kind": "agent", "action": "remove", "agent": name})
     return existed
 
 
+_PLACEHOLDER_RE = re.compile(r"\{\{([a-z0-9_]+)\}\}")
+
+
 def expand(template: str, values: dict[str, str]) -> str:
-    out = template
-    for key, val in values.items():
-        out = out.replace("{{" + key + "}}", val)
-    return out
+    """单遍替换占位符；未知占位符展开为空。
+
+    不能"先 replace 再全局 re.sub"——那样会把**注入进去的值**（提示词、gate context）
+    里长得像占位符的文本一起删掉（例如提示词里的 `{{world}}`）。
+    """
+    return _PLACEHOLDER_RE.sub(lambda m: str(values.get(m.group(1), "")), template)
 
 
 def spawn(agent: dict, prompt: str, values: dict[str, str] | None = None,
           timeout_s: int | None = None) -> dict:
     """启动一个 worker，返回 {status, exit, ms, stdout, stderr, argv}。"""
-    ensure_dirs()
+    core.ensure_dirs()
     values = dict(values or {})
     values.setdefault("prompt", prompt)
     argv = [agent["command"]] + [expand(a, values) for a in agent.get("args", [])]
     stdin_data = prompt if agent.get("prompt_mode") == "stdin" else None
     env = dict(os.environ)
     env.update({str(k): expand(str(v), values) for k, v in (agent.get("env") or {}).items()})
-    env.update({"OKDO_JOB": values.get("job", ""), "OKDO_RUN_ID": values.get("run_id", "")})
+    env.update({
+        "OKCRON_JOB": values.get("job", ""), "OKDO_JOB": values.get("job", ""),
+        "OKCRON_RUN_ID": values.get("run_id", ""), "OKDO_RUN_ID": values.get("run_id", ""),
+    })
     if values.get("mcp_config"):
+        env["OKCRON_MCP_CONFIG"] = values["mcp_config"]
         env["OKDO_MCP_CONFIG"] = values["mcp_config"]
 
     timeout = float(timeout_s or agent.get("timeout_s") or 1800)
@@ -135,7 +162,8 @@ def spawn(agent: dict, prompt: str, values: dict[str, str] | None = None,
             cwd=agent.get("cwd") or None, env=env, start_new_session=True,
         )
     except OSError as exc:
-        return {"status": "error", "exit": -1, "ms": 0, "stdout": "", "stderr": str(exc), "argv": argv}
+        return {"status": "error", "exit": -1, "ms": 0, "stdout": "", "stderr": str(exc),
+                "argv": argv, "truncated": False}
 
     try:
         out, err = proc.communicate(stdin_data, timeout=timeout)
@@ -149,8 +177,11 @@ def spawn(agent: dict, prompt: str, values: dict[str, str] | None = None,
         out, err = proc.communicate()
         status, rc = "timeout", 124
 
+    out_text = out or ""
+    err_text = err or ""
     return {"status": status, "exit": rc, "ms": int((time.monotonic() - started) * 1000),
-            "stdout": (out or "")[-8000:], "stderr": (err or "")[-4000:], "argv": argv}
+            "stdout": out_text[-8000:], "stderr": err_text[-4000:], "argv": argv,
+            "truncated": len(out_text) > 8000 or len(err_text) > 4000}
 
 
 def summary(spec: dict) -> str:

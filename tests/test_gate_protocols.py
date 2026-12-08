@@ -2,7 +2,7 @@
 
 import json
 
-from okdokit import gate
+from okcron import gate
 
 RUN = {"decision": "run", "context": {"count": 2, "items": ["a", "b"]}}
 SKIP = {"decision": "skip", "reason": "inbox empty"}

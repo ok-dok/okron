@@ -8,8 +8,8 @@
 |---|---|
 | 判定 | stdout **最后一行非空文本**必须是 JSON，含 `decision: run\|skip` |
 | 退出码 | 只表示脚本自身健康：`0` 正常，非 `0` 故障。**不要用退出码表达"跳过"** |
-| 超时 | 默认 20 秒（`OKDO_TIMEOUT`），超时按失败策略处理 |
-| 输出 | stdout 上限 8 KiB（`OKDO_MAX_OUTPUT`），超出截断 |
+| 超时 | 默认 20 秒（`OKCRON_TIMEOUT`），超时按失败策略处理 |
+| 输出 | stdout 上限 8 KiB（`OKCRON_MAX_OUTPUT`），超出截断 |
 | 状态 | 只有 `run` 才会推进水位线；`skip` 不推进 |
 
 ### 判定对象
@@ -41,7 +41,7 @@
 
 ## 三种协议
 
-同一份逻辑可以输出给不同宿主，`okdo run <gate> -p <protocol>`：
+同一份逻辑可以输出给不同宿主，`okcron run <gate> -p <protocol>`：
 
 | 协议 | 准入 | 跳过 |
 |---|---|---|
@@ -49,7 +49,7 @@
 | `exit` | 退出码 0 | 退出码 10，stdout 为空 |
 | `json` | 原样输出判定对象 | 同左 |
 
-写门控时只管 `decision`，协议转换交给 `okdo run`。
+写门控时只管 `decision`，协议转换交给 `okcron run`。
 
 ## Python 模板
 
@@ -89,22 +89,22 @@ else
 fi
 ```
 
-Shell 模板不需要 `set -e`：脚本出错时退出码非 0，okdokit 会按失败策略处理。
+Shell 模板不需要 `set -e`：脚本出错时退出码非 0，okcron 会按失败策略处理。
 
 ## 门控能不能写
 
-默认不能。`okdo call` 按**工具**判断，不按 server：
+默认不能。`okcron call` 按**工具**判断，不按 server：
 
 1. 工具自带 `annotations.readOnlyHint: true` → 只读，直接放行。
 2. 没有标注 → 看名字：`write_*`、`create_*`、`update_*`、`delete_*`、`send_*`、`run_*` … 一律当写工具。
 3. 当写工具处理时，必须同时有任务级 `allow_write` 与调用级 `--allow-write`：
 
 ```bash
-okdo job add triage --schedule "*/10 * * * *" --gate triage-gate \
+okcron job add triage --schedule "*/10 * * * *" --gate triage-gate \
   --agent claude --prompt "处理工单" --allow-write      # 任务级授权
 
 # 门控脚本里
-okdo call tickets close_ticket --args '{"id":"T-1"}' --allow-write   # 调用级授权
+okcron call tickets close_ticket --args '{"id":"T-1"}' --allow-write   # 调用级授权
 ```
 
 缺任何一个都会被拒绝（退出码 2，错误码 `task_not_allowed` / `write_not_allowed`）。写调用会落到 run record 的 `writes`，也能在 `log.jsonl` 里按 `run_id` 关联。
@@ -115,16 +115,16 @@ okdo call tickets close_ticket --args '{"id":"T-1"}' --allow-write   # 调用级
 
 ```bash
 # 干跑：不写状态、不写日志、不推进水位线
-okdo check inbox-triage
+okcron check inbox-triage
 
 # 真跑一次，看它给宿主的输出
-okdo run inbox-triage -p json
+okcron run inbox-triage -p json
 
 # 看历史准入/跳过比例
-okdo status
+okcron status
 
 # 手工把水位线推到现在（例如刚清空过 inbox）
-okdo commit inbox-triage --admit
+okcron commit inbox-triage --admit
 ```
 
 ## 常见错误
@@ -133,9 +133,9 @@ okdo commit inbox-triage --admit
 |---|---|
 | 永远走 `run` | 最后一行的 JSON 少 `decision`，或判定写在了 stderr |
 | 永远 `skip` | 输出的 JSON 前面有别的行以 `{` 开头但整体不是对象（只取最后一行，不会误读，但看起来像） |
-| 门控坏了却还在跑 | `OKDO_ON_ERROR=open`（默认）；安全场景设 `closed` |
-| 门控坏了却永远不跑 | 看 `okdo status` 的 skip 率和 `consecutive_skips`；预算默认 6 次会强制准入一次 |
-| 连续报错后突然不跑了 | 断路器打开了：连续 `OKDO_MAX_ERRORS` 次失败会暂停门控并退避（默认 300s 起，指数增长）。`okdo status` 会打印 `⚠ circuit open` 和重试时间；修好脚本后用 `okdo commit <gate> --admit` 立即恢复——它会同时清掉 `not_before` 和连续失败计数。告警每次故障事件只发一条，重试再失败不会刷屏 |
-| 重复处理同一条数据 | 水位线按准入时间推进，重叠窗口 300 秒；幂等处理或调小 `OKDO_OVERLAP` |
+| 门控坏了却还在跑 | `OKCRON_ON_ERROR=open`（默认）；安全场景设 `closed` |
+| 门控坏了却永远不跑 | 看 `okcron status` 的 skip 率和 `consecutive_skips`；预算默认 6 次会强制准入一次 |
+| 连续报错后突然不跑了 | 断路器打开了：连续 `OKCRON_MAX_ERRORS` 次失败会暂停门控并退避（默认 300s 起，指数增长）。`okcron status` 会打印 `⚠ circuit open` 和重试时间；修好脚本后用 `okcron commit <gate> --admit` 立即恢复——它会同时清掉 `not_before` 和连续失败计数。告警每次故障事件只发一条，重试再失败不会刷屏 |
+| 重复处理同一条数据 | 水位线按准入时间推进，重叠窗口 300 秒；幂等处理或调小 `OKCRON_OVERLAP` |
 | `source=error` 且原因是 `invalid verdict` | `not_before` 写成 ISO 字符串、`max_consecutive_skips` 写成字符串/负数。类型错误按门控失败处理（会计入断路器），改成 epoch 数字/非负整数即可 |
 | 任务列表里某个任务突然不跑 | 看日志里的 `job_invalid`：定义文件被手改坏（坏 cron、缺字段、类型错）时只跳过该任务并告警一次，修好后自动恢复 |

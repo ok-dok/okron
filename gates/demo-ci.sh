@@ -5,7 +5,7 @@
 #   *  = gate broke  → runner policy (fail-open by default)
 # The watermark is the runner's last admitted run (overlap already subtracted),
 # so this gate keeps no state of its own and a crashed run is re-scanned.
-feed="${DEMO_FEED:-$HOME/.hermes/cache/scratch/okdokit-feed.txt}"
+feed="${DEMO_FEED:-$HOME/.hermes/cache/scratch/okcron-feed.txt}"
 
 [ -f "$feed" ] || { echo "feed missing: $feed" >&2; exit 1; }
 

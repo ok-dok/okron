@@ -46,7 +46,7 @@
 
 ### Requirement: 单任务单飞
 
-同一任务 MUST 在执行期间持有独占锁，第二个调度周期发现锁未释放时 MUST 跳过本轮，并在审计日志记录 `locked`；锁在超过 stale 阈值后 MUST 可被回收。手工 `okdo job run` 与调度周期共用同一把锁。
+同一任务 MUST 在执行期间持有独占锁，第二个调度周期发现锁未释放时 MUST 跳过本轮，并在审计日志记录 `locked`；锁在超过 stale 阈值后 MUST 可被回收。手工 `okcron job run` 与调度周期共用同一把锁。
 
 #### Scenario: 长任务跨过下一个周期
 
@@ -82,7 +82,7 @@
 
 ### Requirement: 到期任务并发执行
 
-`tick` MUST 并发执行同一轮到期的多个任务，并发上限为 `OKDO_TICK_PARALLEL`（默认 4），避免单个长任务把其余到期任务推迟到下一分钟。并发 MUST NOT 破坏单任务单飞锁：同一任务被两次 `tick` 同时命中时只有一次执行。
+`tick` MUST 并发执行同一轮到期的多个任务，并发上限为 `OKCRON_TICK_PARALLEL`（默认 4），避免单个长任务把其余到期任务推迟到下一分钟。并发 MUST NOT 破坏单任务单飞锁：同一任务被两次 `tick` 同时命中时只有一次执行。
 
 #### Scenario: 长任务不阻塞其他任务
 
@@ -106,7 +106,7 @@
 
 ### Requirement: 任务没起来也要留 run record
 
-任务在 worker 启动前就失败（门控文件被删、agent 未注册、配置非法）时，系统 MUST 写一条 `status=error` 的 run record，并更新任务的 `last_status`，使 `okdo job logs` 能看到这次失败；MUST NOT 只留一行日志。
+任务在 worker 启动前就失败（门控文件被删、agent 未注册、配置非法）时，系统 MUST 写一条 `status=error` 的 run record，并更新任务的 `last_status`，使 `okcron job logs` 能看到这次失败；MUST NOT 只留一行日志。
 
 #### Scenario: 门控文件缺失
 

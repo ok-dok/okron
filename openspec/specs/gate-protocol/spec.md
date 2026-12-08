@@ -105,11 +105,11 @@
 
 ### Requirement: 连续失败后打开断路器
 
-门控进程连续失败（崩溃、超时、输出不可解析）达到 `OKDO_MAX_ERRORS`（默认 3）次时，系统 MUST 停止按失败策略唤起床，改为暂停该门控并在 `OKDO_ERROR_BACKOFF`（默认 300 秒）后重试；每次重试仍失败时退避时间按指数增长（上限 16 倍）。暂停 MUST 产生一条 `circuit_open` 告警审计行，且**同一轮故障事件只告警一次**（连续失败计数归零后再次打开才算新事件）；`okdo status` MUST 显式列出处于打开状态的断路器。
+门控进程连续失败（崩溃、超时、输出不可解析）达到 `OKCRON_MAX_ERRORS`（默认 3）次时，系统 MUST 停止按失败策略唤起床，改为暂停该门控并在 `OKCRON_ERROR_BACKOFF`（默认 300 秒）后重试；每次重试仍失败时退避时间按指数增长（上限 16 倍）。暂停 MUST 产生一条 `circuit_open` 告警审计行，且**同一轮故障事件只告警一次**（连续失败计数归零后再次打开才算新事件）；`okcron status` MUST 显式列出处于打开状态的断路器。
 
 #### Scenario: 连续失败后暂停
 
-- **WHEN** 门控连续第 3 次崩溃且 `OKDO_ON_ERROR=open`
+- **WHEN** 门控连续第 3 次崩溃且 `OKCRON_ON_ERROR=open`
 - **THEN** 该次判定为 `skip` 且 `source=circuit`，不再唤醒 Agent
 - **AND** 写入 `{"kind":"alert","code":"circuit_open"}` 审计行
 

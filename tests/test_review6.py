@@ -7,14 +7,14 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from okdokit import agents, core, gate, jobs
+from okcron import agents, core, gate, jobs
 
 FIXTURE = Path(__file__).parent / "fixtures" / "fake_mcp.py"
 
 
 def run_okdo(home, *args):
     env = {**os.environ, "OKDO_HOME": str(home)}
-    return subprocess.run([sys.executable, "-m", "okdokit.cli", *args],
+    return subprocess.run([sys.executable, "-m", "okcron.cli", *args],
                           capture_output=True, text=True, env=env, timeout=180)
 
 

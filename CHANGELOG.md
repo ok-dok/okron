@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.10.0 — 未发布
+
+### 变更
+
+- 产品更名为 `okcron`：发行包、import 包与命令都是 `okcron`。向后兼容保留 `okdo` 命令别名、`OKDO_*` 环境变量和 `~/.okdokit` 状态目录；新安装默认 `~/.okcron`，迁移只需 `mv ~/.okdokit ~/.okcron`。
+- `okcron status` 在末尾列出最近 5 条告警（secrets 权限、坏定义、hub 重复工具等），不用再翻 `log.jsonl`。
+- 仓库移除 v0.2 的 `prototype/`（历史保留在 git）与 `.hermes/`（改为本地忽略）。
+- 增加 ruff / mypy 配置、GitHub Actions CI 与 `Makefile`；测试 142 条。
+
 ## 0.9.0 — 未发布
 
 首个可安装版本，行为等价于 v0.2 原型，并补齐测试与 hub。

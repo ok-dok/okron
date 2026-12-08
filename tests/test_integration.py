@@ -1,12 +1,11 @@
 """端到端：门控 + harness + tick，以及跨宿主协议一致性。"""
 
 import json
-import os
 from datetime import datetime
 
 import pytest
 
-from okdokit import agents, cli, gate, jobs
+from okcron import agents, cli, jobs
 
 GATE_BODY = """#!/usr/bin/env python3
 import json, os, sys

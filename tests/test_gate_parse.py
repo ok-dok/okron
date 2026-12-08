@@ -1,6 +1,6 @@
 """GATE/1 判定解析：只认 stdout 最后一行非空文本。"""
 
-from okdokit import gate
+from okcron import gate
 
 
 def test_last_line_json_wins():

@@ -1,4 +1,4 @@
-"""okdokit.call — 门控侧的一次性 MCP 调用（不经过常驻进程）。
+"""okcron.call — 门控侧的一次性 MCP 调用（不经过常驻进程）。
 
 约定：
 - 默认只读；写调用必须同时满足「任务声明 ``allow_write=true``」＋「本次带 ``--allow-write``」
@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import time
 
 from . import core
@@ -37,7 +36,7 @@ class _UnknownTool(Exception):
 
 def _task_grant() -> bool | None:
     """True=任务已声明 allow_write；False=任务没声明；None=不在任务里（人工调用）。"""
-    job = os.environ.get("OKDO_JOB")
+    job = core.env_value("OKDO_JOB")
     if not job:
         return None
     from . import jobs as jobs_mod
@@ -150,8 +149,8 @@ def _is_timeout(exc: BaseException) -> bool:
 async def run(server: str, tool: str, arguments: dict | None = None,
               allow_write: bool = False, timeout_s: float | None = None) -> int:
     started = time.monotonic()
-    job = os.environ.get("OKDO_JOB") or None
-    run_id = os.environ.get("OKDO_RUN_ID") or None
+    job = core.env_value("OKDO_JOB") or None
+    run_id = core.env_value("OKDO_RUN_ID") or None
 
     def audit(ok: bool, extra: dict) -> None:
         core.append_log({"kind": "call", "server": server, "tool": tool, "ok": ok,

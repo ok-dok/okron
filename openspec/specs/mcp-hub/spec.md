@@ -38,7 +38,7 @@
 
 #### Scenario: 一个条目接入全部上游
 
-- **WHEN** Agent 以 `command=okdo, args=["mcp","serve"]` 启动 hub
+- **WHEN** Agent 以 `command=okcron, args=["mcp","serve"]` 启动 hub
 - **THEN** 握手后 `tools/list` 返回全部上游工具，名字带 server 前缀
 - **AND** `tools/call` 能路由到正确的上游
 

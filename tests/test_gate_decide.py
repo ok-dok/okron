@@ -1,11 +1,10 @@
 """判定引擎：失败策略、跳过预算、退避、水位线。"""
 
-import json
 import time
 
 import pytest
 
-from okdokit import cli, gate
+from okcron import cli, gate
 
 SKIP_BODY = """#!/usr/bin/env python3
 import json

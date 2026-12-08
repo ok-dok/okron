@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from okdokit import mcp as registry
+from okcron import mcp as registry
 
 FIXTURE = Path(__file__).parent / "fixtures" / "fake_mcp.py"
 
@@ -19,7 +19,7 @@ def add_fake(name, read_only=True):
 def okdo(home, *args, extra_env=None):
     env = {**os.environ, "OKDO_HOME": str(home)}
     env.update(extra_env or {})
-    return subprocess.run([sys.executable, "-m", "okdokit.cli", *args],
+    return subprocess.run([sys.executable, "-m", "okcron.cli", *args],
                           capture_output=True, text=True, env=env, timeout=180)
 
 

@@ -6,12 +6,12 @@ import subprocess
 import sys
 import time
 
-from okdokit import core, hub, jobs
+from okcron import core, hub
 
 
 def run_okdo(home, *args):
     env = {**os.environ, "OKDO_HOME": str(home)}
-    return subprocess.run([sys.executable, "-m", "okdokit.cli", *args],
+    return subprocess.run([sys.executable, "-m", "okcron.cli", *args],
                           capture_output=True, text=True, env=env, timeout=180)
 
 
@@ -140,3 +140,16 @@ def test_unsupported_schedule_message_lists_forms(okdo_home):
     assert result.returncode == 2
     assert "use cron" in result.stderr
     assert "every 30m" in result.stderr
+
+
+def test_status_shows_recent_alerts(okdo_home):
+    (okdo_home / "log.jsonl").write_text(
+        json.dumps({"kind": "gate", "gate": "g", "decision": "skip", "ts": "t"}) + "\n" +
+        json.dumps({"kind": "alert", "code": "secrets_permissions",
+                    "server": "s", "error": "mode 0644", "ts": "2026-12-04T10:00:00"}) + "\n",
+        encoding="utf-8",
+    )
+    result = run_okdo(okdo_home, "status")
+    assert result.returncode == 0, result.stderr
+    assert "secrets_permissions" in result.stdout
+    assert "mode 0644" in result.stdout

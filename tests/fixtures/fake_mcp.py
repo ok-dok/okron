@@ -17,7 +17,7 @@ if _START_LOG:
 if os.environ.get("FAKE_STUCK"):
     time.sleep(float(os.environ["FAKE_STUCK"]))
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import FastMCP  # noqa: E402 — 先处理 FAKE_STUCK 再导入
 
 NAME = os.environ.get("FAKE_NAME", "fake")
 app = FastMCP(NAME)

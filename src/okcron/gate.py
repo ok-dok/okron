@@ -1,4 +1,4 @@
-"""okdokit.gate — GATE/1 判定引擎与三种宿主协议输出。
+"""okcron.gate — GATE/1 判定引擎与三种宿主协议输出。
 
 门控脚本契约：stdout 最后一行非空文本是一个 JSON 对象，
     {"v":1,"decision":"run"|"skip","reason":str,"context":any,
@@ -25,13 +25,13 @@ PROTOCOLS = ("hermes", "exit", "json")
 
 def resolve_gate(name: str) -> Path:
     if "/" in name or name.startswith("."):
-        raise SystemExit(f"okdo: illegal gate name {name!r}")
+        raise SystemExit(f"okcron: illegal gate name {name!r}")
     dirs = core.gate_dirs()
     for root in dirs:
         for cand in (root / name, root / f"{name}.py", root / f"{name}.sh"):
             if cand.is_file():
                 return cand
-    raise SystemExit(f"okdo: no gate {name!r} in {', '.join(map(str, dirs))}")
+    raise SystemExit(f"okcron: no gate {name!r} in {', '.join(map(str, dirs))}")
 
 
 def gate_state_path(name: str) -> Path:

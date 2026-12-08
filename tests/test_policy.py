@@ -12,15 +12,14 @@ import os
 import stat
 import subprocess
 import sys
-import time
 import tomllib
 from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from okdokit import agents, jobs
-from okdokit import mcp as registry
+from okcron import agents, jobs
+from okcron import mcp as registry
 
 FIXTURE = Path(__file__).parent / "fixtures" / "fake_mcp.py"
 
@@ -33,14 +32,14 @@ def add_fake(name, read_only=True):
 def run_okdo(home, *args, extra_env=None):
     env = {**os.environ, "OKDO_HOME": str(home)}
     env.update(extra_env or {})
-    return subprocess.run([sys.executable, "-m", "okdokit.cli", *args],
+    return subprocess.run([sys.executable, "-m", "okcron.cli", *args],
                           capture_output=True, text=True, env=env, timeout=180)
 
 
 async def _hub(profile, action, home):
     params = StdioServerParameters(
         command=sys.executable,
-        args=["-m", "okdokit.cli", "mcp", "serve", "--profile", profile],
+        args=["-m", "okcron.cli", "mcp", "serve", "--profile", profile],
         env={**os.environ, "OKDO_HOME": str(home)})
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
@@ -131,7 +130,7 @@ def test_run_record_marks_writes(okdo_home, scripts_dir, monkeypatch):
     gate.write_text(
         "#!/usr/bin/env python3\n"
         "import json, subprocess, sys\n"
-        f"p = subprocess.run([{py!r}, '-m', 'okdokit.cli', 'call', 'rw', 'write_item',\n"
+        f"p = subprocess.run([{py!r}, '-m', 'okcron.cli', 'call', 'rw', 'write_item',\n"
         "                     '--args', '{\"text\":\"t\"}', '--allow-write'],\n"
         "                    capture_output=True, text=True)\n"
         "print(json.dumps({'decision': 'run', 'reason': 'always',\n"
@@ -251,7 +250,7 @@ def test_definition_files_are_private_and_leave_no_temp(okdo_home):
 def test_write_json_is_atomic_under_concurrency(okdo_home):
     import threading
 
-    from okdokit import core
+    from okcron import core
 
     target = okdo_home / "state" / "race.json"
 

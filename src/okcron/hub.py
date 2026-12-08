@@ -1,4 +1,4 @@
-"""okdokit.hub — 用一个 stdio MCP 条目聚合所有上游 server。
+"""okcron.hub — 用一个 stdio MCP 条目聚合所有上游 server。
 
 对 Agent 是一个 server，对每个上游是 client。工具名以 ``server__tool``
 命名空间化；`profile=gate` 只暴露只读 server 的工具。单个上游起不来时，
@@ -208,7 +208,7 @@ async def load_upstreams(profile: str = "agent") -> tuple[list[Upstream], list[A
 
 
 def build_server(upstreams: list[Upstream], profile: str = "agent") -> Server:
-    server = Server("okdokit-hub")
+    server = Server("okcron-hub")
     index: dict[str, tuple[Upstream, str]] = {}
     blocked: dict[str, str] = {}
     tools: list[types.Tool] = []

@@ -14,6 +14,8 @@ htmlcov/
 
 # 本地状态（绝不入库）
 .okdokit/
+.okcron/
+.hermes/
 *.token
 secrets/
 

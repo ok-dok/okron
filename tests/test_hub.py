@@ -10,7 +10,7 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from okdokit import mcp as registry
+from okcron import mcp as registry
 
 FIXTURE = Path(__file__).parent / "fixtures" / "fake_mcp.py"
 
@@ -26,7 +26,7 @@ def run_hub(home, profile, action, timeout=60):
         env = {**os.environ, "OKDO_HOME": str(home)}
         params = StdioServerParameters(
             command=sys.executable,
-            args=["-m", "okdokit.cli", "mcp", "serve", "--profile", profile],
+            args=["-m", "okcron.cli", "mcp", "serve", "--profile", profile],
             env=env)
         async with asyncio.timeout(timeout):
             async with stdio_client(params) as (read, write):
