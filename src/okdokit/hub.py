@@ -218,6 +218,8 @@ def build_server(upstreams: list[Upstream], profile: str = "agent") -> Server:
         for tool in up.tools:
             qualified = f"{up.name}__{tool.name}"
             if qualified in index:
+                core.append_log({"kind": "alert", "code": "hub_duplicate_tool",
+                                 "server": up.name, "tool": qualified})
                 continue
             is_read_only = registry.tool_is_read_only(tool.name, tool.annotations)
             if not is_read_only:

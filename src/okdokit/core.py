@@ -330,8 +330,6 @@ def release_lock(path: Path | None) -> None:
 
 # ------------------------------------------------------------------ cron
 
-_FIELD_RE = re.compile(r"^\*(\/\d+)?$|^\d+(-\d+)?(\/\d+)?$")
-
 
 def _parse_field(text: str, lo: int, hi: int) -> set[int]:
     values: set[int] = set()

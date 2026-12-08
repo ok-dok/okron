@@ -9,7 +9,7 @@
 - `okdo mcp serve`：一个 stdio 条目聚合全部上游，工具名 `server__tool`，`--profile gate` 只暴露只读工具，单上游故障隔离。
 - `okdo call`：门控侧一次性调用，默认只读，超时与输出上限，每次调用落审计。
 - `src/okdokit/` 包结构：`core` / `gate` / `agents` / `mcp` / `hub` / `call` / `jobs` / `cli`。
-- 139 条 pytest：GATE/1 协议、失败策略、断路器（含告警去重）、跳过预算、水位线、harness 超时树杀、MCP 导出、hub 路由/故障隔离/并发连接、工具级只读策略、调用契约、调度并发与去重、坏定义隔离、凭据形状、日志轮转与跨轮转统计、并发锁与读侧传输校验、CLI 健壮性、坏定义诊断与保留策略。
+- 141 条 pytest：GATE/1 协议、失败策略、断路器（含告警去重）、跳过预算、水位线、harness 超时树杀、MCP 导出、hub 路由/故障隔离/并发连接、工具级只读策略、调用契约、调度并发与去重、坏定义隔离、凭据形状、日志轮转与跨轮转统计、并发锁与读侧传输校验、CLI 健壮性、坏定义诊断与保留策略。
 - `docs/gate-authoring.md`、`docs/install.md`。
 - Apache-2.0 `LICENSE`。
 - OpenSpec：`add-mcp-hub-and-gate-call` 已归档，主 specs（agent-harness / gate-protocol / gate-tool-access / job-scheduling / mcp-hub）从 delta 合并发布。
@@ -48,6 +48,9 @@
 - **`okdo doctor` 真正体检**：目录可写、secrets 权限、hub SDK、`tick.log` 新鲜度、坏定义数量。
 - **`okdo runs prune`**：每个任务保留最近 N 份 run record，支持 `--job` / `--dry-run`。
 - **schedule 报错列形式**：非法表达式直接提示支持 `*/30 * * * *` 与 `every 30m` 两种写法。
+- **`--home` 解析加固**：只认子命令之前的全局 `--home`，不再扫描任意 token（`--prompt "--home"` 不会劫持状态目录）。
+- **重复工具名不再静默**：hub 遇到重复的 `server__tool` 记 `hub_duplicate_tool` 告警。
+- **死代码清理**：移除未使用的 `core._FIELD_RE` 与 `jobs.update`。
 
 ### 修复（review 第 1 轮）
 

@@ -163,16 +163,6 @@ def add(spec: dict) -> dict:
     return spec
 
 
-def update(name: str, patch: dict) -> dict:
-    spec = load(name)
-    spec.update({k: v for k, v in patch.items() if v is not None})
-    if "schedule" in patch and patch["schedule"]:
-        spec["schedule"] = core.parse_schedule(patch["schedule"])
-    spec = validate({**spec, "name": name})
-    core.write_json(job_path(name), spec)
-    return spec
-
-
 def remove(name: str) -> bool:
     path = job_path(name)
     existed = path.exists()

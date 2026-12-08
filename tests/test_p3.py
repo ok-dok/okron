@@ -6,7 +6,7 @@ import subprocess
 import sys
 import time
 
-from okdokit import core, jobs
+from okdokit import core, hub, jobs
 
 
 def run_okdo(home, *args):
@@ -113,6 +113,25 @@ def test_doctor_reports_health_checks(okdo_home):
     assert result.returncode == 0, result.stderr
     for label in ("writable:", "secrets :", "hub sdk :", "timer   :"):
         assert label in result.stdout, result.stdout
+
+
+def test_home_option_only_before_subcommand(okdo_home, tmp_path):
+    target = tmp_path / "other-home"
+    result = run_okdo(okdo_home, "--home", str(target), "init")
+    assert result.returncode == 0, result.stderr
+    assert str(target) in result.stdout
+    assert target.exists()
+
+
+def test_duplicate_qualified_tool_is_logged(okdo_home):
+    from mcp import types
+
+    tool = types.Tool(name="search", description="", inputSchema={"type": "object"})
+    up1 = hub.Upstream(name="a", session=None, tools=[tool])
+    up2 = hub.Upstream(name="a", session=None, tools=[tool])
+    hub.build_server([up1, up2], profile="agent")
+    rows = log_rows(okdo_home)
+    assert any(r.get("code") == "hub_duplicate_tool" for r in rows)
 
 
 def test_unsupported_schedule_message_lists_forms(okdo_home):

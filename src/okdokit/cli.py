@@ -521,13 +521,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    # --home 先于任何路径解析生效（core.home() 每次读环境变量）
-    for i, arg in enumerate(argv):
-        if arg == "--home" and i + 1 < len(argv):
-            os.environ["OKDO_HOME"] = argv[i + 1]
-        elif arg.startswith("--home="):
-            os.environ["OKDO_HOME"] = arg.split("=", 1)[1]
     args = build_parser().parse_args(argv)
+    if getattr(args, "home", None):
+        # 只认全局位置（子命令之前）的 --home；不再扫描任意 token，
+        # 否则 `--prompt "--home"` 会把提示词当成状态目录。
+        os.environ["OKDO_HOME"] = args.home
     return args.func(args)
 
 
