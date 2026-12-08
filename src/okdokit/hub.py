@@ -135,7 +135,13 @@ async def connect(spec: dict):
         params = StdioServerParameters(command=spec["command"], args=spec.get("args") or [], env=env)
         transport_cm = stdio_client(params)
     else:
-        from mcp.client.streamable_http import streamablehttp_client
+        try:
+            from mcp.client.streamable_http import streamablehttp_client
+        except ImportError as exc:
+            raise _UpstreamFailed(
+                str(spec.get("name") or "?"),
+                "http upstream needs mcp>=1.10 (streamable_http); pip install -U 'mcp>=1.10'",
+            ) from exc
         transport_cm = streamablehttp_client(spec["url"], headers=merged["headers"] or None)
 
     async with AsyncExitStack() as stack:

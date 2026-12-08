@@ -9,7 +9,7 @@
 - `okdo mcp serve`：一个 stdio 条目聚合全部上游，工具名 `server__tool`，`--profile gate` 只暴露只读工具，单上游故障隔离。
 - `okdo call`：门控侧一次性调用，默认只读，超时与输出上限，每次调用落审计。
 - `src/okdokit/` 包结构：`core` / `gate` / `agents` / `mcp` / `hub` / `call` / `jobs` / `cli`。
-- 131 条 pytest：GATE/1 协议、失败策略、断路器（含告警去重）、跳过预算、水位线、harness 超时树杀、MCP 导出、hub 路由/故障隔离/并发连接、工具级只读策略、调用契约、调度并发与去重、坏定义隔离、凭据形状、日志轮转与跨轮转统计、并发锁与读侧传输校验、CLI 健壮性。
+- 139 条 pytest：GATE/1 协议、失败策略、断路器（含告警去重）、跳过预算、水位线、harness 超时树杀、MCP 导出、hub 路由/故障隔离/并发连接、工具级只读策略、调用契约、调度并发与去重、坏定义隔离、凭据形状、日志轮转与跨轮转统计、并发锁与读侧传输校验、CLI 健壮性、坏定义诊断与保留策略。
 - `docs/gate-authoring.md`、`docs/install.md`。
 - Apache-2.0 `LICENSE`。
 - OpenSpec：`add-mcp-hub-and-gate-call` 已归档，主 specs（agent-harness / gate-protocol / gate-tool-access / job-scheduling / mcp-hub）从 delta 合并发布。
@@ -38,6 +38,16 @@
 - **只读声明不静默失效**：`read_only` server 实际暴露写工具时记 `read_only_server_has_write_tools` 告警（gate 面仍按工具级策略拒绝）。
 - **`okdo tick --quiet`**：没有到期任务时不打印，适合 cron 日志。
 - **文档纠偏**：README 快速开始补上「先创建门控文件」；`docs/install.md` 明确门控继承父进程环境变量这条边界。
+
+### 修复（全面审计 P3）
+
+- **坏定义诊断一致**：`agent` / `mcp` / `job` 的 JSON 语法坏、缺 `name`、缺 `command` 都不再静默消失或崩 list，只跳过该条目并记一次 `<kind>_invalid` 告警（修好后再坏算新事件）；`job show/run` 对坏定义给明确错误。
+- **`commit` 不再给幽灵门控建状态**：门控既没有状态文件也不存在时直接报 `no gate`，不写 `state/<ghost>.json`。
+- **写标记原子消费**：`take_writes` 先 `os.replace` 再读，读与删之间新增的写调用不会丢。
+- **http 上游依赖提示**：缺 `streamable_http` 时明确要求 `mcp>=1.10`（`pyproject` 下限同步提到 1.10），不是连接期 ImportError。
+- **`okdo doctor` 真正体检**：目录可写、secrets 权限、hub SDK、`tick.log` 新鲜度、坏定义数量。
+- **`okdo runs prune`**：每个任务保留最近 N 份 run record，支持 `--job` / `--dry-run`。
+- **schedule 报错列形式**：非法表达式直接提示支持 `*/30 * * * *` 与 `every 30m` 两种写法。
 
 ### 修复（review 第 1 轮）
 

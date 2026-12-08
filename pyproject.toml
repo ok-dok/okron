@@ -21,7 +21,7 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-hub = ["mcp>=1.0,<2"]
+hub = ["mcp>=1.10,<2"]
 dev = ["pytest>=8", "pytest-timeout>=2"]
 
 [project.scripts]

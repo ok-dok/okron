@@ -40,18 +40,35 @@ def agent_path(name: str) -> Path:
 
 
 def load(name: str) -> dict:
-    data = core.read_json(agent_path(name))
+    path = agent_path(name)
+    data, error = core.load_definition(path)
+    if error:
+        raise SystemExit(f"okdo: agent {name!r} is invalid: {error}")
     if not data:
         raise SystemExit(f"okdo: unknown agent {name!r} (okdo agent list)")
+    if not isinstance(data.get("name"), str) or not NAME_RE.match(data["name"]):
+        raise SystemExit(f"okdo: agent {name!r} is invalid: name missing or invalid")
+    if not str(data.get("command") or "").strip():
+        raise SystemExit(f"okdo: agent {name!r} is invalid: command missing")
     return data
 
 
 def load_all() -> list[dict]:
     out = []
     for path in sorted((core.home() / "agents").glob("*.json")):
-        data = core.read_json(path)
-        if data:
-            out.append(data)
+        data, error = core.load_definition(path)
+        if error:
+            core.note_problem("agent", path.stem, error)
+            continue
+        name = data.get("name")
+        if not isinstance(name, str) or not NAME_RE.match(name):
+            core.note_problem("agent", path.stem, "name missing or invalid")
+            continue
+        if not str(data.get("command") or "").strip():
+            core.note_problem("agent", path.stem, "command missing")
+            continue
+        core.clear_problem("agent", path.stem)
+        out.append(data)
     return out
 
 

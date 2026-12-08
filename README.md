@@ -25,7 +25,7 @@ cron + Agent 的常见形态是"到点就起一整轮会话"：system prompt、�
 
 - `src/`：v1 包（0.9.x），规格见 `openspec/specs/`，变更已归档。
 - `prototype/`：v0.2 单目录原型，只读参考。
-- 测试：`pytest`（131 条）；规格校验：`openspec validate --all --strict`。
+- 测试：`pytest`（139 条）；规格校验：`openspec validate --all --strict`。
 
 ## 快速开始
 

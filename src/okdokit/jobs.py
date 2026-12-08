@@ -30,9 +30,15 @@ def job_path(name: str) -> Path:
 
 
 def load(name: str) -> dict:
-    data = core.read_json(job_path(name))
+    path = job_path(name)
+    data, error = core.load_definition(path)
+    if error:
+        raise SystemExit(f"okdo: job {name!r} is invalid: {error}")
     if not data:
         raise SystemExit(f"okdo: unknown job {name!r} (okdo job list)")
+    problem = definition_problem(data)
+    if problem:
+        raise SystemExit(f"okdo: job {name!r} is invalid: {problem}")
     return data
 
 
@@ -40,14 +46,30 @@ def load_entries(only_enabled: bool = False) -> list[tuple[str, dict]]:
     """按文件名 stem 返回 (key, 定义)，供 tick 做逐条隔离与告警去重。"""
     out: list[tuple[str, dict]] = []
     for path in sorted((core.home() / "jobs").glob("*.json")):
-        data = core.read_json(path)
-        if data and (not only_enabled or data.get("enabled", True)):
-            out.append((path.stem, data))
+        data, error = core.load_definition(path)
+        if error:
+            core.note_problem("job", path.stem, error)
+            continue
+        if not data:
+            core.note_problem("job", path.stem, "empty definition")
+            continue
+        if only_enabled and not data.get("enabled", True):
+            continue
+        out.append((path.stem, data))
     return out
 
 
 def load_all(only_enabled: bool = False) -> list[dict]:
-    return [data for _, data in load_entries(only_enabled)]
+    out = []
+    for stem, data in load_entries(only_enabled):
+        name = data.get("name")
+        key = name if isinstance(name, str) and NAME_RE.match(name) else stem
+        problem = definition_problem(data)
+        if problem:
+            core.note_problem("job", key, problem)
+            continue
+        out.append(data)
+    return out
 
 
 def definition_problem(job: dict) -> str | None:
@@ -91,23 +113,12 @@ def definition_problem(job: dict) -> str | None:
     return None
 
 
-def _health_path(key: str) -> Path:
-    safe = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(key))[:80] or "unknown"
-    return core.home() / "state" / "job_health" / f"{safe}.json"
-
-
 def _note_problem(key: str, problem: str) -> None:
-    """同一个问题只告警一次；修好后再坏算新事件。"""
-    path = _health_path(key)
-    previous = core.read_json(path, {}) or {}
-    if previous.get("problem") == problem:
-        return
-    core.append_log({"kind": "alert", "code": "job_invalid", "job": key, "error": problem})
-    core.write_json(path, {"problem": problem, "at": time.time()})
+    core.note_problem("job", key, problem)
 
 
 def _clear_problem(key: str) -> None:
-    _health_path(key).unlink(missing_ok=True)
+    core.clear_problem("job", key)
 
 
 def validate(spec: dict) -> dict:
@@ -363,6 +374,33 @@ def tick(now: datetime | None = None, max_parallel: int | None = None) -> list[d
         if record:
             out.append(record)
     return out
+
+
+def prune_runs(keep: int = 50, job: str | None = None, dry_run: bool = False) -> dict:
+    """每个任务只保留最近 ``keep`` 份 run record（按 mtime 从新到旧）。"""
+    if keep < 0:
+        raise ValueError("keep must be >= 0")
+    base = core.home() / "runs"
+    roots = [base / job] if job else [p for p in sorted(base.glob("*")) if p.is_dir()]
+    removed = kept = freed = 0
+    for root in roots:
+        files = sorted(root.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        kept += len(files[:keep])
+        for path in files[keep:]:
+            try:
+                freed += path.stat().st_size
+            except OSError:
+                pass
+            if not dry_run:
+                path.unlink(missing_ok=True)
+            removed += 1
+        if not dry_run:
+            try:
+                root.rmdir()  # 只在已经空了的时候成功
+            except OSError:
+                pass
+    return {"job": job or "*", "kept": kept, "removed": removed,
+            "bytes": freed, "dry_run": dry_run}
 
 
 def recent_runs(job: str | None = None, limit: int = 10) -> list[dict]:

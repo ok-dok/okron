@@ -107,6 +107,9 @@ def cmd_status(args) -> int:
 
 def cmd_commit(args) -> int:
     cleared = False
+    if not gate_mod.gate_state_path(args.gate).exists():
+        # 没有状态文件、门控脚本也不存在：这是拼错名字，不能凭空建状态。
+        gate_mod.resolve_gate(args.gate)
     with core.file_lock(f"gate-{args.gate}"):
         st = gate_mod.load_gate_state(args.gate)
         if args.admit:
@@ -312,6 +315,15 @@ def cmd_tick(args) -> int:
     return 0
 
 
+def cmd_runs(args) -> int:
+    if args.keep < 0:
+        print("okdo: --keep must be >= 0", file=sys.stderr)
+        return 2
+    result = jobs_mod.prune_runs(keep=args.keep, job=args.job, dry_run=args.dry_run)
+    print(json.dumps(result, ensure_ascii=False, indent=1))
+    return 0
+
+
 def cmd_init(args) -> int:
     core.ensure_dirs()
     print(f"home: {core.home()}")
@@ -329,6 +341,46 @@ def cmd_doctor(args) -> int:
     print(f"agents  : {len(agents_mod.load_all())}")
     print(f"mcp     : {len(mcp_mod.load_all())}")
     print(f"jobs    : {len(jobs_mod.load_all())}")
+
+    probe = core.home() / ".doctor-write"
+    try:
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        print("writable: yes")
+    except OSError as exc:
+        print(f"writable: NO — {exc}")
+
+    secret_files = sorted((core.home() / "secrets").glob("*.json"))
+    loose = []
+    for path in secret_files:
+        try:
+            if path.stat().st_mode & 0o077:
+                loose.append(path.name)
+        except OSError:
+            pass
+    if loose:
+        print(f"secrets : ⚠ world/group-readable: {', '.join(loose)} (chmod 600)")
+    else:
+        print(f"secrets : {'ok' if secret_files else 'none'}")
+
+    try:
+        from importlib.metadata import version as _pkg_version
+        import mcp as _mcp_sdk  # noqa: F401  只检查可导入
+        print(f"hub sdk : mcp {_pkg_version('mcp')}")
+    except ImportError:
+        print("hub sdk : missing — okdo call/serve need pip install 'okdokit[hub]'")
+
+    tick_log = core.home() / "tick.log"
+    if tick_log.exists():
+        age = int(time.time() - tick_log.stat().st_mtime)
+        suffix = " ⚠ looks stopped" if age > 300 else ""
+        print(f"timer   : last tick {age}s ago{suffix}")
+    else:
+        print("timer   : no tick.log (not scheduled yet)")
+
+    defects = list((core.home() / "state" / "defects").glob("*/*.json"))
+    if defects:
+        print(f"defects : ⚠ {len(defects)} invalid definition(s) — see *_invalid alerts in log.jsonl")
     return 0
 
 
@@ -450,6 +502,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--now", help="ISO time for testing")
     p.add_argument("--quiet", action="store_true", help="say nothing when no job was due")
     p.set_defaults(func=cmd_tick)
+
+    p = sub.add_parser("runs", help="manage run records")
+    r = p.add_subparsers(dest="runs_cmd", required=True)
+    q = r.add_parser("prune", help="keep only the newest N records per job")
+    q.add_argument("--keep", type=int, default=50)
+    q.add_argument("--job", help="only prune one job")
+    q.add_argument("--dry-run", action="store_true")
+    q.set_defaults(func=cmd_runs)
 
     p = sub.add_parser("init", help="create the state tree")
     p.set_defaults(func=cmd_init)

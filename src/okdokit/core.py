@@ -81,6 +81,44 @@ def read_json(path: Path, default=None):
         return default
 
 
+def load_definition(path: Path) -> tuple[dict | None, str | None]:
+    """读一份持久化定义，区分「文件坏了」和「内容不是对象」。
+
+    ``read_json`` 会把坏 JSON 静默变成默认值，命令层面看不出区别；
+    定义加载必须能把原因报出来（tick 的 job_invalid 告警、list 的跳过）。
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return None, f"unreadable: {exc}"
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        return None, f"bad JSON: {exc}"
+    if not isinstance(data, dict):
+        return None, f"expected a JSON object, got {type(data).__name__}"
+    return data, None
+
+
+def _defect_path(kind: str, key: str) -> Path:
+    safe = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(key))[:80] or "unknown"
+    return home() / "state" / "defects" / kind / f"{safe}.json"
+
+
+def note_problem(kind: str, key: str, problem: str) -> None:
+    """同一个定义问题只告警一次；修好后再坏算新事件。"""
+    path = _defect_path(kind, key)
+    previous = read_json(path, {}) or {}
+    if previous.get("problem") == problem:
+        return
+    append_log({"kind": "alert", "code": f"{kind}_invalid", "name": key, "error": problem})
+    write_json(path, {"problem": problem, "at": time.time()})
+
+
+def clear_problem(kind: str, key: str) -> None:
+    _defect_path(kind, key).unlink(missing_ok=True)
+
+
 def write_json(path: Path, obj) -> None:
     """原子写：mkstemp 保证临时文件名唯一且 0600，写完 replace 覆盖目标。
 
@@ -241,16 +279,25 @@ def mark_write(run_id: str | None, tool: str = "") -> None:
 
 
 def take_writes(run_id: str | None) -> int:
-    """读取并清空某个 run 的写标记，返回次数。"""
+    """读取并清空某个 run 的写标记，返回次数。
+
+    先原子改名再读：读与删之间新追加的标记会写进新文件，下一轮还能取到，
+    不会因为「读完后 unlink」把并发写调用吞掉。
+    """
     if not run_id:
         return 0
     path = _writes_path(run_id)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
     try:
-        count = len([ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()])
+        os.replace(path, tmp)
     except OSError:
-        count = 0
-    path.unlink(missing_ok=True)
-    return count
+        return 0
+    try:
+        return len([ln for ln in tmp.read_text(encoding="utf-8").splitlines() if ln.strip()])
+    except OSError:
+        return 0
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 # ------------------------------------------------------------------ 锁
@@ -345,7 +392,13 @@ def parse_schedule(text: str) -> dict:
     if m:
         n, unit = int(m.group(1)), m.group(2)
         return {"kind": "interval", "seconds": n * {"s": 1, "m": 60, "h": 3600}[unit], "raw": text}
-    parse_cron(text)  # validate
+    try:
+        parse_cron(text)
+    except ValueError as exc:
+        raise ValueError(
+            f"unsupported schedule {text!r}: use cron ('*/30 * * * *') "
+            f"or interval ('every 30m'); {exc}"
+        ) from None
     return {"kind": "cron", "expr": text, "raw": text}
 
 

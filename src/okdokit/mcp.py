@@ -59,18 +59,32 @@ def server_path(name: str) -> Path:
 
 
 def load(name: str) -> dict:
-    data = core.read_json(server_path(name))
+    path = server_path(name)
+    data, error = core.load_definition(path)
+    if error:
+        raise SystemExit(f"okdo: mcp server {name!r} is invalid: {error}")
     if not data:
         raise SystemExit(f"okdo: unknown mcp server {name!r} (okdo mcp list)")
+    if not isinstance(data.get("name"), str) or not NAME_RE.match(data["name"]):
+        raise SystemExit(f"okdo: mcp server {name!r} is invalid: name missing or invalid")
     return data
 
 
 def load_all(only_enabled: bool = False) -> list[dict]:
     out = []
     for path in sorted((core.home() / "mcp").glob("*.json")):
-        data = core.read_json(path)
-        if data and (not only_enabled or data.get("enabled", True)):
-            out.append(data)
+        data, error = core.load_definition(path)
+        if error:
+            core.note_problem("mcp", path.stem, error)
+            continue
+        name = data.get("name")
+        if not isinstance(name, str) or not NAME_RE.match(name):
+            core.note_problem("mcp", path.stem, "name missing or invalid")
+            continue
+        if only_enabled and not data.get("enabled", True):
+            continue
+        core.clear_problem("mcp", path.stem)
+        out.append(data)
     return out
 
 
