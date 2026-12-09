@@ -1,20 +1,20 @@
-# okcron
+# okron
 
 > 定时任务先过闸，再唤起 Agent。空跑不花 token。
 
-`okcron` 是一个与宿主无关的定时任务编排层：定时器只负责"到点"，门控脚本负责"该不该跑"，Agent 只在真正有活时被唤起。同一个任务可以交给 Claude Code、Codex、Hermes 或任意本地命令执行。
+`okron` 是一个与宿主无关的定时任务编排层：定时器只负责"到点"，门控脚本负责"该不该跑"，Agent 只在真正有活时被唤起。同一个任务可以交给 Claude Code、Codex、Hermes 或任意本地命令执行。
 
-> 0.10.0 起产品名由 `okdokit` 改为 `okcron`。旧的 `okdo` 命令、`OKDO_*` 环境变量和 `~/.okdokit` 状态目录继续兼容；新安装用 `okcron`、`OKCRON_*`、`~/.okcron`，迁移只需 `mv ~/.okdokit ~/.okcron`。
+> 0.11.0 起产品名修正为 `okron`。`okcron`、`okdo` 命令别名，`OKCRON_*`、`OKDO_*` 环境变量，`~/.okcron`、`~/.okdokit` 状态目录继续兼容；新安装用 `okron`、`OKRON_*`、`~/.okron`。从 0.10 迁移只需 `mv ~/.okcron ~/.okron`。
 
 ```
-system cron ──每分钟──▶ okcron tick
+system cron ──每分钟──▶ okron tick
                           │
                           ├─ 到期？ ──否──▶ 退出（0 成本）
                           │
                           ├─ 门控 ──skip──▶ 退出（0 会话 / 0 token）
                           │
                           └─ 准入 ──▶ spawn worker（claude -p / codex exec / hermes chat -q）
-                                          └─ 复用 okcron 管理的 MCP 定义
+                                          └─ 复用 okron 管理的 MCP 定义
 ```
 
 ## 为什么
@@ -32,25 +32,25 @@ cron + Agent 的常见形态是"到点就起一整轮会话"：system prompt、�
 
 ```bash
 # 注册执行者与 MCP server
-okcron agent add claude --preset claude
-okcron mcp add inbox --command /path/to/inbox-mcp   # 默认只读；需要写工具加 --read-write
+okron agent add claude --preset claude
+okron mcp add inbox --command /path/to/inbox-mcp   # 默认只读；需要写工具加 --read-write
 
 # 先写门控：stdout 最后一行是判定；没这个文件 `job add --gate` 会拒绝
-mkdir -p ~/.okcron/gates
-cat > ~/.okcron/gates/inbox-triage.py <<'PY'
+mkdir -p ~/.okron/gates
+cat > ~/.okron/gates/inbox-triage.py <<'PY'
 print('{"v":1,"decision":"skip","reason":"inbox empty"}')
 PY
-chmod +x ~/.okcron/gates/inbox-triage.py
+chmod +x ~/.okron/gates/inbox-triage.py
 
 # 注册任务：每 30 分钟问一次"有新工单吗"
-okcron job add inbox-triage \
+okron job add inbox-triage \
   --schedule "*/30 * * * *" \
   --gate inbox-triage \
   --agent claude \
   --prompt "处理新工单"
 
 # 由系统 cron 每分钟驱动（--quiet：没到期任务时不写 tick.log）
-* * * * *  okcron tick --quiet >> ~/.okcron/tick.log 2>&1
+* * * * *  okron tick --quiet >> ~/.okron/tick.log 2>&1
 ```
 
 内置四个 harness preset，等价的原始命令如下：
@@ -65,7 +65,7 @@ okcron job add inbox-triage \
 门控脚本只做一件事：把判定写到 stdout 最后一行。
 
 ```python
-# ~/.okcron/gates/inbox-triage.py
+# ~/.okron/gates/inbox-triage.py
 print('{"v":1,"decision":"skip","reason":"inbox empty"}')   # 或 decision=run + context
 ```
 
@@ -94,7 +94,7 @@ else:
 
 `context` 会以 `## Gate Context` 段落追加到任务提示词后面，worker 不用再去查一遍。
 
-**三种输出协议**（`okcron run <gate> -p <protocol>`）：
+**三种输出协议**（`okron run <gate> -p <protocol>`）：
 
 | 协议 | 准入 | 跳过 | 谁用 |
 |---|---|---|---|
@@ -102,21 +102,21 @@ else:
 | `exit` | 退出码 0 | 退出码 10，stdout 为空 | 只认退出码的调度器 |
 | `json` | 原样输出判定对象 | 同左 | 自己写的调度器 |
 
-**失败策略**（`OKCRON_ON_ERROR`）：
+**失败策略**（`OKRON_ON_ERROR`）：
 
 | 问题 | 策略 | 适用 |
 |---|---|---|
 | 有活吗？ | `open`（默认） | 漏跑比多跑贵时 |
 | 能不能安全执行？ | `closed` | 多跑一次会写脏数据时 |
 
-连续跳过达到 `OKCRON_MAX_SKIPS`（默认 6）会强制准入一次，避免"门控坏了却永远不跑"。
+连续跳过达到 `OKRON_MAX_SKIPS`（默认 6）会强制准入一次，避免"门控坏了却永远不跑"。
 
 ## 把 MCP 接给 Agent
 
 Agent 只需要一个条目，就能用上所有已登记的上游：
 
 ```json
-{"mcpServers": {"okcron": {"command": "okcron", "args": ["mcp", "serve"]}}}
+{"mcpServers": {"okron": {"command": "okron", "args": ["mcp", "serve"]}}}
 ```
 
 工具名是 `server__tool`（双下划线命名空间）。`--profile gate` 只暴露**只读工具**：优先看工具自带的 `annotations.readOnlyHint`，没标注就按名字里的动词判断（`write_*` / `delete_*` / `send_*` …），拿不准一律当写工具藏起来。
@@ -124,25 +124,25 @@ Agent 只需要一个条目，就能用上所有已登记的上游：
 门控取数走 CLI，不需要 MCP 客户端，也不需要自己管 token：
 
 ```bash
-okcron call inbox list_new --args '{"limit":10}'
+okron call inbox list_new --args '{"limit":10}'
 # {"ok":true,"result":{"content":[{"type":"text","text":"..."}]}}
 ```
 
-默认只读，而且是**工具级**的：只要工具看起来是写（`annotations.readOnlyHint` 没给 true，名字又是 `write_*`/`create_*`/`send_*` 这类动词），就必须同时满足两件事才能调用——任务用 `okcron job add --allow-write` 声明过，调用时再带 `--allow-write`。缺一个就是 `write_not_allowed` 或 `task_not_allowed`，退出码 2。
+默认只读，而且是**工具级**的：只要工具看起来是写（`annotations.readOnlyHint` 没给 true，名字又是 `write_*`/`create_*`/`send_*` 这类动词），就必须同时满足两件事才能调用——任务用 `okron job add --allow-write` 声明过，调用时再带 `--allow-write`。缺一个就是 `write_not_allowed` 或 `task_not_allowed`，退出码 2。
 
 写调用会记进 run record 的 `writes` 字段，事后能查到哪一次运行真的动了数据。
 
-**隔离边界**：门控是半可信代码，同一用户下它本来就能读到 `secrets/`。`okcron call` 保证的是凭据**不进入**门控的环境变量、命令行参数和日志，并且每次调用可审计——它不是沙箱。要强隔离得用独立 UID 或常驻 broker，那是另一个能力。
+**隔离边界**：门控是半可信代码，同一用户下它本来就能读到 `secrets/`。`okron call` 保证的是凭据**不进入**门控的环境变量、命令行参数和日志，并且每次调用可审计——它不是沙箱。要强隔离得用独立 UID 或常驻 broker，那是另一个能力。
 
 ## 设计要点
 
 - **判定先于会话**：门控在 Agent 会话创建前执行，跳过的成本是一次本地进程。
 - **协议不绑宿主**：同一门控可输出 `hermes` / `exit` / `json` 三种协议。
-- **无常驻调度器**：`okcron tick` 由系统 cron 驱动，跑完即退，崩了不留幽灵进程。
+- **无常驻调度器**：`okron tick` 由系统 cron 驱动，跑完即退，崩了不留幽灵进程。
 - **传输只用 stdio**：MCP hub 不监听端口，凭据不出本机，见 `openspec` 中的决策记录。
 - **失败策略语义化**：问"有活吗"默认 fail-open；问"能不能安全执行"显式用 fail-closed。
-- **断路器**：门控连续失败 `OKCRON_MAX_ERRORS`（默认 3）次后自动暂停并退避，`okcron status` 会列出打开的断路器——坏掉的门控不会永远每 tick 唤醒 Agent。
-- **调度并发**：到期任务并发执行（`OKCRON_TICK_PARALLEL`，默认 4），一个跑十分钟的 worker 不会把其他任务推迟到下一分钟。
+- **断路器**：门控连续失败 `OKRON_MAX_ERRORS`（默认 3）次后自动暂停并退避，`okron status` 会列出打开的断路器——坏掉的门控不会永远每 tick 唤醒 Agent。
+- **调度并发**：到期任务并发执行（`OKRON_TICK_PARALLEL`，默认 4），一个跑十分钟的 worker 不会把其他任务推迟到下一分钟。
 - **凭据与日志**：`secrets/<server>.json` 支持 `{"env":…,"headers":…}`，扁平写法按传输类型解释；`log.jsonl` 满 5 MiB 轮转，保留 3 份。
 
 ## 文档

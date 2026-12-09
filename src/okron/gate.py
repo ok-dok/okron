@@ -1,4 +1,4 @@
-"""okcron.gate — GATE/1 判定引擎与三种宿主协议输出。
+"""okron.gate — GATE/1 判定引擎与三种宿主协议输出。
 
 门控脚本契约：stdout 最后一行非空文本是一个 JSON 对象，
     {"v":1,"decision":"run"|"skip","reason":str,"context":any,
@@ -25,13 +25,13 @@ PROTOCOLS = ("hermes", "exit", "json")
 
 def resolve_gate(name: str) -> Path:
     if "/" in name or name.startswith("."):
-        raise SystemExit(f"okcron: illegal gate name {name!r}")
+        raise SystemExit(f"okron: illegal gate name {name!r}")
     dirs = core.gate_dirs()
     for root in dirs:
         for cand in (root / name, root / f"{name}.py", root / f"{name}.sh"):
             if cand.is_file():
                 return cand
-    raise SystemExit(f"okcron: no gate {name!r} in {', '.join(map(str, dirs))}")
+    raise SystemExit(f"okron: no gate {name!r} in {', '.join(map(str, dirs))}")
 
 
 def gate_state_path(name: str) -> Path:
@@ -52,9 +52,9 @@ def save_gate_state(name: str, st: dict) -> None:
 def run_gate_script(name: str, gate: Path, st: dict,
                     env_extra: dict | None = None) -> tuple[bool, str, str, int, int]:
     """跑门控脚本，返回 (ok, stdout, stderr, ms, returncode)。"""
-    timeout = core.env_float("OKDO_TIMEOUT", 20.0)
-    max_output = core.env_int("OKDO_MAX_OUTPUT", 8192)
-    overlap = core.env_int("OKDO_OVERLAP", 300)
+    timeout = core.env_float("OKRON_TIMEOUT", 20.0)
+    max_output = core.env_int("OKRON_MAX_OUTPUT", 8192)
+    overlap = core.env_int("OKRON_OVERLAP", 300)
 
     last_admit = float(st.get("last_admit_at") or 0)
     env = dict(os.environ)
@@ -180,7 +180,7 @@ def decide(name: str, gate: Path, st: dict, env_extra: dict | None = None) -> di
             verdict = None
             err = f"invalid verdict: {problem}"
 
-    skip_exit = core.env_int("OKDO_SKIP_EXIT", 10)
+    skip_exit = core.env_int("OKRON_SKIP_EXIT", 10)
     # 兼容 exit-code 约定：10=skip；JSON 永远优先
     if verdict is None and rc == skip_exit and not out.strip():
         verdict = {"v": 0, "decision": "skip", "reason": f"exit {rc} (no-work)"}
@@ -190,9 +190,9 @@ def decide(name: str, gate: Path, st: dict, env_extra: dict | None = None) -> di
     if verdict is None:
         detail = err or "unparseable verdict"
         errors = int(st.get("consecutive_errors") or 0) + 1
-        limit = max(1, core.env_int("OKDO_MAX_ERRORS", 3))
+        limit = max(1, core.env_int("OKRON_MAX_ERRORS", 3))
         if errors >= limit:
-            base = max(1.0, core.env_float("OKDO_ERROR_BACKOFF", 300.0))
+            base = max(1.0, core.env_float("OKRON_ERROR_BACKOFF", 300.0))
             backoff = base * (2 ** min(errors - limit, 4))
             until = now + backoff
             return {"decision": "skip",
@@ -213,7 +213,7 @@ def decide(name: str, gate: Path, st: dict, env_extra: dict | None = None) -> di
     if verdict.get("context") is not None:
         verdict["context"] = clip_context(verdict["context"])
 
-    budget = int(verdict.get("max_consecutive_skips") or core.env_int("OKDO_MAX_SKIPS", 6))
+    budget = int(verdict.get("max_consecutive_skips") or core.env_int("OKRON_MAX_SKIPS", 6))
     if verdict["decision"] == "skip" and int(st.get("consecutive_skips") or 0) >= budget:
         verdict.update(decision="run", reason=f"skip budget exhausted ({budget})", source="budget")
     return verdict
@@ -284,4 +284,4 @@ def emit(verdict: dict, protocol: str = "hermes") -> int:
     if protocol == "hermes":
         print(json.dumps({"wakeAgent": run}))
         return 0
-    return 0 if run else core.env_int("OKDO_SKIP_EXIT", 10)
+    return 0 if run else core.env_int("OKRON_SKIP_EXIT", 10)

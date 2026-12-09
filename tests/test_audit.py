@@ -7,7 +7,7 @@ import json
 import tomllib
 from datetime import datetime
 
-from okcron import agents, core, gate, jobs, mcp
+from okron import agents, core, gate, jobs, mcp
 
 
 def write_gate(okdo_home, name: str, body: str):
@@ -48,7 +48,7 @@ def test_invalid_job_definition_does_not_block_other_jobs(okdo_home):
 
 def test_malformed_verdict_fields_are_counted_as_gate_errors(okdo_home, monkeypatch):
     """门控把 not_before/max_consecutive_skips 写错类型，应计为失败而不是炸穿调用栈。"""
-    monkeypatch.setenv("OKDO_MAX_ERRORS", "2")
+    monkeypatch.setenv("OKRON_MAX_ERRORS", "2")
     write_gate(okdo_home, "badnb",
                "import json\nprint(json.dumps({'decision':'skip','not_before':'not-an-epoch'}))\n")
     first = gate.evaluate_gate("badnb")

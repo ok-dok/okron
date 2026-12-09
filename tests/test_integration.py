@@ -5,7 +5,7 @@ from datetime import datetime
 
 import pytest
 
-from okcron import agents, cli, jobs
+from okron import agents, cli, jobs
 
 GATE_BODY = """#!/usr/bin/env python3
 import json, os, sys
@@ -24,7 +24,7 @@ else:
 
 @pytest.fixture()
 def e2e(okdo_home, scripts_dir, monkeypatch, tmp_path):
-    monkeypatch.setenv("OKDO_GATE_DIRS", str(scripts_dir))
+    monkeypatch.setenv("OKRON_GATE_DIRS", str(scripts_dir))
     inbox = tmp_path / "inbox"
     inbox.mkdir()
     monkeypatch.setenv("E2E_INBOX", str(inbox))

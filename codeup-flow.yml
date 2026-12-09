@@ -1,12 +1,12 @@
-name: okcron-ci
+name: okron-ci
 
 # Codeup Flow 流水线定义。控制台新建流水线时选择本文件，
 # 或在流水线 YAML 编排中直接粘贴以下内容。
 sources:
   repo:
     type: codeup
-    name: okcron
-    endpoint: https://codeup.aliyun.com/65f3c291694f425d2772acd1/okcron.git
+    name: okron
+    endpoint: https://codeup.aliyun.com/65f3c291694f425d2772acd1/okron.git
     branch: main
     triggerEvents:
       - push

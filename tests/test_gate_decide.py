@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from okcron import cli, gate
+from okron import cli, gate
 
 SKIP_BODY = """#!/usr/bin/env python3
 import json
@@ -40,7 +40,7 @@ def test_crash_fails_open_by_default(okdo_home, scripts_dir):
 
 
 def test_crash_fails_closed_when_configured(okdo_home, scripts_dir, monkeypatch):
-    monkeypatch.setenv("OKDO_ON_ERROR", "closed")
+    monkeypatch.setenv("OKRON_ON_ERROR", "closed")
     path = make_gate(scripts_dir, "crash", CRASH_BODY)
     verdict = gate.decide("crash", path, {})
     assert verdict["decision"] == "skip"
@@ -48,7 +48,7 @@ def test_crash_fails_closed_when_configured(okdo_home, scripts_dir, monkeypatch)
 
 
 def test_skip_budget_forces_run(okdo_home, scripts_dir, monkeypatch):
-    monkeypatch.setenv("OKDO_MAX_SKIPS", "6")
+    monkeypatch.setenv("OKRON_MAX_SKIPS", "6")
     path = make_gate(scripts_dir, "quiet", SKIP_BODY)
     verdict = gate.decide("quiet", path, {"consecutive_skips": 6})
     assert verdict["decision"] == "run"
@@ -82,7 +82,7 @@ print('{{"decision":"run"}}')
 
 
 def test_watermark_advances_only_on_run(okdo_home, scripts_dir, monkeypatch):
-    monkeypatch.setenv("OKDO_GATE_DIRS", str(scripts_dir))
+    monkeypatch.setenv("OKRON_GATE_DIRS", str(scripts_dir))
     make_gate(scripts_dir, "flip", RUN_BODY)
     gate.evaluate_gate("flip")
     st = gate.load_gate_state("flip")
@@ -97,7 +97,7 @@ def test_watermark_advances_only_on_run(okdo_home, scripts_dir, monkeypatch):
 
 
 def test_check_is_a_dry_run(okdo_home, scripts_dir, monkeypatch, capsys):
-    monkeypatch.setenv("OKDO_GATE_DIRS", str(scripts_dir))
+    monkeypatch.setenv("OKRON_GATE_DIRS", str(scripts_dir))
     make_gate(scripts_dir, "dry", RUN_BODY)
     assert cli.main(["check", "dry"]) == 0
     assert "decision    : run" in capsys.readouterr().out
@@ -106,13 +106,13 @@ def test_check_is_a_dry_run(okdo_home, scripts_dir, monkeypatch, capsys):
 
 
 def test_unknown_gate_is_a_clear_error(okdo_home, scripts_dir, monkeypatch):
-    monkeypatch.setenv("OKDO_GATE_DIRS", str(scripts_dir))
+    monkeypatch.setenv("OKRON_GATE_DIRS", str(scripts_dir))
     with pytest.raises(SystemExit) as exc:
         gate.resolve_gate("ghost")
     assert "no gate" in str(exc.value)
 
 
 def test_illegal_gate_name_rejected(okdo_home, scripts_dir, monkeypatch):
-    monkeypatch.setenv("OKDO_GATE_DIRS", str(scripts_dir))
+    monkeypatch.setenv("OKRON_GATE_DIRS", str(scripts_dir))
     with pytest.raises(SystemExit):
         gate.resolve_gate("../etc/passwd")

@@ -6,12 +6,12 @@ import subprocess
 import sys
 import time
 
-from okcron import core, hub
+from okron import core, hub
 
 
 def run_okdo(home, *args):
-    env = {**os.environ, "OKDO_HOME": str(home)}
-    return subprocess.run([sys.executable, "-m", "okcron.cli", *args],
+    env = {**os.environ, "OKRON_HOME": str(home)}
+    return subprocess.run([sys.executable, "-m", "okron.cli", *args],
                           capture_output=True, text=True, env=env, timeout=180)
 
 
@@ -70,7 +70,7 @@ def test_commit_unknown_gate_does_not_create_state(okdo_home):
 
 
 def test_commit_existing_gate_still_works(okdo_home, scripts_dir, monkeypatch):
-    monkeypatch.setenv("OKDO_GATE_DIRS", str(scripts_dir))
+    monkeypatch.setenv("OKRON_GATE_DIRS", str(scripts_dir))
     write_gate(scripts_dir, "real")
     result = run_okdo(okdo_home, "commit", "real", "--admit")
     assert result.returncode == 0, result.stderr
@@ -123,12 +123,34 @@ def test_home_option_only_before_subcommand(okdo_home, tmp_path):
     assert target.exists()
 
 
-def test_home_option_wins_over_okcron_home(okdo_home, tmp_path, monkeypatch):
+def test_home_option_wins_over_okron_home(okdo_home, tmp_path, monkeypatch):
     target = tmp_path / "explicit-home"
-    monkeypatch.setenv("OKCRON_HOME", str(okdo_home))
+    monkeypatch.setenv("OKRON_HOME", str(okdo_home))
     result = run_okdo(okdo_home, "--home", str(target), "init")
     assert result.returncode == 0, result.stderr
-    assert target.exists(), "--home 被 OKCRON_HOME 覆盖了"
+    assert target.exists(), "--home 被 OKRON_HOME 覆盖了"
+
+
+def test_env_value_accepts_legacy_prefixes(monkeypatch):
+    monkeypatch.delenv("OKRON_PROTOCOL", raising=False)
+    monkeypatch.setenv("OKDO_PROTOCOL", "exit")
+    assert core.env_value("OKRON_PROTOCOL") == "exit"
+    monkeypatch.setenv("OKCRON_PROTOCOL", "json")
+    assert core.env_value("OKRON_PROTOCOL") == "json"
+    monkeypatch.setenv("OKRON_PROTOCOL", "hermes")
+    assert core.env_value("OKRON_PROTOCOL") == "hermes"
+
+
+def test_home_falls_back_to_legacy_dirs(monkeypatch, tmp_path):
+    monkeypatch.delenv("OKRON_HOME", raising=False)
+    monkeypatch.delenv("OKCRON_HOME", raising=False)
+    monkeypatch.delenv("OKDO_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    legacy = tmp_path / ".okcron"
+    legacy.mkdir()
+    assert core.home() == legacy
+    (tmp_path / ".okron").mkdir()
+    assert core.home() == tmp_path / ".okron"
 
 
 def test_duplicate_qualified_tool_is_logged(okdo_home):

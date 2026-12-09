@@ -5,10 +5,10 @@ import pytest
 
 @pytest.fixture()
 def okdo_home(tmp_path, monkeypatch):
-    """把状态目录指到临时目录，避免测试污染 ~/.okcron。"""
-    home = tmp_path / "okcron-home"
+    """把状态目录指到临时目录，避免测试污染 ~/.okron。"""
+    home = tmp_path / "okron-home"
     home.mkdir()
-    monkeypatch.setenv("OKDO_HOME", str(home))
+    monkeypatch.setenv("OKRON_HOME", str(home))
     return home
 
 
@@ -17,5 +17,5 @@ def scripts_dir(tmp_path, monkeypatch):
     """门控脚本目录。"""
     d = tmp_path / "scripts"
     d.mkdir()
-    monkeypatch.setenv("OKDO_GATE_DIRS", str(d))
+    monkeypatch.setenv("OKRON_GATE_DIRS", str(d))
     return d

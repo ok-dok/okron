@@ -8,16 +8,16 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from okcron import agents, core, gate, hub, jobs
-from okcron import mcp as registry
+from okron import agents, core, gate, hub, jobs
+from okron import mcp as registry
 
 FIXTURE = Path(__file__).parent / "fixtures" / "fake_mcp.py"
 
 
 def run_okdo(home, *args, extra_env=None):
-    env = {**os.environ, "OKDO_HOME": str(home)}
+    env = {**os.environ, "OKRON_HOME": str(home)}
     env.update(extra_env or {})
-    return subprocess.run([sys.executable, "-m", "okcron.cli", *args],
+    return subprocess.run([sys.executable, "-m", "okron.cli", *args],
                           capture_output=True, text=True, env=env, timeout=180)
 
 
@@ -83,9 +83,9 @@ def write_gate(scripts_dir, name, body):
 
 
 def test_circuit_opens_after_n_errors(okdo_home, scripts_dir, monkeypatch):
-    monkeypatch.setenv("OKDO_GATE_DIRS", str(scripts_dir))
-    monkeypatch.setenv("OKDO_MAX_ERRORS", "2")
-    monkeypatch.setenv("OKDO_ERROR_BACKOFF", "60")
+    monkeypatch.setenv("OKRON_GATE_DIRS", str(scripts_dir))
+    monkeypatch.setenv("OKRON_MAX_ERRORS", "2")
+    monkeypatch.setenv("OKRON_ERROR_BACKOFF", "60")
     write_gate(scripts_dir, "crash", "import sys\nsys.exit(3)\n")
 
     first = gate.evaluate_gate("crash")
@@ -104,9 +104,9 @@ def test_circuit_opens_after_n_errors(okdo_home, scripts_dir, monkeypatch):
 
 
 def test_circuit_blocks_until_backoff_expires(okdo_home, scripts_dir, monkeypatch):
-    monkeypatch.setenv("OKDO_GATE_DIRS", str(scripts_dir))
-    monkeypatch.setenv("OKDO_MAX_ERRORS", "1")
-    monkeypatch.setenv("OKDO_ERROR_BACKOFF", "600")
+    monkeypatch.setenv("OKRON_GATE_DIRS", str(scripts_dir))
+    monkeypatch.setenv("OKRON_MAX_ERRORS", "1")
+    monkeypatch.setenv("OKRON_ERROR_BACKOFF", "600")
     write_gate(scripts_dir, "crash", "import sys\nsys.exit(3)\n")
 
     assert gate.evaluate_gate("crash")["source"] == "circuit"
@@ -116,9 +116,9 @@ def test_circuit_blocks_until_backoff_expires(okdo_home, scripts_dir, monkeypatc
 
 
 def test_circuit_closes_after_gate_recovers(okdo_home, scripts_dir, monkeypatch):
-    monkeypatch.setenv("OKDO_GATE_DIRS", str(scripts_dir))
-    monkeypatch.setenv("OKDO_MAX_ERRORS", "1")
-    monkeypatch.setenv("OKDO_ERROR_BACKOFF", "600")
+    monkeypatch.setenv("OKRON_GATE_DIRS", str(scripts_dir))
+    monkeypatch.setenv("OKRON_MAX_ERRORS", "1")
+    monkeypatch.setenv("OKRON_ERROR_BACKOFF", "600")
     write_gate(scripts_dir, "crash", "import sys\nsys.exit(3)\n")
     gate.evaluate_gate("crash")
 
@@ -195,8 +195,8 @@ def test_loose_secrets_permissions_alert(okdo_home):
 
 
 def test_log_rotates_by_size(okdo_home, monkeypatch):
-    monkeypatch.setenv("OKDO_LOG_MAX_BYTES", "600")
-    monkeypatch.setenv("OKDO_LOG_BACKUPS", "2")
+    monkeypatch.setenv("OKRON_LOG_MAX_BYTES", "600")
+    monkeypatch.setenv("OKRON_LOG_BACKUPS", "2")
     for i in range(40):
         core.append_log({"kind": "test", "i": i, "pad": "x" * 60})
 
@@ -208,7 +208,7 @@ def test_log_rotates_by_size(okdo_home, monkeypatch):
 
 
 def test_status_survives_rotation(okdo_home, monkeypatch):
-    monkeypatch.setenv("OKDO_LOG_MAX_BYTES", "300")
+    monkeypatch.setenv("OKRON_LOG_MAX_BYTES", "300")
     for i in range(20):
         core.append_log({"kind": "gate", "gate": "g", "decision": "skip", "ms": 1})
     proc = run_okdo(okdo_home, "status")

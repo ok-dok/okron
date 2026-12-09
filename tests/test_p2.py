@@ -6,12 +6,12 @@ import subprocess
 import sys
 from datetime import datetime
 
-from okcron import core, gate, hub, jobs
+from okron import core, gate, hub, jobs
 
 
 def run_okdo(home, *args):
-    env = {**os.environ, "OKDO_HOME": str(home)}
-    return subprocess.run([sys.executable, "-m", "okcron.cli", *args],
+    env = {**os.environ, "OKRON_HOME": str(home)}
+    return subprocess.run([sys.executable, "-m", "okron.cli", *args],
                           capture_output=True, text=True, env=env, timeout=180)
 
 
@@ -67,7 +67,7 @@ def test_tick_quiet_prints_nothing(okdo_home):
 
 
 def test_gate_error_has_stable_audit_code(okdo_home, scripts_dir, monkeypatch):
-    monkeypatch.setenv("OKDO_GATE_DIRS", str(scripts_dir))
+    monkeypatch.setenv("OKRON_GATE_DIRS", str(scripts_dir))
     write_gate(scripts_dir, "junk", "print('this is not a verdict')\n")
     verdict = gate.evaluate_gate("junk")
     assert verdict["source"] == "error"

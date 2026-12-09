@@ -18,8 +18,8 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from okcron import agents, jobs
-from okcron import mcp as registry
+from okron import agents, jobs
+from okron import mcp as registry
 
 FIXTURE = Path(__file__).parent / "fixtures" / "fake_mcp.py"
 
@@ -30,17 +30,17 @@ def add_fake(name, read_only=True):
 
 
 def run_okdo(home, *args, extra_env=None):
-    env = {**os.environ, "OKDO_HOME": str(home)}
+    env = {**os.environ, "OKRON_HOME": str(home)}
     env.update(extra_env or {})
-    return subprocess.run([sys.executable, "-m", "okcron.cli", *args],
+    return subprocess.run([sys.executable, "-m", "okron.cli", *args],
                           capture_output=True, text=True, env=env, timeout=180)
 
 
 async def _hub(profile, action, home):
     params = StdioServerParameters(
         command=sys.executable,
-        args=["-m", "okcron.cli", "mcp", "serve", "--profile", profile],
-        env={**os.environ, "OKDO_HOME": str(home)})
+        args=["-m", "okron.cli", "mcp", "serve", "--profile", profile],
+        env={**os.environ, "OKRON_HOME": str(home)})
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
@@ -106,7 +106,7 @@ def test_task_without_allow_write_is_refused(okdo_home):
     agents.add({"name": "echo", "command": "/bin/cat", "args": [], "prompt_mode": "stdin"})
     jobs.add({"name": "tight", "schedule": "*/5 * * * *", "agent": "echo", "prompt": "p"})
     proc = run_okdo(okdo_home, "call", "rw", "write_item", "--args", '{"text":"x"}',
-                    "--allow-write", extra_env={"OKDO_JOB": "tight", "OKDO_RUN_ID": "tight-x"})
+                    "--allow-write", extra_env={"OKRON_JOB": "tight", "OKRON_RUN_ID": "tight-x"})
     assert proc.returncode == 2
     assert json.loads(proc.stdout)["error"]["code"] == "task_not_allowed"
 
@@ -117,20 +117,20 @@ def test_task_with_allow_write_and_flag_is_allowed(okdo_home):
     jobs.add({"name": "loose", "schedule": "*/5 * * * *", "agent": "echo",
               "prompt": "p", "allow_write": True})
     proc = run_okdo(okdo_home, "call", "rw", "write_item", "--args", '{"text":"x"}',
-                    "--allow-write", extra_env={"OKDO_JOB": "loose", "OKDO_RUN_ID": "loose-x"})
+                    "--allow-write", extra_env={"OKRON_JOB": "loose", "OKRON_RUN_ID": "loose-x"})
     assert proc.returncode == 0
     assert json.loads(proc.stdout)["ok"] is True
 
 
 def test_run_record_marks_writes(okdo_home, scripts_dir, monkeypatch):
     add_fake("rw", read_only=False)
-    monkeypatch.setenv("OKDO_GATE_DIRS", str(scripts_dir))
+    monkeypatch.setenv("OKRON_GATE_DIRS", str(scripts_dir))
     py = sys.executable
     gate = scripts_dir / "writes.py"
     gate.write_text(
         "#!/usr/bin/env python3\n"
         "import json, subprocess, sys\n"
-        f"p = subprocess.run([{py!r}, '-m', 'okcron.cli', 'call', 'rw', 'write_item',\n"
+        f"p = subprocess.run([{py!r}, '-m', 'okron.cli', 'call', 'rw', 'write_item',\n"
         "                     '--args', '{\"text\":\"t\"}', '--allow-write'],\n"
         "                    capture_output=True, text=True)\n"
         "print(json.dumps({'decision': 'run', 'reason': 'always',\n"
@@ -146,14 +146,14 @@ def test_run_record_marks_writes(okdo_home, scripts_dir, monkeypatch):
 
 
 def test_run_job_tells_the_gate_which_job_it_is(okdo_home, scripts_dir, monkeypatch):
-    monkeypatch.setenv("OKDO_GATE_DIRS", str(scripts_dir))
+    monkeypatch.setenv("OKRON_GATE_DIRS", str(scripts_dir))
     gate = scripts_dir / "ctx.py"
     gate.write_text(
         "#!/usr/bin/env python3\n"
         "import json, os\n"
         "print(json.dumps({'decision': 'run', 'reason': 'always',\n"
-        "                  'context': {'job': os.environ.get('OKDO_JOB', ''),\n"
-        "                              'run': os.environ.get('OKDO_RUN_ID', '')}}))\n",
+        "                  'context': {'job': os.environ.get('OKRON_JOB', ''),\n"
+        "                              'run': os.environ.get('OKRON_RUN_ID', '')}}))\n",
         encoding="utf-8")
     gate.chmod(0o755)
     agents.add({"name": "cat", "command": "/bin/cat", "args": [], "prompt_mode": "stdin"})
@@ -168,7 +168,7 @@ def test_run_job_tells_the_gate_which_job_it_is(okdo_home, scripts_dir, monkeypa
 
 
 def test_chatty_gate_keeps_its_verdict(okdo_home, scripts_dir, monkeypatch):
-    monkeypatch.setenv("OKDO_GATE_DIRS", str(scripts_dir))
+    monkeypatch.setenv("OKRON_GATE_DIRS", str(scripts_dir))
     gate = scripts_dir / "chatty.py"
     gate.write_text(
         "#!/usr/bin/env python3\n"
@@ -203,8 +203,8 @@ def add_stuck(name, seconds=5):
 
 
 def test_broken_upstreams_do_not_serialize(okdo_home, monkeypatch, tmp_path):
-    monkeypatch.setenv("OKDO_HUB_CONNECT_TIMEOUT", "1")
-    monkeypatch.setenv("OKDO_HUB_CLOSE_TIMEOUT", "1")
+    monkeypatch.setenv("OKRON_HUB_CONNECT_TIMEOUT", "1")
+    monkeypatch.setenv("OKRON_HUB_CLOSE_TIMEOUT", "1")
     start_log = tmp_path / "starts.txt"
     monkeypatch.setenv("FAKE_START_LOG", str(start_log))
     for name in ("s1", "s2", "s3"):
@@ -250,7 +250,7 @@ def test_definition_files_are_private_and_leave_no_temp(okdo_home):
 def test_write_json_is_atomic_under_concurrency(okdo_home):
     import threading
 
-    from okcron import core
+    from okron import core
 
     target = okdo_home / "state" / "race.json"
 

@@ -1,4 +1,4 @@
-"""okcron.cli — okcron 命令行入口。
+"""okron.cli — okron 命令行入口。
 
 三件事绑在一起：
     何时跑（schedule） + 该不该跑（gate，$0） + 谁来跑（agent harness）
@@ -53,7 +53,7 @@ def cmd_gate_check(args) -> int:
 
 def cmd_status(args) -> int:
     home = core.home()
-    files = [home / f"log.jsonl.{i}" for i in range(max(0, core.env_int("OKDO_LOG_BACKUPS", 3)), 0, -1)]
+    files = [home / f"log.jsonl.{i}" for i in range(max(0, core.env_int("OKRON_LOG_BACKUPS", 3)), 0, -1)]
     files.append(home / "log.jsonl")
     files = [path for path in files if path.exists()]
     if not files:
@@ -152,7 +152,7 @@ def cmd_agent(args) -> int:
     if args.agent_cmd == "list":
         specs = agents_mod.load_all()
         if not specs:
-            print("no agents registered (okcron agent add <name> --preset claude)")
+            print("no agents registered (okron agent add <name> --preset claude)")
             return 0
         print(f"{'name':16} {'command + args':60} mcp")
         for s in specs:
@@ -168,7 +168,7 @@ def cmd_agent(args) -> int:
     if args.agent_cmd == "add":
         base = agents_mod.load_preset(args.preset) if args.preset else {"name": args.name}
         if base is None:
-            raise SystemExit(f"okcron: unknown preset {args.preset!r}")
+            raise SystemExit(f"okron: unknown preset {args.preset!r}")
         saved = agents_mod.add({
             "name": args.name or base.get("name"),
             "command": args.command or base.get("command"),
@@ -192,7 +192,7 @@ def cmd_agent(args) -> int:
             print(json.dumps({k: res[k] for k in ("status", "exit", "ms", "stdout", "stderr")},
                              ensure_ascii=False, indent=1))
         return 0
-    raise SystemExit("okcron: agent needs a subcommand")
+    raise SystemExit("okron: agent needs a subcommand")
 
 
 # ---------------------------------------------------------------- mcp
@@ -202,7 +202,7 @@ def cmd_mcp(args) -> int:
     if args.mcp_cmd == "list":
         specs = mcp_mod.load_all()
         if not specs:
-            print("no mcp servers registered (okcron mcp add <name> --command ...)")
+            print("no mcp servers registered (okron mcp add <name> --command ...)")
             return 0
         print(f"{'name':20} {'transport':10} {'target':40} ro")
         for s in specs:
@@ -227,22 +227,22 @@ def cmd_mcp(args) -> int:
             from . import hub
             asyncio.run(hub.serve(args.profile))
         except ImportError as exc:
-            print(f"okcron: MCP SDK not installed — pip install 'okcron[hub]' ({exc})",
+            print(f"okron: MCP SDK not installed — pip install 'okron[hub]' ({exc})",
                   file=sys.stderr)
             return 2
         except KeyboardInterrupt:
             return 0
         return 0
     if args.mcp_cmd == "export":
-        print("okcron: `mcp export` is deprecated and will be removed after v1; "
-              "point clients at `okcron mcp serve` instead.", file=sys.stderr)
+        print("okron: `mcp export` is deprecated and will be removed after v1; "
+              "point clients at `okron mcp serve` instead.", file=sys.stderr)
         text = mcp_mod.export(args.target, only_readonly=args.read_only)
         if args.write:
             path = mcp_mod.write_generated(args.target, only_readonly=args.read_only)
             print(f"# written to {path}")
         sys.stdout.write(text if text.endswith("\n") else text + "\n")
         return 0
-    raise SystemExit("okcron: mcp needs a subcommand")
+    raise SystemExit("okron: mcp needs a subcommand")
 
 
 # ---------------------------------------------------------------- job
@@ -252,7 +252,7 @@ def cmd_job(args) -> int:
     if args.job_cmd == "list":
         jobs = jobs_mod.load_all()
         if not jobs:
-            print("no jobs registered (okcron job add ...)")
+            print("no jobs registered (okron job add ...)")
             return 0
         for job in jobs:
             print(jobs_mod.summary(job))
@@ -275,7 +275,7 @@ def cmd_job(args) -> int:
                 "notify_command": args.notify_cmd, "allow_write": args.allow_write,
             })
         except (ValueError, TypeError) as exc:
-            print(f"okcron: invalid job: {exc}", file=sys.stderr)
+            print(f"okron: invalid job: {exc}", file=sys.stderr)
             return 2
         print(f"job {saved['name']} registered ({(saved['schedule'] or {}).get('raw')})")
         return 0
@@ -294,7 +294,7 @@ def cmd_job(args) -> int:
         return 0 if rec.get("status") in ("ok", "skipped") else 1
     if args.job_cmd == "logs":
         if args.limit < 1:
-            print("okcron: --limit must be >= 1", file=sys.stderr)
+            print("okron: --limit must be >= 1", file=sys.stderr)
             return 2
         rows = jobs_mod.recent_runs(args.name, limit=args.limit)
         if not rows:
@@ -305,7 +305,7 @@ def cmd_job(args) -> int:
             print(f"{rec.get('run_id', '?'):34} {rec.get('status', '?'):8} gate={gate:5} "
                   f"exit={rec.get('exit')} {rec.get('ms', 0)}ms")
         return 0
-    raise SystemExit("okcron: job needs a subcommand")
+    raise SystemExit("okron: job needs a subcommand")
 
 
 # ---------------------------------------------------------------- 其它
@@ -314,7 +314,7 @@ def cmd_job(args) -> int:
 def cmd_call(args) -> int:
     from . import call as call_mod
     if args.timeout is not None and args.timeout <= 0:
-        print("okcron: --timeout must be > 0", file=sys.stderr)
+        print("okron: --timeout must be > 0", file=sys.stderr)
         return 2
     return call_mod.main(args.server, args.tool, args.args, args.allow_write, args.timeout)
 
@@ -334,7 +334,7 @@ def cmd_tick(args) -> int:
 
 def cmd_runs(args) -> int:
     if args.keep < 0:
-        print("okcron: --keep must be >= 0", file=sys.stderr)
+        print("okron: --keep must be >= 0", file=sys.stderr)
         return 2
     result = jobs_mod.prune_runs(keep=args.keep, job=args.job, dry_run=args.dry_run)
     print(json.dumps(result, ensure_ascii=False, indent=1))
@@ -351,7 +351,7 @@ def cmd_init(args) -> int:
 
 def cmd_doctor(args) -> int:
     core.ensure_dirs()
-    print(f"okcron  : {VERSION}")
+    print(f"okron  : {VERSION}")
     print(f"home    : {core.home()}")
     print(f"python  : {sys.version.split()[0]} ({sys.executable})")
     print(f"gates   : {', '.join(str(p) for p in core.gate_dirs())}")
@@ -385,7 +385,7 @@ def cmd_doctor(args) -> int:
         import mcp as _mcp_sdk  # noqa: F401  只检查可导入
         print(f"hub sdk : mcp {_pkg_version('mcp')}")
     except ImportError:
-        print("hub sdk : missing — okcron call/serve need pip install 'okcron[hub]'")
+        print("hub sdk : missing — okron call/serve need pip install 'okron[hub]'")
 
     tick_log = core.home() / "tick.log"
     if tick_log.exists():
@@ -405,15 +405,15 @@ def cmd_doctor(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="okcron", description="定时任务先过闸，再唤起 Agent")
-    ap.add_argument("--home", help="state dir (default ~/.okcron)")
-    ap.add_argument("--version", action="version", version=f"okcron {VERSION}")
+    ap = argparse.ArgumentParser(prog="okron", description="定时任务先过闸，再唤起 Agent")
+    ap.add_argument("--home", help="state dir (default ~/.okron)")
+    ap.add_argument("--version", action="version", version=f"okron {VERSION}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("run", help="evaluate a gate and emit the scheduler protocol")
     p.add_argument("gate")
     p.add_argument("-p", "--protocol", choices=gate_mod.PROTOCOLS,
-                   default=core.env_value("OKDO_PROTOCOL", "hermes"),
+                   default=core.env_value("OKRON_PROTOCOL", "hermes"),
                    help="hermes: wakeAgent JSON; exit: 0=run/10=skip; json: raw verdict")
     p.set_defaults(func=cmd_gate_run)
 
@@ -542,9 +542,9 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(args, "home", None):
         # 只认全局位置（子命令之前）的 --home；不再扫描任意 token，
         # 否则 `--prompt "--home"` 会把提示词当成状态目录。
-        # 同时写两个名字：home() 优先读 OKCRON_HOME，旧脚本读 OKDO_HOME。
-        os.environ["OKCRON_HOME"] = args.home
-        os.environ["OKDO_HOME"] = args.home
+        # 同时写三个名字：home() 优先读 OKRON_HOME，旧脚本仍读 OKCRON_HOME / OKDO_HOME。
+        for key in ("OKRON_HOME", "OKCRON_HOME", "OKDO_HOME"):
+            os.environ[key] = args.home
     return args.func(args)
 
 

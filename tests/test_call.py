@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from okcron import mcp as registry
+from okron import mcp as registry
 
 FIXTURE = Path(__file__).parent / "fixtures" / "fake_mcp.py"
 
@@ -17,9 +17,9 @@ def add_fake(name, read_only=True):
 
 
 def okdo(home, *args, extra_env=None):
-    env = {**os.environ, "OKDO_HOME": str(home)}
+    env = {**os.environ, "OKRON_HOME": str(home)}
     env.update(extra_env or {})
-    return subprocess.run([sys.executable, "-m", "okcron.cli", *args],
+    return subprocess.run([sys.executable, "-m", "okron.cli", *args],
                           capture_output=True, text=True, env=env, timeout=180)
 
 
@@ -67,7 +67,7 @@ def test_output_is_truncated(okdo_home):
 def test_every_call_is_audited(okdo_home):
     add_fake("a")
     okdo(okdo_home, "call", "a", "search", "--args", '{"q":"y"}',
-         extra_env={"OKDO_JOB": "inbox", "OKDO_RUN_ID": "inbox-1"})
+         extra_env={"OKRON_JOB": "inbox", "OKRON_RUN_ID": "inbox-1"})
     rows = [json.loads(line) for line in
             (okdo_home / "log.jsonl").read_text(encoding="utf-8").splitlines()]
     calls = [r for r in rows if r.get("kind") == "call"]

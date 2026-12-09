@@ -2,7 +2,7 @@
 
 import json
 
-from okcron import cli, gate
+from okron import cli, gate
 
 RUN = {"decision": "run", "context": {"count": 2, "items": ["a", "b"]}}
 SKIP = {"decision": "skip", "reason": "inbox empty"}
@@ -47,7 +47,17 @@ def test_unknown_protocol_falls_back_to_hermes(capsys):
     assert capsys.readouterr().out.strip() == '{"wakeAgent": false}'
 
 
-def test_protocol_default_honors_okcron_protocol(monkeypatch):
-    monkeypatch.setenv("OKCRON_PROTOCOL", "exit")
+def test_protocol_default_honors_okron_protocol(monkeypatch):
+    monkeypatch.setenv("OKRON_PROTOCOL", "exit")
+    args = cli.build_parser().parse_args(["run", "example"])
+    assert args.protocol == "exit"
+
+
+def test_protocol_default_honors_legacy_protocol_names(monkeypatch):
+    monkeypatch.setenv("OKCRON_PROTOCOL", "json")
+    args = cli.build_parser().parse_args(["run", "example"])
+    assert args.protocol == "json"
+    monkeypatch.delenv("OKCRON_PROTOCOL")
+    monkeypatch.setenv("OKDO_PROTOCOL", "exit")
     args = cli.build_parser().parse_args(["run", "example"])
     assert args.protocol == "exit"

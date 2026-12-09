@@ -1,6 +1,6 @@
-"""okcron.core — 宿主无关的基础设施：路径、状态、日志、锁、cron 解析。
+"""okron.core — 宿主无关的基础设施：路径、状态、日志、锁、cron 解析。
 
-GATE/1 判定与协议输出在 :mod:`okcron.gate`，这里只放"谁都要用"的东西。
+GATE/1 判定与协议输出在 :mod:`okron.gate`，这里只放"谁都要用"的东西。
 """
 
 from __future__ import annotations
@@ -21,30 +21,39 @@ from pathlib import Path
 def home() -> Path:
     """状态目录。每次调用都读环境变量，方便测试与 `--home` 覆盖。
 
-    新目录是 `~/.okcron`；首次升级时如果只有旧的 `~/.okdokit`，继续用它，
-    避免把已有任务/状态留在原地不生效。显式 `OKCRON_HOME` / `OKDO_HOME` 优先。
+    新目录是 `~/.okron`；迁移期如果新目录还不存在，依次回退到 `~/.okcron`、
+    `~/.okdokit`，避免把已有任务/状态留在原地不生效。显式 `OKRON_HOME` /
+    `OKCRON_HOME` / `OKDO_HOME` 优先。
     """
-    explicit = env_value("OKDO_HOME")
+    explicit = env_value("OKRON_HOME")
     if explicit:
         return Path(explicit)
-    new = Path.home() / ".okcron"
+    new = Path.home() / ".okron"
     if new.exists():
         return new
-    legacy = Path.home() / ".okdokit"
-    if legacy.exists():
-        return legacy
+    for legacy_name in (".okcron", ".okdokit"):
+        legacy = Path.home() / legacy_name
+        if legacy.exists():
+            return legacy
     return new
 
 
-def env_value(name: str, default: str | None = None) -> str | None:
-    """读环境变量；`OKDO_*` 名称自动优先匹配 `OKCRON_*`。
+_ALIASES = ("OKRON_", "OKCRON_", "OKDO_")
 
-    改名期间两边都认：新名字优先，旧名字继续可用；调用点不用改。
+
+def env_value(name: str, default: str | None = None) -> str | None:
+    """读环境变量；`OKRON_*`、`OKCRON_*`、`OKDO_*` 按新到旧优先级互认。
+
+    调用点统一用新前缀 `OKRON_*`；旧前缀只在这里做兼容，避免散落到各模块。
     """
-    if name.startswith("OKDO_"):
-        alt = "OKCRON_" + name[len("OKDO_"):]
-        if alt in os.environ:
-            return os.environ[alt]
+    for prefix in _ALIASES:
+        if name.startswith(prefix):
+            suffix = name[len(prefix):]
+            for alias in _ALIASES:
+                key = alias + suffix
+                if key in os.environ:
+                    return os.environ[key]
+            break
     return os.environ.get(name, default)
 
 
@@ -53,13 +62,13 @@ def install_dir() -> Path:
 
 
 def gate_dirs() -> list[Path]:
-    """门控脚本搜索路径：`OKCRON_GATE_DIRS`（路径分隔符分隔）→ 状态目录 → 安装目录。
+    """门控脚本搜索路径：`OKRON_GATE_DIRS`（路径分隔符分隔）→ 状态目录 → 安装目录。
 
-    同一目录可能同时出现在这三处（例如 `OKCRON_GATE_DIRS=$OKCRON_HOME/gates`），
-    按解析后的真实路径去重，避免 `okcron doctor` 里打印两遍、搜索也白跑一遍。
+    同一目录可能同时出现在这三处（例如 `OKRON_GATE_DIRS=$OKRON_HOME/gates`），
+    按解析后的真实路径去重，避免 `okron doctor` 里打印两遍、搜索也白跑一遍。
     """
     dirs: list[Path] = []
-    extra = env_value("OKDO_GATE_DIRS")
+    extra = env_value("OKRON_GATE_DIRS")
     if extra:
         dirs.extend(Path(p) for p in extra.split(os.pathsep) if p)
     dirs.extend([home() / "gates", install_dir() / "gates"])
@@ -97,7 +106,7 @@ def env_int(name: str, default: int) -> int:
 
 def on_error_policy() -> str:
     """门控故障时的策略：open（当作有活）/ closed（当作没活）。"""
-    return (env_value("OKDO_ON_ERROR") or "open").strip().lower()
+    return (env_value("OKRON_ON_ERROR") or "open").strip().lower()
 
 
 def ensure_dirs() -> None:
@@ -242,7 +251,7 @@ def file_lock(name: str):
     """进程内线程锁 + 跨进程 flock。
 
     `tick` 并发后，门控状态、日志这类"读—改—写"临界区必须串行化：
-    线程锁挡住同一进程里的多个任务，flock 挡住 cron tick 与手工 `okcron run`。
+    线程锁挡住同一进程里的多个任务，flock 挡住 cron tick 与手工 `okron run`。
     """
     with _thread_lock(name):
         with _flock(name):
@@ -269,9 +278,9 @@ def append_log(row: dict) -> None:
 
 
 def _rotate_log(path: Path) -> None:
-    """按大小轮转：log.jsonl → .1 → .2 …，保留 OKDO_LOG_BACKUPS 份。"""
-    max_bytes = env_int("OKDO_LOG_MAX_BYTES", 5 * 1024 * 1024)
-    keep = max(0, env_int("OKDO_LOG_BACKUPS", 3))
+    """按大小轮转：log.jsonl → .1 → .2 …，保留 OKRON_LOG_BACKUPS 份。"""
+    max_bytes = env_int("OKRON_LOG_MAX_BYTES", 5 * 1024 * 1024)
+    keep = max(0, env_int("OKRON_LOG_BACKUPS", 3))
     if max_bytes <= 0 or keep == 0:
         return
     try:

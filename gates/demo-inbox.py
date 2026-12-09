@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-inbox = Path(os.environ.get("DEMO_INBOX", str(Path.home() / ".hermes/cache/scratch/okcron-inbox")))
+inbox = Path(os.environ.get("DEMO_INBOX", str(Path.home() / ".hermes/cache/scratch/okron-inbox")))
 since = float(os.environ.get("GATE_LAST_ADMIT_TS") or 0)
 
 if not inbox.is_dir():

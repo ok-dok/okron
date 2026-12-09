@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from okcron import agents, jobs
+from okron import agents, jobs
 
 
 def test_expand_replaces_known_placeholders():

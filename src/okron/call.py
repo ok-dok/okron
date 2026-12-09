@@ -1,4 +1,4 @@
-"""okcron.call — 门控侧的一次性 MCP 调用（不经过常驻进程）。
+"""okron.call — 门控侧的一次性 MCP 调用（不经过常驻进程）。
 
 约定：
 - 默认只读；写调用必须同时满足「任务声明 ``allow_write=true``」＋「本次带 ``--allow-write``」
@@ -17,8 +17,8 @@ from . import core
 from . import hub
 from . import mcp as registry
 
-MAX_OUTPUT = core.env_int("OKDO_CALL_MAX_OUTPUT", 8192)
-DEFAULT_TIMEOUT = core.env_float("OKDO_CALL_TIMEOUT", 20.0)
+MAX_OUTPUT = core.env_int("OKRON_CALL_MAX_OUTPUT", 8192)
+DEFAULT_TIMEOUT = core.env_float("OKRON_CALL_TIMEOUT", 20.0)
 
 EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_TIMEOUT = 0, 1, 2, 3
 
@@ -36,7 +36,7 @@ class _UnknownTool(Exception):
 
 def _task_grant() -> bool | None:
     """True=任务已声明 allow_write；False=任务没声明；None=不在任务里（人工调用）。"""
-    job = core.env_value("OKDO_JOB")
+    job = core.env_value("OKRON_JOB")
     if not job:
         return None
     from . import jobs as jobs_mod
@@ -149,8 +149,8 @@ def _is_timeout(exc: BaseException) -> bool:
 async def run(server: str, tool: str, arguments: dict | None = None,
               allow_write: bool = False, timeout_s: float | None = None) -> int:
     started = time.monotonic()
-    job = core.env_value("OKDO_JOB") or None
-    run_id = core.env_value("OKDO_RUN_ID") or None
+    job = core.env_value("OKRON_JOB") or None
+    run_id = core.env_value("OKRON_RUN_ID") or None
 
     def audit(ok: bool, extra: dict) -> None:
         core.append_log({"kind": "call", "server": server, "tool": tool, "ok": ok,

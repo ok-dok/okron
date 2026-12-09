@@ -9,15 +9,15 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from okcron import agents, core, gate, jobs
-from okcron import mcp as registry
+from okron import agents, core, gate, jobs
+from okron import mcp as registry
 
 FIXTURE = Path(__file__).parent / "fixtures" / "fake_mcp.py"
 
 
 def run_okdo(home, *args):
-    env = {**os.environ, "OKDO_HOME": str(home)}
-    return subprocess.run([sys.executable, "-m", "okcron.cli", *args],
+    env = {**os.environ, "OKRON_HOME": str(home)}
+    return subprocess.run([sys.executable, "-m", "okron.cli", *args],
                           capture_output=True, text=True, env=env, timeout=180)
 
 
@@ -43,9 +43,9 @@ def fast_agent():
 
 
 def test_commit_admit_clears_circuit(okdo_home, scripts_dir, monkeypatch):
-    monkeypatch.setenv("OKDO_GATE_DIRS", str(scripts_dir))
-    monkeypatch.setenv("OKDO_MAX_ERRORS", "1")
-    monkeypatch.setenv("OKDO_ERROR_BACKOFF", "3600")
+    monkeypatch.setenv("OKRON_GATE_DIRS", str(scripts_dir))
+    monkeypatch.setenv("OKRON_MAX_ERRORS", "1")
+    monkeypatch.setenv("OKRON_ERROR_BACKOFF", "3600")
     write_gate(scripts_dir, "crash", "import sys\nsys.exit(3)\n")
     assert gate.evaluate_gate("crash")["source"] == "circuit"
     assert gate.load_gate_state("crash").get("not_before")
@@ -64,7 +64,7 @@ def test_commit_admit_clears_circuit(okdo_home, scripts_dir, monkeypatch):
 
 
 def test_shared_gate_state_survives_concurrent_jobs(okdo_home, scripts_dir, monkeypatch):
-    monkeypatch.setenv("OKDO_GATE_DIRS", str(scripts_dir))
+    monkeypatch.setenv("OKRON_GATE_DIRS", str(scripts_dir))
     write_gate(scripts_dir, "shared",
                "import json, time\n"
                "time.sleep(0.5)\n"
@@ -152,7 +152,7 @@ def test_legacy_sse_definition_is_rejected_with_hint(okdo_home):
 
 
 def test_one_broken_job_does_not_abort_tick(okdo_home, scripts_dir, monkeypatch):
-    monkeypatch.setenv("OKDO_GATE_DIRS", str(scripts_dir))
+    monkeypatch.setenv("OKRON_GATE_DIRS", str(scripts_dir))
     path = write_gate(scripts_dir, "gone", "print('{}')\n")
     fast_agent()
     jobs.add({"name": "j1", "schedule": "*/1 * * * *", "gate": "gone",

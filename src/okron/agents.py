@@ -1,11 +1,11 @@
-"""okcron.agents — Agent Harness 注册表与 worker 启动。
+"""okron.agents — Agent Harness 注册表与 worker 启动。
 
 一个 harness 就是一份启动模板，占位符在触发时展开：
 
     {{prompt}}        任务提示词
     {{job}}           任务名
     {{run_id}}        本次运行 ID
-    {{mcp_config}}    okcron 生成的 MCP 配置文件路径
+    {{mcp_config}}    okron 生成的 MCP 配置文件路径
     {{gate_context}}  门控注入的上下文
 """
 
@@ -43,13 +43,13 @@ def load(name: str) -> dict:
     path = agent_path(name)
     data, error = core.load_definition(path)
     if error:
-        raise SystemExit(f"okcron: agent {name!r} is invalid: {error}")
+        raise SystemExit(f"okron: agent {name!r} is invalid: {error}")
     if not data:
-        raise SystemExit(f"okcron: unknown agent {name!r} (okcron agent list)")
+        raise SystemExit(f"okron: unknown agent {name!r} (okron agent list)")
     if not isinstance(data.get("name"), str) or not NAME_RE.match(data["name"]):
-        raise SystemExit(f"okcron: agent {name!r} is invalid: name missing or invalid")
+        raise SystemExit(f"okron: agent {name!r} is invalid: name missing or invalid")
     if not str(data.get("command") or "").strip():
-        raise SystemExit(f"okcron: agent {name!r} is invalid: command missing")
+        raise SystemExit(f"okron: agent {name!r} is invalid: command missing")
     return data
 
 
@@ -77,16 +77,16 @@ def load_all() -> list[dict]:
 def validate(spec: dict) -> dict:
     name = str(spec.get("name") or "")
     if not NAME_RE.match(name):
-        raise SystemExit(f"okcron: bad agent name {name!r} (lowercase letters, digits, - or _)")
+        raise SystemExit(f"okron: bad agent name {name!r} (lowercase letters, digits, - or _)")
     command = str(spec.get("command") or "").strip()
     if not command:
-        raise SystemExit("okcron: agent needs --command")
+        raise SystemExit("okron: agent needs --command")
     args = core.normalize_args(spec.get("args"))
     mode = str(spec.get("prompt_mode") or "argv")
     if mode not in ("argv", "stdin"):
-        raise SystemExit("okcron: --prompt-mode must be argv or stdin")
+        raise SystemExit("okron: --prompt-mode must be argv or stdin")
     if mode == "argv" and not any("{{prompt}}" in a for a in args):
-        raise SystemExit("okcron: argv mode needs '{{prompt}}' somewhere in --args")
+        raise SystemExit("okron: argv mode needs '{{prompt}}' somewhere in --args")
     env = {}
     for item in spec.get("env") or []:
         if isinstance(item, dict):
@@ -94,7 +94,7 @@ def validate(spec: dict) -> dict:
         else:
             k, _, v = str(item).partition("=")
             if not k:
-                raise SystemExit(f"okcron: bad --env {item!r} (want K=V)")
+                raise SystemExit(f"okron: bad --env {item!r} (want K=V)")
             env[k] = v
     return {
         "name": name, "command": command, "args": args, "prompt_mode": mode,
@@ -146,10 +146,13 @@ def spawn(agent: dict, prompt: str, values: dict[str, str] | None = None,
     env = dict(os.environ)
     env.update({str(k): expand(str(v), values) for k, v in (agent.get("env") or {}).items()})
     env.update({
-        "OKCRON_JOB": values.get("job", ""), "OKDO_JOB": values.get("job", ""),
-        "OKCRON_RUN_ID": values.get("run_id", ""), "OKDO_RUN_ID": values.get("run_id", ""),
+        "OKRON_JOB": values.get("job", ""), "OKCRON_JOB": values.get("job", ""),
+        "OKDO_JOB": values.get("job", ""),
+        "OKRON_RUN_ID": values.get("run_id", ""), "OKCRON_RUN_ID": values.get("run_id", ""),
+        "OKDO_RUN_ID": values.get("run_id", ""),
     })
     if values.get("mcp_config"):
+        env["OKRON_MCP_CONFIG"] = values["mcp_config"]
         env["OKCRON_MCP_CONFIG"] = values["mcp_config"]
         env["OKDO_MCP_CONFIG"] = values["mcp_config"]
 

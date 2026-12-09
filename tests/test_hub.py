@@ -10,7 +10,7 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from okcron import mcp as registry
+from okron import mcp as registry
 
 FIXTURE = Path(__file__).parent / "fixtures" / "fake_mcp.py"
 
@@ -23,10 +23,10 @@ def add_fake(name, marker=None, read_only=True, extra_env=None):
 
 def run_hub(home, profile, action, timeout=60):
     async def main():
-        env = {**os.environ, "OKDO_HOME": str(home)}
+        env = {**os.environ, "OKRON_HOME": str(home)}
         params = StdioServerParameters(
             command=sys.executable,
-            args=["-m", "okcron.cli", "mcp", "serve", "--profile", profile],
+            args=["-m", "okron.cli", "mcp", "serve", "--profile", profile],
             env=env)
         async with asyncio.timeout(timeout):
             async with stdio_client(params) as (read, write):
@@ -100,7 +100,7 @@ def test_hub_secrets_are_injected_but_never_listed(okdo_home, monkeypatch):
 
 def test_stuck_upstream_times_out_but_others_survive(okdo_home, monkeypatch):
     # 3s 而不是 1s：Python 冷启动在负载下可能超过 1s，会把好上游一起判超时
-    monkeypatch.setenv("OKDO_HUB_CONNECT_TIMEOUT", "3")
+    monkeypatch.setenv("OKRON_HUB_CONNECT_TIMEOUT", "3")
     add_fake("stuck", extra_env=["FAKE_STUCK=5"])
     add_fake("good")
     tools = run_hub(okdo_home, "agent", names)
@@ -109,7 +109,7 @@ def test_stuck_upstream_times_out_but_others_survive(okdo_home, monkeypatch):
 
 
 def test_upstream_failure_is_logged(okdo_home, monkeypatch):
-    monkeypatch.setenv("OKDO_HUB_CONNECT_TIMEOUT", "3")
+    monkeypatch.setenv("OKRON_HUB_CONNECT_TIMEOUT", "3")
     add_fake("stuck", extra_env=["FAKE_STUCK=5"])
     add_fake("good")
     run_hub(okdo_home, "agent", names)

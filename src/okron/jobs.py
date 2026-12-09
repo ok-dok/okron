@@ -1,9 +1,9 @@
-"""okcron.jobs — 任务注册表与调度：gate → agent worker 的编排。
+"""okron.jobs — 任务注册表与调度：gate → agent worker 的编排。
 
 job 是唯一把三样东西绑在一起的地方：
     schedule（何时） + gate（该不该） + agent/prompt（做什么）
 
-``okcron tick`` 由系统 cron 每分钟驱动；okcron 自己不做长驻进程，
+``okron tick`` 由系统 cron 每分钟驱动；okron 自己不做长驻进程，
 这样崩了也不会留下幽灵调度器。
 """
 
@@ -33,12 +33,12 @@ def load(name: str) -> dict:
     path = job_path(name)
     data, error = core.load_definition(path)
     if error:
-        raise SystemExit(f"okcron: job {name!r} is invalid: {error}")
+        raise SystemExit(f"okron: job {name!r} is invalid: {error}")
     if not data:
-        raise SystemExit(f"okcron: unknown job {name!r} (okcron job list)")
+        raise SystemExit(f"okron: unknown job {name!r} (okron job list)")
     problem = definition_problem(data)
     if problem:
-        raise SystemExit(f"okcron: job {name!r} is invalid: {problem}")
+        raise SystemExit(f"okron: job {name!r} is invalid: {problem}")
     return data
 
 
@@ -124,9 +124,9 @@ def _clear_problem(key: str) -> None:
 def validate(spec: dict) -> dict:
     name = str(spec.get("name") or "")
     if not NAME_RE.match(name):
-        raise SystemExit(f"okcron: bad job name {name!r}")
+        raise SystemExit(f"okron: bad job name {name!r}")
     if not spec.get("prompt"):
-        raise SystemExit("okcron: job needs --prompt")
+        raise SystemExit("okron: job needs --prompt")
     raw_schedule = spec.get("schedule")
     if isinstance(raw_schedule, dict) and raw_schedule.get("kind"):
         schedule = raw_schedule
@@ -140,7 +140,7 @@ def validate(spec: dict) -> dict:
         agents_mod.load(str(agent))
     timeout_s = int(spec["timeout_s"]) if spec.get("timeout_s") else None
     if timeout_s is not None and timeout_s < 1:
-        raise SystemExit("okcron: job timeout must be >= 1 second")
+        raise SystemExit("okron: job timeout must be >= 1 second")
     return {
         "name": name, "schedule": schedule, "gate": gname or None,
         "agent": agent or None, "prompt": str(spec["prompt"]),
@@ -219,10 +219,12 @@ def run_job(job: dict, force: bool = False, now: datetime | None = None) -> dict
 
     verdict = None
     if job.get("gate"):
-        # 让门控里的 `okcron call` 知道自己在替哪个任务跑（写授权按任务判定）
+        # 让门控里的 `okron call` 知道自己在替哪个任务跑（写授权按任务判定）
         verdict = gate_mod.evaluate_gate(job["gate"],
-                                         env_extra={"OKCRON_JOB": job["name"], "OKDO_JOB": job["name"],
-                                                    "OKCRON_RUN_ID": run_id, "OKDO_RUN_ID": run_id})
+                                         env_extra={"OKRON_JOB": job["name"], "OKCRON_JOB": job["name"],
+                                                    "OKDO_JOB": job["name"],
+                                                    "OKRON_RUN_ID": run_id, "OKCRON_RUN_ID": run_id,
+                                                    "OKDO_RUN_ID": run_id})
         record["gate"] = {k: verdict.get(k) for k in ("gate", "decision", "reason", "source", "ms", "error")}
         if verdict["decision"] == "skip":
             if not force:
@@ -278,7 +280,7 @@ def _finish(job: dict, record: dict, now: datetime) -> dict:
 def _record_failure(job: dict, exc: BaseException, now: datetime) -> dict:
     """worker 根本没起来（门控缺失、配置错）时也要留一条 run record。
 
-    否则 `okcron runs` 看不到这次失败，只剩一行日志——排查时以为任务没到期。
+    否则 `okron runs` 看不到这次失败，只剩一行日志——排查时以为任务没到期。
     """
     record = {
         "run_id": _new_run_id(job["name"], now),
@@ -299,7 +301,7 @@ def _record_failure(job: dict, exc: BaseException, now: datetime) -> dict:
 def run_job_locked(job: dict, force: bool = False, now: datetime | None = None) -> dict | None:
     """带单飞锁执行；锁被占用时返回 None（调用方负责报告 locked）。
 
-    tick 与手工 `okcron job run` 都走这里，否则手工 run 会和 cron 周期重叠执行。
+    tick 与手工 `okron job run` 都走这里，否则手工 run 会和 cron 周期重叠执行。
     """
     lock = core.acquire_lock(f"job-{job['name']}",
                              stale_s=(job.get("timeout_s") or 3600) + 300)
@@ -313,7 +315,7 @@ def run_job_locked(job: dict, force: bool = False, now: datetime | None = None) 
 
 
 def tick(now: datetime | None = None, max_parallel: int | None = None) -> list[dict]:
-    """处理所有到期任务；任务之间并发，默认上限 ``OKDO_TICK_PARALLEL``（4）。
+    """处理所有到期任务；任务之间并发，默认上限 ``OKRON_TICK_PARALLEL``（4）。
 
     并发是必需的：一个跑十分钟的 worker 不该把其余到期任务推到下一分钟。
     同一任务仍由单飞锁保证不会被两次 tick 同时跑。
@@ -341,7 +343,7 @@ def tick(now: datetime | None = None, max_parallel: int | None = None) -> list[d
     if not due:
         return []
 
-    workers = max(1, int(max_parallel or core.env_int("OKDO_TICK_PARALLEL", 4)))
+    workers = max(1, int(max_parallel or core.env_int("OKRON_TICK_PARALLEL", 4)))
     results: dict[str, dict | None] = {}
     by_name = {job["name"]: job for job in due}
 

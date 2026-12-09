@@ -7,14 +7,14 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from okcron import agents, core, gate, jobs
+from okron import agents, core, gate, jobs
 
 FIXTURE = Path(__file__).parent / "fixtures" / "fake_mcp.py"
 
 
 def run_okdo(home, *args):
-    env = {**os.environ, "OKDO_HOME": str(home)}
-    return subprocess.run([sys.executable, "-m", "okcron.cli", *args],
+    env = {**os.environ, "OKRON_HOME": str(home)}
+    return subprocess.run([sys.executable, "-m", "okron.cli", *args],
                           capture_output=True, text=True, env=env, timeout=180)
 
 
@@ -34,9 +34,9 @@ def write_gate(scripts_dir, name, body):
 
 
 def test_circuit_alerts_once_per_incident(okdo_home, scripts_dir, monkeypatch):
-    monkeypatch.setenv("OKDO_GATE_DIRS", str(scripts_dir))
-    monkeypatch.setenv("OKDO_MAX_ERRORS", "2")
-    monkeypatch.setenv("OKDO_ERROR_BACKOFF", "1")
+    monkeypatch.setenv("OKRON_GATE_DIRS", str(scripts_dir))
+    monkeypatch.setenv("OKRON_MAX_ERRORS", "2")
+    monkeypatch.setenv("OKRON_ERROR_BACKOFF", "1")
     write_gate(scripts_dir, "crash", "import sys\nsys.exit(3)\n")
 
     assert gate.evaluate_gate("crash")["source"] == "error"
@@ -56,9 +56,9 @@ def test_circuit_alerts_once_per_incident(okdo_home, scripts_dir, monkeypatch):
 
 
 def test_new_incident_alerts_again(okdo_home, scripts_dir, monkeypatch):
-    monkeypatch.setenv("OKDO_GATE_DIRS", str(scripts_dir))
-    monkeypatch.setenv("OKDO_MAX_ERRORS", "1")
-    monkeypatch.setenv("OKDO_ERROR_BACKOFF", "1")
+    monkeypatch.setenv("OKRON_GATE_DIRS", str(scripts_dir))
+    monkeypatch.setenv("OKRON_MAX_ERRORS", "1")
+    monkeypatch.setenv("OKRON_ERROR_BACKOFF", "1")
     write_gate(scripts_dir, "crash", "import sys\nsys.exit(3)\n")
 
     assert gate.evaluate_gate("crash")["source"] == "circuit"
@@ -81,8 +81,8 @@ def test_new_incident_alerts_again(okdo_home, scripts_dir, monkeypatch):
 
 
 def test_status_counts_rows_across_rotations(okdo_home, monkeypatch):
-    monkeypatch.setenv("OKDO_LOG_MAX_BYTES", "400")
-    monkeypatch.setenv("OKDO_LOG_BACKUPS", "3")
+    monkeypatch.setenv("OKRON_LOG_MAX_BYTES", "400")
+    monkeypatch.setenv("OKRON_LOG_BACKUPS", "3")
     for i in range(30):
         core.append_log({"kind": "gate", "gate": "g",
                          "decision": "skip" if i % 2 else "run", "ms": 10})
@@ -112,7 +112,7 @@ def fast_agent():
 
 
 def test_broken_job_leaves_run_record(okdo_home, scripts_dir, monkeypatch):
-    monkeypatch.setenv("OKDO_GATE_DIRS", str(scripts_dir))
+    monkeypatch.setenv("OKRON_GATE_DIRS", str(scripts_dir))
     path = write_gate(scripts_dir, "gone", "print('{}')\n")
     fast_agent()
     jobs.add({"name": "j1", "schedule": "*/1 * * * *", "gate": "gone",
@@ -141,7 +141,7 @@ def test_broken_job_leaves_run_record(okdo_home, scripts_dir, monkeypatch):
 def test_gate_dirs_are_deduplicated(okdo_home, monkeypatch):
     shared = okdo_home / "gates"
     shared.mkdir(exist_ok=True)
-    monkeypatch.setenv("OKDO_GATE_DIRS", str(shared))
+    monkeypatch.setenv("OKRON_GATE_DIRS", str(shared))
 
     keys = [path.resolve() for path in core.gate_dirs()]
     assert len(keys) == len(set(keys)), keys

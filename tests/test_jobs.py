@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from okcron import agents, core, jobs
+from okron import agents, core, jobs
 
 
 def _job(name="t", **kw):
@@ -66,7 +66,7 @@ def test_run_record_written_for_ok(okdo_home):
 
 
 def test_skip_produces_no_worker(okdo_home, scripts_dir, monkeypatch):
-    monkeypatch.setenv("OKDO_GATE_DIRS", str(scripts_dir))
+    monkeypatch.setenv("OKRON_GATE_DIRS", str(scripts_dir))
     gate = scripts_dir / "nope.py"
     gate.write_text('#!/usr/bin/env python3\nprint(\'{"decision":"skip","reason":"none"}\')\n')
     gate.chmod(0o755)

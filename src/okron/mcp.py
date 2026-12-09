@@ -1,7 +1,7 @@
-"""okcron.mcp — MCP server 定义注册表与多格式导出。
+"""okron.mcp — MCP server 定义注册表与多格式导出。
 
-okcron 只持有"怎么连"的定义（command/args/env 或 url/headers），
-凭据由 :mod:`okcron.hub` 或宿主自己持有。
+okron 只持有"怎么连"的定义（command/args/env 或 url/headers），
+凭据由 :mod:`okron.hub` 或宿主自己持有。
 """
 
 from __future__ import annotations
@@ -62,11 +62,11 @@ def load(name: str) -> dict:
     path = server_path(name)
     data, error = core.load_definition(path)
     if error:
-        raise SystemExit(f"okcron: mcp server {name!r} is invalid: {error}")
+        raise SystemExit(f"okron: mcp server {name!r} is invalid: {error}")
     if not data:
-        raise SystemExit(f"okcron: unknown mcp server {name!r} (okcron mcp list)")
+        raise SystemExit(f"okron: unknown mcp server {name!r} (okron mcp list)")
     if not isinstance(data.get("name"), str) or not NAME_RE.match(data["name"]):
-        raise SystemExit(f"okcron: mcp server {name!r} is invalid: name missing or invalid")
+        raise SystemExit(f"okron: mcp server {name!r} is invalid: name missing or invalid")
     return data
 
 
@@ -95,7 +95,7 @@ def check_transport(spec: dict) -> str:
     transport = str(spec.get("transport") or ("stdio" if spec.get("command") else "http"))
     if transport not in ("stdio", "http"):
         raise SystemExit(
-            f"okcron: mcp server {spec.get('name')!r} uses removed transport {transport!r}; "
+            f"okron: mcp server {spec.get('name')!r} uses removed transport {transport!r}; "
             "re-add it with --transport http (HTTP+SSE deprecated 2025-03-26)")
     return transport
 
@@ -103,14 +103,14 @@ def check_transport(spec: dict) -> str:
 def validate(spec: dict) -> dict:
     name = str(spec.get("name") or "")
     if not NAME_RE.match(name):
-        raise SystemExit(f"okcron: bad server name {name!r}")
+        raise SystemExit(f"okron: bad server name {name!r}")
     if "__" in name:
-        raise SystemExit("okcron: server name must not contain '__' (reserved for tool namespacing)")
+        raise SystemExit("okron: server name must not contain '__' (reserved for tool namespacing)")
     transport = check_transport(spec)
     if transport == "stdio" and not spec.get("command"):
-        raise SystemExit("okcron: stdio server needs --command")
+        raise SystemExit("okron: stdio server needs --command")
     if transport == "http" and not spec.get("url"):
-        raise SystemExit("okcron: http server needs --url")
+        raise SystemExit("okron: http server needs --url")
     env = {}
     for item in spec.get("env") or []:
         if isinstance(item, dict):
@@ -118,7 +118,7 @@ def validate(spec: dict) -> dict:
         else:
             k, _, v = str(item).partition("=")
             if not k:
-                raise SystemExit(f"okcron: bad --env {item!r} (want K=V)")
+                raise SystemExit(f"okron: bad --env {item!r} (want K=V)")
             env[k] = v
     headers = {}
     for item in spec.get("headers") or []:
@@ -127,7 +127,7 @@ def validate(spec: dict) -> dict:
         else:
             k, _, v = str(item).partition(":")
             if not k:
-                raise SystemExit(f"okcron: bad --header {item!r} (want 'Name: value')")
+                raise SystemExit(f"okron: bad --header {item!r} (want 'Name: value')")
             headers[k.strip()] = v.strip()
     return {
         "name": name, "transport": transport,
@@ -263,7 +263,7 @@ EXPORTERS = {"claude": export_claude, "generic": export_claude, "codex": export_
 
 def export(target: str, only_readonly: bool = False) -> str:
     if target not in EXPORTERS:
-        raise SystemExit(f"okcron: unknown target {target!r} (claude|generic|codex|hermes)")
+        raise SystemExit(f"okron: unknown target {target!r} (claude|generic|codex|hermes)")
     servers = [s for s in load_all(only_enabled=True) if not only_readonly or s.get("read_only", True)]
     for spec in servers:
         check_transport(spec)  # 导出产物必须是客户端真能读的配置

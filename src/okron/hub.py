@@ -1,4 +1,4 @@
-"""okcron.hub — 用一个 stdio MCP 条目聚合所有上游 server。
+"""okron.hub — 用一个 stdio MCP 条目聚合所有上游 server。
 
 对 Agent 是一个 server，对每个上游是 client。工具名以 ``server__tool``
 命名空间化；`profile=gate` 只暴露只读 server 的工具。单个上游起不来时，
@@ -23,10 +23,10 @@ from mcp.server.stdio import stdio_server
 from . import core
 from . import mcp as registry
 
-CONNECT_TIMEOUT_S = core.env_float("OKDO_HUB_CONNECT_TIMEOUT", 10.0)
-CALL_TIMEOUT_S = core.env_float("OKDO_HUB_CALL_TIMEOUT", 120.0)
-CLOSE_TIMEOUT_S = core.env_float("OKDO_HUB_CLOSE_TIMEOUT", 2.0)
-MAX_PARALLEL_CONNECTS = core.env_int("OKDO_HUB_PARALLEL", 8)
+CONNECT_TIMEOUT_S = core.env_float("OKRON_HUB_CONNECT_TIMEOUT", 10.0)
+CALL_TIMEOUT_S = core.env_float("OKRON_HUB_CALL_TIMEOUT", 120.0)
+CLOSE_TIMEOUT_S = core.env_float("OKRON_HUB_CLOSE_TIMEOUT", 2.0)
+MAX_PARALLEL_CONNECTS = core.env_int("OKRON_HUB_PARALLEL", 8)
 
 
 class _UpstreamFailed(Exception):
@@ -208,7 +208,7 @@ async def load_upstreams(profile: str = "agent") -> tuple[list[Upstream], list[A
 
 
 def build_server(upstreams: list[Upstream], profile: str = "agent") -> Server:
-    server = Server("okcron-hub")
+    server = Server("okron-hub")
     index: dict[str, tuple[Upstream, str]] = {}
     blocked: dict[str, str] = {}
     tools: list[types.Tool] = []

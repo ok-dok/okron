@@ -3,8 +3,8 @@ requires = ["hatchling>=1.24"]
 build-backend = "hatchling.build"
 
 [project]
-name = "okcron"
-version = "0.10.0"
+name = "okron"
+version = "0.11.0"
 description = "定时任务先过闸，再唤起 Agent：与宿主无关的门控编排层"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -25,15 +25,16 @@ hub = ["mcp>=1.10,<2"]
 dev = ["pytest>=8", "pytest-timeout>=2", "ruff>=0.6", "mypy>=1.10"]
 
 [project.scripts]
-okcron = "okcron.cli:main"
-# 兼容旧安装：已装的 cron 行仍调用 `okdo tick`，别名保留到用户迁移完成。
-okdo = "okcron.cli:main"
+okron = "okron.cli:main"
+# 兼容旧安装：0.10 的 `okcron` 和更早的 `okdo` 仍可用，迁移完成后再删。
+okcron = "okron.cli:main"
+okdo = "okron.cli:main"
 
 [project.urls]
-Repository = "https://codeup.aliyun.com/65f3c291694f425d2772acd1/okcron"
+Repository = "https://codeup.aliyun.com/65f3c291694f425d2772acd1/okron"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/okcron"]
+packages = ["src/okron"]
 
 [tool.ruff]
 target-version = "py311"
@@ -46,7 +47,7 @@ ignore = ["E501"]
 
 [tool.mypy]
 python_version = "3.11"
-files = ["src/okcron"]
+files = ["src/okron"]
 ignore_missing_imports = true
 check_untyped_defs = true
 warn_redundant_casts = true

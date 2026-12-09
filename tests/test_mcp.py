@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from okcron import cli, mcp
+from okron import cli, mcp
 
 
 def test_args_starting_with_dash_are_kept(okdo_home):
