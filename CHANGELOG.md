@@ -7,6 +7,7 @@
 - 产品名修正为 `okron`：发行包、import 包、主命令、默认状态目录、远端仓库与 Codeup 流水线统一为 `okron`。
 - 兼容旧名：`okcron`、`okdo` 命令别名，`OKCRON_*`、`OKDO_*` 环境变量，`~/.okcron`、`~/.okdokit` 状态目录继续可用；新安装默认 `~/.okron`。
 - 本地工作目录迁到 `~/Workspace/okron`，cron 改为 `okron tick` 写入 `~/.okron/tick.log`。
+- Codeup 仓库迁到 `okron` 路径（新仓库 id `7800413`），旧 `okcron` 仓库保留为 `okcron-legacy`；流水线 `okron-ci` 已切到新仓库并跑绿。
 - 测试增加到 148 条，新增旧前缀环境变量与状态目录回退的回归测试。
 
 ## 0.10.0 — 未发布
