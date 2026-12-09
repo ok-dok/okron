@@ -7,7 +7,9 @@
 - 产品更名为 `okcron`：发行包、import 包与命令都是 `okcron`。向后兼容保留 `okdo` 命令别名、`OKDO_*` 环境变量和 `~/.okdokit` 状态目录；新安装默认 `~/.okcron`，迁移只需 `mv ~/.okdokit ~/.okcron`。
 - `okcron status` 在末尾列出最近 5 条告警（secrets 权限、坏定义、hub 重复工具等），不用再翻 `log.jsonl`。
 - 仓库移除 v0.2 的 `prototype/`（历史保留在 git）与 `.hermes/`（改为本地忽略）。
-- 增加 ruff / mypy 配置、GitHub Actions CI 与 `Makefile`；测试 142 条。
+- 增加 ruff / mypy 配置、GitHub Actions CI 与 `Makefile`；测试 145 条。
+- 新增 `codeup-flow.yml`：Codeup 推送/MR 触发，公共北京集群，`uv` 拉 Python 3.12 后跑 ruff / mypy / pytest。
+- 修复 `--home` 被 `OKCRON_HOME` 覆盖、`OKCRON_PROTOCOL` 未生效、`status` 重复展示 active circuit 告警。
 
 ## 0.9.0 — 未发布
 
