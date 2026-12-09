@@ -1,0 +1,42 @@
+name: okcron-ci
+
+# Codeup Flow 流水线定义。控制台新建流水线时选择本文件，
+# 或在流水线 YAML 编排中直接粘贴以下内容。
+sources:
+  repo:
+    type: codeup
+    name: okcron
+    endpoint: https://codeup.aliyun.com/65f3c291694f425d2772acd1/okcron.git
+    branch: main
+    triggerEvents:
+      - push
+      - mergeRequestMerged
+      - mergeRequestOpenedOrUpdate
+    certificate:
+      type: serviceConnection
+      serviceConnection: wf1iajp8hyj6g4nm
+
+stages:
+  test:
+    name: Test
+    jobs:
+      test:
+        name: Python checks
+        runsOn:
+          group: public/cn-beijing
+          container: build-steps-public-registry.cn-beijing.cr.aliyuncs.com/build-steps/alinux3:latest
+        steps:
+          check:
+            # alinux3 自带 Python 太老；用 uv 拉 3.12 再建 venv，避免 PEP 517 构建失败。
+            step: Command
+            name: Install Python 3.12 and run checks
+            with:
+              run: |
+                curl -LsSf https://astral.sh/uv/install.sh | sh
+                export PATH="$HOME/.local/bin:$PATH"
+                uv venv --python 3.12 .venv
+                . .venv/bin/activate
+                uv pip install -e ".[dev,hub]"
+                ruff check src tests
+                mypy
+                pytest -q

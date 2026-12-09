@@ -123,6 +123,14 @@ def test_home_option_only_before_subcommand(okdo_home, tmp_path):
     assert target.exists()
 
 
+def test_home_option_wins_over_okcron_home(okdo_home, tmp_path, monkeypatch):
+    target = tmp_path / "explicit-home"
+    monkeypatch.setenv("OKCRON_HOME", str(okdo_home))
+    result = run_okdo(okdo_home, "--home", str(target), "init")
+    assert result.returncode == 0, result.stderr
+    assert target.exists(), "--home 被 OKCRON_HOME 覆盖了"
+
+
 def test_duplicate_qualified_tool_is_logged(okdo_home):
     from mcp import types
 

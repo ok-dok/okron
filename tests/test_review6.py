@@ -146,3 +146,21 @@ def test_gate_dirs_are_deduplicated(okdo_home, monkeypatch):
     keys = [path.resolve() for path in core.gate_dirs()]
     assert len(keys) == len(set(keys)), keys
     assert keys.count(shared.resolve()) == 1
+
+
+def test_status_does_not_repeat_active_circuit_alert(okdo_home):
+    import time
+
+    state = okdo_home / "state"
+    state.mkdir(exist_ok=True)
+    (state / "stuck.json").write_text(json.dumps({
+        "not_before": time.time() + 3600,
+        "consecutive_errors": 2,
+        "last_error": "boom",
+    }), encoding="utf-8")
+    core.append_log({"kind": "alert", "code": "circuit_open", "gate": "stuck",
+                     "message": "boom", "last_error": "boom"})
+
+    out = run_okdo(okdo_home, "status").stdout
+    assert "circuit open" in out
+    assert "circuit_open" not in out, "active circuit 在 status 里重复打印了告警"

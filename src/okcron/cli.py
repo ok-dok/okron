@@ -105,9 +105,16 @@ def cmd_status(args) -> int:
         print("\n⚠ circuit open (门控连续失败后已暂停):")
         for name, until, last_error in open_circuits:
             print(f"  {name:28} retry after {core.iso(until)}  {last_error[:80]}")
-    if alerts:
+    open_names = {name for name, _, _ in open_circuits}
+    # circuit_open 告警已经在上面的“circuit open”块里展示；这里只保留历史告警，
+    # 避免同一个门控在 status 输出里出现两次。
+    recent_alerts = [
+        row for row in alerts
+        if not (row.get("code") == "circuit_open" and row.get("gate") in open_names)
+    ][-5:]
+    if recent_alerts:
         print("\n最近告警（log.jsonl，最多 5 条）:")
-        for row in alerts[-5:]:
+        for row in recent_alerts:
             target = row.get("name") or row.get("gate") or row.get("server") or "-"
             detail = row.get("error") or row.get("message") or ""
             print(f"  {str(row.get('ts') or '-')[:19]}  {str(row.get('code') or '?'):32} "
@@ -406,7 +413,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("run", help="evaluate a gate and emit the scheduler protocol")
     p.add_argument("gate")
     p.add_argument("-p", "--protocol", choices=gate_mod.PROTOCOLS,
-                   default=os.environ.get("OKDO_PROTOCOL", "hermes"),
+                   default=core.env_value("OKDO_PROTOCOL", "hermes"),
                    help="hermes: wakeAgent JSON; exit: 0=run/10=skip; json: raw verdict")
     p.set_defaults(func=cmd_gate_run)
 
@@ -535,6 +542,8 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(args, "home", None):
         # 只认全局位置（子命令之前）的 --home；不再扫描任意 token，
         # 否则 `--prompt "--home"` 会把提示词当成状态目录。
+        # 同时写两个名字：home() 优先读 OKCRON_HOME，旧脚本读 OKDO_HOME。
+        os.environ["OKCRON_HOME"] = args.home
         os.environ["OKDO_HOME"] = args.home
     return args.func(args)
 

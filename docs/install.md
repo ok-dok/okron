@@ -20,8 +20,8 @@ pipx upgrade okcron
 ## uv / venv（开发或固定版本）
 
 ```bash
-git clone git@codeup.aliyun.com:65f3c291694f425d2772acd1/okdokit.git
-cd okdokit   # 仓库名暂未改；包名与命令是 okcron
+git clone git@codeup.aliyun.com:65f3c291694f425d2772acd1/okcron.git
+cd okcron
 uv venv .venv --python 3.13
 source .venv/bin/activate
 uv pip install -e ".[hub,dev]"

@@ -30,7 +30,7 @@ okcron = "okcron.cli:main"
 okdo = "okcron.cli:main"
 
 [project.urls]
-Repository = "https://codeup.aliyun.com/65f3c291694f425d2772acd1/okdokit"
+Repository = "https://codeup.aliyun.com/65f3c291694f425d2772acd1/okcron"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/okcron"]
