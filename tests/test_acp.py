@@ -13,6 +13,11 @@ import pytest
 from okron import agents, jobs
 from okron.acp import AcpProvider
 from okron.acp.runtime import choose_allow_option, policy_allows
+from okron.permissions import (
+    allowlist_match,
+    decide_permission,
+    extract_tool_facts,
+)
 
 FAKE_ACP = Path(__file__).parent / "fixtures" / "fake_acp.py"
 
@@ -67,6 +72,9 @@ def test_acp_policy_helpers():
     assert policy_allows("write", "edit", "")
     assert not policy_allows("write", "other", "unknown tool")
     assert policy_allows("bypass", "other", "unknown tool")
+    assert policy_allows("auto", "read", "")
+    assert not policy_allows("auto", "edit", "")
+    assert not policy_allows("auto", "", "read and write")
     assert not policy_allows("read", "", "read and write")
     assert policy_allows("write", "", "write file")
     assert choose_allow_option([
@@ -74,6 +82,84 @@ def test_acp_policy_helpers():
         {"optionId": "b", "kind": "allow_once"},
         {"optionId": "c", "kind": "reject_once"},
     ]) == "b"
+
+
+def test_permission_allowlist_helpers():
+    assert allowlist_match(["tool:apply_patch"], kind="edit", title="apply_patch") == "tool:apply_patch"
+    assert allowlist_match(["command:git *"], kind="execute", command="git status") == "command:git *"
+    assert allowlist_match(["kind:exec*"], kind="execute") == "kind:exec*"
+    assert allowlist_match(["*"], kind="mystery") == "*"
+    assert allowlist_match(["tool:apply_patch"], kind="edit", title="edit notes") is None
+
+    assert decide_permission("auto", "execute", "git status",
+                             allow=["command:git *"], command="git status") == (
+                                 True, "auto:command:git *")
+    assert decide_permission("auto", "edit", "edit notes",
+                             allow=["tool:apply_patch"]) == (False, None)
+    assert decide_permission("auto", "edit", "edit notes",
+                             allow=["kind:edit"]) == (True, "auto:kind:edit")
+    assert decide_permission("write", "edit", "edit notes",
+                             allow=["command:git *"]) == (False, None)
+    assert decide_permission("write", "execute", "git status",
+                             allow=["command:git *"], command="git status") == (
+                                 True, "write:command:git *")
+    assert decide_permission("write", "edit", "edit notes", allow=[]) == (True, "write")
+
+    assert extract_tool_facts({
+        "kind": "execute", "title": "Run command: git status",
+    })[3] == "git status"
+    assert extract_tool_facts({
+        "kind": "execute", "title": "git status", "rawInput": {"command": "git status"},
+    })[3] == "git status"
+
+
+def test_acp_auto_policy_allows_whitelisted_command(okdo_home):
+    spec = _register(permission_policy="auto",
+                     permission_allow=["command:git *"])
+    result = agents.spawn(spec, "permission-command")
+    assert result["status"] == "ok"
+    assert "approved" in result["stdout"]
+    assert "via auto:command:git *" in result["stdout"]
+
+
+def test_acp_auto_policy_allows_whitelisted_tool(okdo_home):
+    spec = _register(permission_policy="auto",
+                     permission_allow=["tool:apply_patch"])
+    result = agents.spawn(spec, "permission-tool")
+    assert result["status"] == "ok"
+    assert "approved" in result["stdout"]
+
+
+def test_acp_auto_policy_denies_unlisted_tool(okdo_home):
+    spec = _register(permission_policy="auto",
+                     permission_allow=["tool:apply_patch"])
+    result = agents.spawn(spec, "permission")
+    assert result["status"] == "ok"
+    assert "denied" in result["stdout"]
+
+
+def test_acp_write_policy_allowlist_restricts_writes(okdo_home):
+    spec = _register(permission_policy="write",
+                     permission_allow=["command:git *"])
+    result = agents.spawn(spec, "permission")
+    assert result["status"] == "ok"
+    assert "denied" in result["stdout"]
+
+
+def test_acp_auto_policy_denies_unknown_without_match(okdo_home):
+    spec = _register(permission_policy="auto")
+    result = agents.spawn(spec, "permission-unknown")
+    assert result["status"] == "ok"
+    assert "denied" in result["stdout"]
+
+
+def test_permission_allowlist_requires_auto_or_write(okdo_home):
+    with pytest.raises(SystemExit):
+        agents.add(_spec(permission_policy="read", permission_allow=["tool:x"]))
+    with pytest.raises(SystemExit):
+        agents.add(_spec(permission_policy="bypass", permission_allow=["tool:x"]))
+    with pytest.raises(SystemExit):
+        agents.add(_spec(permission_policy="auto", permission_allow=["kind:"]))
 
 
 def test_acp_timeout_is_reported_and_process_is_reaped(okdo_home):

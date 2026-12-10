@@ -39,7 +39,7 @@ Provider 会话、事件流、权限请求与取消，使定时任务和后续 w
 
 ### Requirement: ACP 权限请求默认只允许读操作
 
-客户端 MUST 处理 Provider 发来的 `session/request_permission`。默认策略 `read` MUST 只批准 `read`、`search`、`think`、`fetch` 类工具；`write` 策略 MUST 额外批准已知写工具；`bypass` MUST 批准任何 allow 选项。无法判断工具类型且策略不是 `bypass` 时 MUST 拒绝。
+客户端 MUST 处理 Provider 发来的 `session/request_permission`。默认策略 `read` MUST 只批准 `read`、`search`、`think`、`fetch` 类工具；`write` 策略 MUST 额外批准已知写工具；`auto` 策略 MUST 在 `read` 的基础上只额外批准 `permission_allow` 命中项（语义见下一条 Requirement）；`bypass` MUST 批准任何 allow 选项。无法判断工具类型且策略不是 `bypass` 时 MUST 拒绝。
 
 #### Scenario: 默认策略拒绝写文件
 
@@ -83,4 +83,40 @@ Provider 会话、事件流、权限请求与取消，使定时任务和后续 w
 - **WHEN** Provider 返回 `refusal`、`max_tokens` 或 `cancelled`
 - **THEN** 结果状态为 `error` 且退出码为 `1`
 - **AND** `stop_reason` 保留 Provider 的原值
+
+### Requirement: ACP 权限策略 MUST 支持自动审批与工具/命令白名单
+
+客户端 MUST 支持 `permission_policy=auto`。`auto` MUST 自动批准读类
+（`read` / `search` / `think` / `fetch`），并且只批准 `permission_allow` 白名单
+命中的其他工具/命令；白名单为空时 MUST 等同 `read`。`permission_allow` MUST
+支持 `kind:<glob>`、`tool:<glob>`、`command:<glob>` 与裸条目，命令 MUST 优先
+从 `toolCall.rawInput` 提取。`write` 配置白名单时 MUST 只批准命中的写类；
+`read` / `bypass` 与非空白名单组合 MUST 在注册或加载时被拒绝。策略 MUST 只作用于
+Provider 主动发起的 `session/request_permission`；Provider 自行批准而不发请求时
+客户端无法拦截，此时 MUST NOT 把“未收到请求”记为已批准。权限摘要 MUST
+能审计命中的规则。
+
+#### Scenario: auto 自动批准白名单命令
+
+- **WHEN** agent 配置 `permission_policy=auto` 和 `permission_allow=["command:git *"]`
+- **AND** Provider 请求 `kind=execute`、命令为 `git status` 的权限
+- **THEN** 客户端返回 allow，并在摘要中记录 `auto:command:git *`
+
+#### Scenario: auto 拒绝未列入白名单的工具
+
+- **WHEN** `permission_policy=auto`，白名单只有 `tool:apply_patch`
+- **AND** Provider 请求 `kind=edit`、标题为 `edit notes`
+- **THEN** 客户端返回拒绝，不自动放行写操作
+
+#### Scenario: write 用白名单收窄
+
+- **WHEN** `permission_policy=write` 且白名单为 `command:git *`
+- **AND** Provider 请求 `kind=edit`、命令为 `git status`
+- **THEN** 客户端拒绝该写请求
+
+#### Scenario: read/bypass 不接受白名单
+
+- **WHEN** agent 配置 `permission_policy=read` 或 `bypass`，并同时提供非空
+  `permission_allow`
+- **THEN** 注册或加载失败，并说明白名单仅适用于 `auto` / `write`
 

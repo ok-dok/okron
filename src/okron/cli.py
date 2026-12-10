@@ -169,6 +169,15 @@ def cmd_agent(args) -> int:
         base = agents_mod.load_preset(args.preset) if args.preset else {"name": args.name}
         if base is None:
             raise SystemExit(f"okron: unknown preset {args.preset!r}")
+        allow: list[str] = []
+        if args.permission_allow is not None:
+            allow.extend(args.permission_allow)
+        if args.allow_tool is not None:
+            allow.extend(f"tool:{item}" for item in args.allow_tool)
+        if args.allow_command is not None:
+            allow.extend(f"command:{item}" for item in args.allow_command)
+        allow_specified = (args.permission_allow is not None or args.allow_tool is not None
+                           or args.allow_command is not None)
         saved = agents_mod.add({
             "name": args.name or base.get("name"),
             "command": args.command or base.get("command"),
@@ -179,6 +188,7 @@ def cmd_agent(args) -> int:
                                 else base.get("permission_mode")),
             "permission_policy": (args.permission_policy if args.permission_policy is not None
                                   else base.get("permission_policy")),
+            "permission_allow": allow if allow_specified else base.get("permission_allow"),
             "env": args.env, "cwd": args.cwd, "timeout_s": args.timeout,
             "mcp_target": args.mcp_target if args.mcp_target is not None else base.get("mcp_target"),
             "description": args.description or base.get("description"),
@@ -193,6 +203,7 @@ def cmd_agent(args) -> int:
                           "prompt_mode": spec.get("prompt_mode"),
                           "permission_mode": spec.get("permission_mode"),
                           "permission_policy": spec.get("permission_policy"),
+                          "permission_allow": spec.get("permission_allow") or [],
                           "timeout_s": spec.get("timeout_s"),
                           "mcp_target": spec.get("mcp_target")}, ensure_ascii=False, indent=1))
         if args.exec:
@@ -449,7 +460,13 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--prompt-mode", choices=("argv", "stdin"))
     q.add_argument("--protocol", choices=("cli", "acp"))
     q.add_argument("--permission-mode", help="ACP session/set_mode (provider-specific)")
-    q.add_argument("--permission-policy", choices=("read", "write", "bypass"))
+    q.add_argument("--permission-policy", choices=("read", "write", "auto", "bypass"))
+    q.add_argument("--permission-allow", action="append", metavar="PATTERN",
+                   help="ACP allowlist: kind:<glob>, tool:<glob>, command:<glob>, or <glob>")
+    q.add_argument("--allow-tool", action="append", metavar="GLOB",
+                   help="shorthand for --permission-allow tool:GLOB")
+    q.add_argument("--allow-command", action="append", metavar="GLOB",
+                   help="shorthand for --permission-allow command:GLOB")
     q.add_argument("--env", action="append", default=[])
     q.add_argument("--cwd")
     q.add_argument("--timeout", type=int)

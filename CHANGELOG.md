@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.13.0 — 未发布
+
+### 新增
+
+- ACP 权限策略新增 `auto`：自动放行读类与白名单命中的工具/命令，白名单为空时等同 `read`，不会无条件放行写操作。
+- agent 新增 `permission_allow` 白名单，支持 `kind:<glob>`、`tool:<glob>`、`command:<glob>`、裸条目与 `*`；`write` 配置白名单后收窄写操作。
+- `agent add` 新增 `--permission-allow`、`--allow-tool`、`--allow-command`；`--permission-policy` 接受 `auto`。
+- 权限摘要记录命中规则（如 `[permission] execute allowed via auto:command:git *`），便于审计。
+- 新增 7 条 ACP/权限测试；测试总数 165。`docs/acp.md` 增加授权模型、白名单语法与边界说明。
+
+### 兼容性
+
+- `permission_policy` 缺省仍为 `read`；缺少 `permission_allow` 的存量 agent 等价于空列表。
+- `read` / `bypass` 与非空白名单组合会在注册/加载时拒绝；CLI agent 不读取权限策略，行为不变。
+
+### 已知边界
+
+- 权限策略只作用于 Provider 主动发起的 `session/request_permission`。实测 Hermes ACP 执行 `terminal` 工具时不发权限请求，`auto` 白名单既不会命中也无法阻断；这类 Provider 需要同时配置 `permission_mode` 或在 Provider 侧设审批。okron 不会把“未收到请求”记为已批准。
+
 ## 0.12.0 — 未发布
 
 ### 新增

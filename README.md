@@ -78,6 +78,17 @@ okron agent add hermes-acp --preset hermes-acp
 okron agent test hermes-acp
 okron agent test hermes-acp --exec --prompt "回复 OK"
 
+# 自动审批：只放行读类 + 白名单里的工具/命令
+okron agent add coding --protocol acp --command qodercli --args=--acp \
+  --permission-policy auto \
+  --allow-tool apply_patch \
+  --allow-command 'git *'
+
+# 需要写文件但不想全放开时，也可以用 write + 白名单收窄写操作
+okron agent add coding --protocol acp --command qodercli --args=--acp \
+  --permission-policy write \
+  --allow-command 'git *'
+
 # 或使用 Provider 的模式（名字由 Provider 决定；Hermes 未支持时会回退默认模式）
 okron agent add coding --protocol acp --command qodercli --args=--acp \
   --permission-mode bypassPermissions --permission-policy bypass
@@ -88,12 +99,34 @@ okron agent add coding --protocol acp --command qodercli --args=--acp \
 | 策略 | 允许 | 用途 |
 |---|---|---|
 | `read`（默认） | `read` / `search` / `think` / `fetch` | 只读巡检、摘要、监控 |
-| `write` | 读 + `edit` / `delete` / `move` / `execute` | 需要改文件的编码任务 |
+| `write` | 读 + `edit` / `delete` / `move` / `execute`；配置白名单后写类必须命中白名单 | 需要改文件、但想限定命令的编码任务 |
+| `auto` | 读 + 白名单命中的工具/命令；自动审批，不询问 | 无人值守、但只允许已知安全操作 |
 | `bypass` | 任何 allow 选项 | 明确信任 Provider 的自动化 |
+
+白名单字段是 `permission_allow`，条目规则：
+
+| 条目 | 匹配对象 | 示例 |
+|---|---|---|
+| `kind:<glob>` | `toolCall.kind` | `kind:execute` |
+| `tool:<glob>` | 工具标题/名字 | `tool:apply_patch` |
+| `command:<glob>` | 命令字段（`rawInput.command` 等） | `command:git *` |
+| 裸条目 | kind 或工具标题/名字 | `apply_patch` |
+| `*` | 全部 | 不建议 |
+
+`auto` 的白名单为空时等同于只读；`write` 配置白名单后，未命中的写操作仍会
+被拒绝。白名单支持 glob，例如 `command:git *`、`tool:*patch*`。命令字段优先
+取 Provider 的 `rawInput.command` / `argv`，缺失时回退到工具标题中的命令部分。
+需要完整前缀时用 `--permission-allow 'kind:execute'`（可重复）；`--allow-tool`
+与 `--allow-command` 只是 `tool:` / `command:` 的简写。
 
 `permission_mode` 是 Provider 的 `session/set_mode`，与客户端策略是两层：
 `bypassPermissions` 可能让 Provider 不再发权限请求，因此只在明确需要时使用。
 ACP 权限策略是**客户端策略边界，不是沙箱**；要强隔离仍需独立 UID 或容器。
+
+策略生效的前提是 Provider 主动发起 `session/request_permission`。实测 Hermes ACP
+执行 `terminal` 工具时不发权限请求（直接执行完成），此时客户端策略拦不住、也审计
+不到；需要强约束时请同时配置 Provider 侧审批（`permission_mode`），或换用会询问的
+Provider。
 
 每次 ACP 执行都会在 run record 写入 `protocol`、`session_id` 与 `stop_reason`，
 超时映射为 `status=timeout`、退出码 `124`。`tick` 使用 ephemeral ACP：每次 run

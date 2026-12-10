@@ -53,6 +53,15 @@ def _permission_policy(value: object) -> str:
         raise SystemExit(f"okron: {exc}") from exc
 
 
+def _permission_allow(value: object, policy: str) -> list[str]:
+    try:
+        allow = permissions_mod.normalize_allow(value)
+        permissions_mod.validate_allow_for_policy(policy, allow)
+    except ValueError as exc:
+        raise SystemExit(f"okron: {exc}") from exc
+    return allow
+
+
 def agent_path(name: str) -> Path:
     return core.home() / "agents" / f"{name}.json"
 
@@ -70,7 +79,8 @@ def load(name: str) -> dict:
         raise SystemExit(f"okron: agent {name!r} is invalid: command missing")
     try:
         _protocol(data.get("protocol"))
-        _permission_policy(data.get("permission_policy"))
+        policy = _permission_policy(data.get("permission_policy"))
+        _permission_allow(data.get("permission_allow"), policy)
     except SystemExit as exc:
         raise SystemExit(f"okron: agent {name!r} is invalid: {exc}") from exc
     return data
@@ -94,7 +104,8 @@ def load_all() -> list[dict]:
             continue
         try:
             _protocol(data.get("protocol"))
-            _permission_policy(data.get("permission_policy"))
+            policy = _permission_policy(data.get("permission_policy"))
+            _permission_allow(data.get("permission_allow"), policy)
         except SystemExit as exc:
             core.note_problem("agent", path.stem, str(exc).replace("okron: ", ""))
             continue
@@ -123,6 +134,7 @@ def validate(spec: dict) -> dict:
     if permission_mode is not None:
         permission_mode = str(permission_mode).strip() or None
     permission_policy = _permission_policy(spec.get("permission_policy"))
+    permission_allow = _permission_allow(spec.get("permission_allow"), permission_policy)
     env = {}
     for item in spec.get("env") or []:
         if isinstance(item, dict):
@@ -135,7 +147,7 @@ def validate(spec: dict) -> dict:
     return {
         "name": name, "command": command, "args": args, "prompt_mode": mode,
         "protocol": protocol, "permission_mode": permission_mode,
-        "permission_policy": permission_policy,
+        "permission_policy": permission_policy, "permission_allow": permission_allow,
         "env": env, "cwd": spec.get("cwd") or None,
         "timeout_s": int(spec.get("timeout_s") or 1800),
         "mcp_target": spec.get("mcp_target") or None,

@@ -10,7 +10,8 @@
     provider.stop()
 
 权限策略是**客户端策略边界**，不是沙箱。默认 ``read`` 只批准只读工具；
-``write`` 额外放行已知写工具；``bypass`` 放行全部 allow 选项。
+``auto`` 自动批准读类与白名单命中的工具/命令；``write`` 可配置白名单收窄
+写操作；``bypass`` 放行全部 allow 选项。
 """
 
 from __future__ import annotations
@@ -25,8 +26,12 @@ from ..permissions import (
     PERMISSION_POLICIES as PERMISSION_POLICIES,
     READ_KINDS as READ_KINDS,
     WRITE_KINDS as WRITE_KINDS,
+    decide_permission,
+    extract_tool_facts,
+    normalize_allow,
     normalize_policy,
     policy_allows as policy_allows,
+    validate_allow_for_policy,
 )
 
 
@@ -224,6 +229,8 @@ class AcpProvider:
         self.env = env
         try:
             self.permission_policy = normalize_policy(agent.get("permission_policy"))
+            self.permission_allow = normalize_allow(agent.get("permission_allow"))
+            validate_allow_for_policy(self.permission_policy, self.permission_allow)
         except ValueError as exc:
             raise AcpError(str(exc), "bad_agent") from exc
         self.client: AcpClient | None = None
@@ -319,17 +326,19 @@ class AcpProvider:
         tool = params.get("toolCall")
         if not isinstance(tool, dict):
             tool = {}
-        kind = str(tool.get("kind") or "").strip().lower()
-        title = str(tool.get("title") or "").strip()
-        allowed = policy_allows(self.permission_policy, kind, title)
+        kind, title, tool_name, command = extract_tool_facts(tool)
+        allowed, rule = decide_permission(
+            self.permission_policy, kind, title,
+            allow=self.permission_allow, command=command, tool=tool_name,
+        )
         options = params.get("options")
         option_id = choose_allow_option(options) if allowed else None
         if option_id is None:
             client.deny_permission(request_id)
-            turn.record_permission(kind=kind, title=title, allowed=False)
+            turn.record_permission(kind=kind, title=title, allowed=False, rule=rule)
         else:
             client.respond_permission(request_id, option_id)
-            turn.record_permission(kind=kind, title=title, allowed=True)
+            turn.record_permission(kind=kind, title=title, allowed=True, rule=rule)
 
 
 def choose_allow_option(options: Any) -> str | None:
