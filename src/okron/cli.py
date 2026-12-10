@@ -154,10 +154,10 @@ def cmd_agent(args) -> int:
         if not specs:
             print("no agents registered (okron agent add <name> --preset claude)")
             return 0
-        print(f"{'name':16} {'command + args':60} mcp")
+        print(f"{'name':16} {'protocol':8} {'command + args':56} mcp")
         for s in specs:
-            line = (s["command"] + " " + " ".join(s.get("args", [])))[:60]
-            print(f"{s['name']:16} {line:60} {s.get('mcp_target') or '-'}")
+            line = (s["command"] + " " + " ".join(s.get("args", [])))[:56]
+            print(f"{s['name']:16} {str(s.get('protocol') or 'cli'):8} {line:56} {s.get('mcp_target') or '-'}")
         return 0
     if args.agent_cmd == "show":
         print(agents_mod.as_json(agents_mod.load(args.name)))
@@ -174,6 +174,11 @@ def cmd_agent(args) -> int:
             "command": args.command or base.get("command"),
             "args": args.args if args.args is not None else base.get("args"),
             "prompt_mode": args.prompt_mode or base.get("prompt_mode"),
+            "protocol": args.protocol or base.get("protocol"),
+            "permission_mode": (args.permission_mode if args.permission_mode is not None
+                                else base.get("permission_mode")),
+            "permission_policy": (args.permission_policy if args.permission_policy is not None
+                                  else base.get("permission_policy")),
             "env": args.env, "cwd": args.cwd, "timeout_s": args.timeout,
             "mcp_target": args.mcp_target if args.mcp_target is not None else base.get("mcp_target"),
             "description": args.description or base.get("description"),
@@ -184,13 +189,17 @@ def cmd_agent(args) -> int:
         spec = agents_mod.load(args.name)
         values = {k: f"<{k}>" for k in ("prompt", "job", "run_id", "mcp_config", "gate_context")}
         argv = [spec["command"]] + [agents_mod.expand(a, values) for a in spec.get("args", [])]
-        print(json.dumps({"argv": argv, "prompt_mode": spec.get("prompt_mode"),
+        print(json.dumps({"argv": argv, "protocol": spec.get("protocol") or "cli",
+                          "prompt_mode": spec.get("prompt_mode"),
+                          "permission_mode": spec.get("permission_mode"),
+                          "permission_policy": spec.get("permission_policy"),
                           "timeout_s": spec.get("timeout_s"),
                           "mcp_target": spec.get("mcp_target")}, ensure_ascii=False, indent=1))
         if args.exec:
             res = agents_mod.spawn(spec, args.prompt or "ping")
-            print(json.dumps({k: res[k] for k in ("status", "exit", "ms", "stdout", "stderr")},
-                             ensure_ascii=False, indent=1))
+            keys = ("status", "exit", "ms", "stdout", "stderr", "protocol",
+                    "session_id", "stop_reason")
+            print(json.dumps({k: res.get(k) for k in keys}, ensure_ascii=False, indent=1))
         return 0
     raise SystemExit("okron: agent needs a subcommand")
 
@@ -438,6 +447,9 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--command")
     q.add_argument("--args", action="append")
     q.add_argument("--prompt-mode", choices=("argv", "stdin"))
+    q.add_argument("--protocol", choices=("cli", "acp"))
+    q.add_argument("--permission-mode", help="ACP session/set_mode (provider-specific)")
+    q.add_argument("--permission-policy", choices=("read", "write", "bypass"))
     q.add_argument("--env", action="append", default=[])
     q.add_argument("--cwd")
     q.add_argument("--timeout", type=int)

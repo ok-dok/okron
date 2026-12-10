@@ -19,7 +19,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import core
+from . import core, permissions as permissions_mod
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
@@ -30,9 +30,27 @@ PRESETS: dict[str, dict] = {
               "mcp_target": "codex", "description": "Codex CLI exec"},
     "hermes": {"command": "hermes", "args": ["chat", "-q", "{{prompt}}"], "prompt_mode": "argv",
                "mcp_target": "hermes", "description": "Hermes Agent one-shot"},
+    "hermes-acp": {"protocol": "acp", "command": "hermes", "args": ["acp"],
+                   "permission_policy": "read", "description": "Hermes Agent ACP"},
+    "qoder-acp": {"protocol": "acp", "command": "qodercli", "args": ["--acp"],
+                  "permission_policy": "read", "description": "Qoder CLI ACP (verify command)"},
     "echo": {"command": "/bin/cat", "args": [], "prompt_mode": "stdin",
              "mcp_target": None, "description": "测试用：把提示词原样打印"},
 }
+
+
+def _protocol(value: object) -> str:
+    protocol = str(value or "cli").strip().lower()
+    if protocol not in ("cli", "acp"):
+        raise SystemExit("okron: agent protocol must be cli or acp")
+    return protocol
+
+
+def _permission_policy(value: object) -> str:
+    try:
+        return permissions_mod.normalize_policy(value)
+    except ValueError as exc:
+        raise SystemExit(f"okron: {exc}") from exc
 
 
 def agent_path(name: str) -> Path:
@@ -50,6 +68,11 @@ def load(name: str) -> dict:
         raise SystemExit(f"okron: agent {name!r} is invalid: name missing or invalid")
     if not str(data.get("command") or "").strip():
         raise SystemExit(f"okron: agent {name!r} is invalid: command missing")
+    try:
+        _protocol(data.get("protocol"))
+        _permission_policy(data.get("permission_policy"))
+    except SystemExit as exc:
+        raise SystemExit(f"okron: agent {name!r} is invalid: {exc}") from exc
     return data
 
 
@@ -69,6 +92,12 @@ def load_all() -> list[dict]:
         if not str(data.get("command") or "").strip():
             core.note_problem("agent", path.stem, "command missing")
             continue
+        try:
+            _protocol(data.get("protocol"))
+            _permission_policy(data.get("permission_policy"))
+        except SystemExit as exc:
+            core.note_problem("agent", path.stem, str(exc).replace("okron: ", ""))
+            continue
         core.clear_problem("agent", path.stem)
         out.append(data)
     return out
@@ -81,12 +110,19 @@ def validate(spec: dict) -> dict:
     command = str(spec.get("command") or "").strip()
     if not command:
         raise SystemExit("okron: agent needs --command")
+    protocol = _protocol(spec.get("protocol"))
     args = core.normalize_args(spec.get("args"))
     mode = str(spec.get("prompt_mode") or "argv")
     if mode not in ("argv", "stdin"):
         raise SystemExit("okron: --prompt-mode must be argv or stdin")
-    if mode == "argv" and not any("{{prompt}}" in a for a in args):
+    if protocol == "cli" and mode == "argv" and not any("{{prompt}}" in a for a in args):
         raise SystemExit("okron: argv mode needs '{{prompt}}' somewhere in --args")
+    if protocol == "acp" and any("{{prompt}}" in a for a in args):
+        raise SystemExit("okron: ACP prompt is sent via session/prompt, not --args")
+    permission_mode = spec.get("permission_mode")
+    if permission_mode is not None:
+        permission_mode = str(permission_mode).strip() or None
+    permission_policy = _permission_policy(spec.get("permission_policy"))
     env = {}
     for item in spec.get("env") or []:
         if isinstance(item, dict):
@@ -98,6 +134,8 @@ def validate(spec: dict) -> dict:
             env[k] = v
     return {
         "name": name, "command": command, "args": args, "prompt_mode": mode,
+        "protocol": protocol, "permission_mode": permission_mode,
+        "permission_policy": permission_policy,
         "env": env, "cwd": spec.get("cwd") or None,
         "timeout_s": int(spec.get("timeout_s") or 1800),
         "mcp_target": spec.get("mcp_target") or None,
@@ -141,6 +179,9 @@ def spawn(agent: dict, prompt: str, values: dict[str, str] | None = None,
     core.ensure_dirs()
     values = dict(values or {})
     values.setdefault("prompt", prompt)
+    if agent.get("protocol") == "acp":
+        from . import runtime as runtime_mod
+        return runtime_mod.run_acp(agent, prompt, values=values, timeout_s=timeout_s)
     argv = [agent["command"]] + [expand(a, values) for a in agent.get("args", [])]
     stdin_data = prompt if agent.get("prompt_mode") == "stdin" else None
     env = dict(os.environ)
@@ -166,7 +207,7 @@ def spawn(agent: dict, prompt: str, values: dict[str, str] | None = None,
         )
     except OSError as exc:
         return {"status": "error", "exit": -1, "ms": 0, "stdout": "", "stderr": str(exc),
-                "argv": argv, "truncated": False}
+                "argv": argv, "truncated": False, "protocol": "cli"}
 
     try:
         out, err = proc.communicate(stdin_data, timeout=timeout)
@@ -184,12 +225,15 @@ def spawn(agent: dict, prompt: str, values: dict[str, str] | None = None,
     err_text = err or ""
     return {"status": status, "exit": rc, "ms": int((time.monotonic() - started) * 1000),
             "stdout": out_text[-8000:], "stderr": err_text[-4000:], "argv": argv,
-            "truncated": len(out_text) > 8000 or len(err_text) > 4000}
+            "truncated": len(out_text) > 8000 or len(err_text) > 4000, "protocol": "cli"}
 
 
 def summary(spec: dict) -> str:
     args = " ".join(spec.get("args", []))
-    return f"{spec['name']:16} {spec['command']} {args}"
+    protocol = spec.get("protocol") or "cli"
+    policy = spec.get("permission_policy") if protocol == "acp" else None
+    suffix = f" [{protocol}" + (f"/{policy}" if policy else "") + "]"
+    return f"{spec['name']:16} {spec['command']} {args}{suffix}"
 
 
 def load_preset(name: str) -> dict | None:

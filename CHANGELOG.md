@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.12.0 — 未发布
+
+### 新增
+
+- ACP 一等公民：新增 `protocol=acp` 的 Agent 运行时，内嵌 JSON-RPC over stdio，支持 `initialize` / `session/new` / `session/prompt` / `session/cancel` / `session/update` / `session/request_permission`。
+- `AcpProvider` / `AcpSession` / `Turn` 支持同一 session 取消后再次 prompt，为后续 webhook 的 `after_agent=replace` 留出原语。
+- ACP 权限策略 `read`（默认）/ `write` / `bypass`；`permission_mode` 透传 `session/set_mode`。
+- 新增 `hermes-acp`、`qoder-acp` preset；`agent add` 支持 `--protocol`、`--permission-mode`、`--permission-policy`。
+- run record 新增 `protocol`、`session_id`、`stop_reason`。
+- 新增 `tests/fixtures/fake_acp.py` 与 10 条 ACP 测试；测试总数 158。
+- 新增 `docs/acp.md`；README 增加 ACP/CLI 选择与权限说明。
+
+### 兼容性
+
+- `protocol` 缺省 `cli`，存量 agent/job 定义不改。
+- 原有 CLI preset、`prompt_mode`、超时与进程组回收行为保持不变。
+
 ## 0.11.0 — 未发布
 
 ### 变更

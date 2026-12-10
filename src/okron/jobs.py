@@ -213,6 +213,7 @@ def run_job(job: dict, force: bool = False, now: datetime | None = None) -> dict
     run_id = _new_run_id(job["name"], now)
     started = time.time()
     record = {"run_id": run_id, "job": job["name"], "agent": job.get("agent"),
+              "protocol": None, "session_id": None, "stop_reason": None,
               "started_at": started, "gate": None, "status": None, "exit": None,
               "ms": 0, "stdout_tail": "", "stderr_tail": "", "prompt_chars": 0, "writes": 0,
               "truncated": False}
@@ -245,6 +246,7 @@ def run_job(job: dict, force: bool = False, now: datetime | None = None) -> dict
 
     prompt = build_prompt(job, verdict or {"context": None})
     record["prompt_chars"] = len(prompt)
+    record["protocol"] = agent.get("protocol") or "cli"
 
     values = {"prompt": prompt, "job": job["name"], "run_id": run_id,
               "gate_context": gate_mod.format_context((verdict or {}).get("context"))}
@@ -260,6 +262,9 @@ def run_job(job: dict, force: bool = False, now: datetime | None = None) -> dict
     record.update(status=result["status"], exit=result["exit"], ms=result["ms"],
                   stdout_tail=result["stdout"], stderr_tail=result["stderr"],
                   truncated=bool(result.get("truncated")))
+    for key in ("protocol", "session_id", "stop_reason"):
+        if result.get(key) is not None:
+            record[key] = result[key]
     return _finish(job, record, now)
 
 
@@ -285,8 +290,10 @@ def _record_failure(job: dict, exc: BaseException, now: datetime) -> dict:
     record = {
         "run_id": _new_run_id(job["name"], now),
         "job": job["name"], "agent": job.get("agent"), "started_at": time.time(),
+        "protocol": None, "session_id": None, "stop_reason": None,
         "gate": None, "status": "error", "exit": -1, "ms": 0, "stdout_tail": "",
         "stderr_tail": f"{type(exc).__name__}: {exc}"[:4000], "prompt_chars": 0, "writes": 0,
+        "truncated": False,
     }
     job.update(last_run_at=now.timestamp(), last_slot=now.strftime("%Y-%m-%dT%H:%M"),
                last_status="error")

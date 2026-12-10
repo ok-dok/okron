@@ -13,7 +13,7 @@ system cron ──每分钟──▶ okron tick
                           │
                           ├─ 门控 ──skip──▶ 退出（0 会话 / 0 token）
                           │
-                          └─ 准入 ──▶ spawn worker（claude -p / codex exec / hermes chat -q）
+                          └─ 准入 ──▶ spawn worker（ACP / claude -p / codex exec …）
                                           └─ 复用 okron 管理的 MCP 定义
 ```
 
@@ -25,8 +25,8 @@ cron + Agent 的常见形态是"到点就起一整轮会话"：system prompt、�
 
 ## 状态
 
-- `src/`：v1 包（0.10.x），规格见 `openspec/specs/`，变更已归档。
-- 测试：`pytest`（142 条）；规格校验：`openspec validate --all --strict`。
+- `src/`：v1 包（0.13.x），规格见 `openspec/specs/`，变更已归档。
+- 测试：`pytest`（165 条）；规格校验：`openspec validate --all --strict`。
 
 ## 快速开始
 
@@ -53,14 +53,51 @@ okron job add inbox-triage \
 * * * * *  okron tick --quiet >> ~/.okron/tick.log 2>&1
 ```
 
-内置四个 harness preset，等价的原始命令如下：
+内置 harness preset，等价的原始命令如下：
 
-| preset | 实际执行 | 提示词投递 |
+| preset | 协议 | 实际执行 | 提示词投递 |
+|---|---|---|---|
+| `claude` | CLI | `claude -p "{{prompt}}"` | argv |
+| `codex` | CLI | `codex exec "{{prompt}}"` | argv |
+| `hermes` | CLI | `hermes chat -q "{{prompt}}"` | argv |
+| `hermes-acp` | ACP | `hermes acp` | `session/prompt` |
+| `qoder-acp` | ACP | `qodercli --acp` | `session/prompt` |
+| `echo` | CLI | `/bin/cat` | stdin（测试用） |
+
+### ACP 与 CLI
+
+ACP 是一等协议：它有 `sessionId`、结构化 `session/update`、`session/cancel` 和
+`session/request_permission`，适合需要会话、取消与权限控制的 Agent。CLI 保留为
+兼容协议，适合任意本地命令和没有稳定 ACP adapter 的 Agent。
+
+```bash
+# Hermes 的 ACP 模式（推荐）
+okron agent add hermes-acp --preset hermes-acp
+
+# 先只看启动参数，再真实跑一次
+okron agent test hermes-acp
+okron agent test hermes-acp --exec --prompt "回复 OK"
+
+# 或使用 Provider 的模式（名字由 Provider 决定；Hermes 未支持时会回退默认模式）
+okron agent add coding --protocol acp --command qodercli --args=--acp \
+  --permission-mode bypassPermissions --permission-policy bypass
+```
+
+权限策略：
+
+| 策略 | 允许 | 用途 |
 |---|---|---|
-| `claude` | `claude -p "{{prompt}}"` | argv |
-| `codex` | `codex exec "{{prompt}}"` | argv |
-| `hermes` | `hermes chat -q "{{prompt}}"` | argv |
-| `echo` | `/bin/cat` | stdin（测试用） |
+| `read`（默认） | `read` / `search` / `think` / `fetch` | 只读巡检、摘要、监控 |
+| `write` | 读 + `edit` / `delete` / `move` / `execute` | 需要改文件的编码任务 |
+| `bypass` | 任何 allow 选项 | 明确信任 Provider 的自动化 |
+
+`permission_mode` 是 Provider 的 `session/set_mode`，与客户端策略是两层：
+`bypassPermissions` 可能让 Provider 不再发权限请求，因此只在明确需要时使用。
+ACP 权限策略是**客户端策略边界，不是沙箱**；要强隔离仍需独立 UID 或容器。
+
+每次 ACP 执行都会在 run record 写入 `protocol`、`session_id` 与 `stop_reason`，
+超时映射为 `status=timeout`、退出码 `124`。`tick` 使用 ephemeral ACP：每次 run
+启动并回收 Provider，不引入常驻调度器。
 
 门控脚本只做一件事：把判定写到 stdout 最后一行。
 
@@ -148,6 +185,7 @@ okron call inbox list_new --args '{"limit":10}'
 ## 文档
 
 - 规格与决策：`openspec/`
+- ACP 接入与权限：`docs/acp.md`
 - 门控编写指南：`docs/gate-authoring.md`
 - 安装与目录结构：`docs/install.md`
 - 评审记录：`docs/reviews/`
