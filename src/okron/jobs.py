@@ -26,6 +26,7 @@ from . import gate as gate_mod
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 AFTER_AGENT_POLICIES = ("queue", "merge", "replace")
+WEBHOOK_SOURCES = ("okron", "github", "gitlab", "codeup")
 
 
 def job_path(name: str) -> Path:
@@ -75,13 +76,20 @@ def load_all(only_enabled: bool = False) -> list[dict]:
     return out
 
 
-def _after_agent_problem(kind: str, policy: object, agent: object) -> str | None:
+def _after_agent_problem(kind: str, policy: object, agent: object,
+                         webhook_source: object = None) -> str | None:
     if kind != "webhook":
-        return "after_agent only applies to webhook jobs" if policy is not None else None
+        if policy is not None:
+            return "after_agent only applies to webhook jobs"
+        if webhook_source is not None:
+            return "webhook_source only applies to webhook jobs"
+        return None
     if not isinstance(agent, str) or not NAME_RE.fullmatch(agent):
         return "webhook job requires an agent"
     if policy is not None and policy not in AFTER_AGENT_POLICIES:
         return "after_agent must be queue, merge or replace"
+    if webhook_source is not None and webhook_source not in WEBHOOK_SOURCES:
+        return "webhook_source must be okron, github, gitlab or codeup"
     return None
 
 
@@ -114,7 +122,7 @@ def definition_problem(job: dict) -> str | None:
         return f"unknown schedule kind {kind!r}"
     policy = job.get("after_agent")
     agent_name = job.get("agent")
-    problem = _after_agent_problem(kind, policy, agent_name)
+    problem = _after_agent_problem(kind, policy, agent_name, job.get("webhook_source"))
     if problem:
         return problem
     if kind == "webhook" and policy == "replace":
@@ -166,7 +174,8 @@ def validate(spec: dict) -> dict:
         gate_mod.resolve_gate(str(gname))
     agent = spec.get("agent")
     after_agent = spec.get("after_agent")
-    problem = _after_agent_problem(schedule["kind"], after_agent, agent)
+    webhook_source = spec.get("webhook_source")
+    problem = _after_agent_problem(schedule["kind"], after_agent, agent, webhook_source)
     if problem:
         raise SystemExit(f"okron: {problem}")
     if agent:
@@ -183,7 +192,9 @@ def validate(spec: dict) -> dict:
         "allow_write": bool(spec.get("allow_write", False)),
         "timeout_s": timeout_s,
         "notify_command": spec.get("notify_command") or None,
-        **({"after_agent": after_agent or "queue"} if schedule["kind"] == "webhook" else {}),
+        **({"after_agent": after_agent or "queue",
+            "webhook_source": webhook_source or "okron"}
+           if schedule["kind"] == "webhook" else {}),
         "created_at": spec.get("created_at") or time.time(),
         "last_run_at": spec.get("last_run_at"),
         "last_slot": spec.get("last_slot"),

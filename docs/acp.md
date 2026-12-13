@@ -34,6 +34,7 @@ okron                         ACP Provider（hermes acp / qodercli --acp …）
 ```bash
 # 内置 preset（按需挂载本机 MCP Hub 只读或完整工具面）
 okron agent add hermes-acp --preset hermes-acp --mcp-hub gate
+okron agent add opencode-acp --preset opencode-acp --mcp-hub gate
 
 # 自定义 ACP Provider
 okron agent add my-acp \
@@ -100,7 +101,7 @@ ACP 的提示词**不进入 argv**；`--args` 中出现 `{{prompt}}` 会在注�
 
 命令字段优先读取 `toolCall.rawInput.command` / `cmd` / `shellCommand` /
 `argv`；如果 Provider 没有提供，则尝试从标题中的
-`Run command: ...` 部分提取。`command:<glob>` **只匹配 `kind=execute` 的执行类请求**（区分大小写），不会因编辑类请求携带命令文本而误批；`kind:` 与 `tool:` 匹配忽略大小写，裸条目只匹配 kind 或工具名（`all` / `any` 不会被当作通配符）。
+`Run command: ...` 部分提取。`command:<glob>` **只匹配 `kind=execute` 的执行类请求**（区分大小写），不会因编辑类请求携带命令文本而误批；`kind:` 与 `tool:` 匹配忽略大小写。当 Provider 显式提供 `toolCall.name`（例如 OpenCode 发送 `name="write", title="apply_patch"`）时，`tool:<glob>` 与裸工具名只匹配工具名而不匹配标题，防止目标文件名绕过白名单；仅当 Provider 未提供 `toolCall.name` 时才回退匹配标题。
 
 白名单只对 `auto` 和 `write` 生效；`permission_policy=read` 或 `bypass` 时
 配置非空白名单会在注册/加载时被拒绝，避免产生“以为被限制了”的假象。
@@ -146,6 +147,10 @@ Provider 侧审批（`permission_mode`，例如 `default` / `acceptEdits`），�
 
 ## 真实 Provider 验收与边界
 
+- **OpenCode v2.5.1（`opencode acp`）实测通过**：
+  - 原生发起 `session/request_permission`（含 `shell`、`write`、`edit`），`--permission-policy auto` 与命令/工具白名单可直接拦截未授权命令与写文件请求；支持 `--permission-mode build|plan`；
+  - `--mcp-hub gate` 注入的只读工具通过 OpenCode 的 Code Mode `execute`（`tools.okron["<server>__<tool>"]`）可正常调用，写工具在 Hub 边界被拦截；
+  - 运行中 `session/cancel` 约 110ms 返回 `stopReason=cancelled`；跨进程重启后 `session/load` 约 780ms 恢复原 `sessionId`、历史上下文及 MCP Hub 绑定。
 - **Hermes Agent v0.23.6（`hermes acp`）实测通过**：
   - 冷启动需拉起本地网关与 `okron mcp serve`，握手耗时约 13s（客户端握手/建会话超时 `STARTUP_TIMEOUT_S` 设为 60s）；
   - `--mcp-hub gate` 注入的只读工具通过 Hermes 的 `tool_search` / `tool_call` 桥接层可正常检索和调用，写工具按预期被隐藏；

@@ -25,8 +25,8 @@ cron + Agent 的常见形态是"到点就起一整轮会话"：system prompt、�
 
 ## 状态
 
-- `src/`：v1 包（0.15.0），规格见 `openspec/specs/`，变更已归档。
-- 测试：`pytest`（213 条）；规格校验：`openspec validate --all --strict`。
+- `src/`：v1 包（0.16.0），规格见 `openspec/specs/`，变更已归档。
+- 测试：`pytest`（221 条）；规格校验：`openspec validate --all --strict`。
 
 ## 快速开始
 
@@ -61,6 +61,7 @@ okron job add inbox-triage \
 | `codex` | CLI | `codex exec "{{prompt}}"` | argv |
 | `hermes` | CLI | `hermes chat -q "{{prompt}}"` | argv |
 | `hermes-acp` | ACP | `hermes acp` | `session/prompt` |
+| `opencode-acp` | ACP | `opencode acp` | `session/prompt` |
 | `qoder-acp` | ACP | `qodercli --acp` | `session/prompt` |
 | `echo` | CLI | `/bin/cat` | stdin（测试用） |
 
@@ -71,8 +72,9 @@ ACP 是一等协议：它有 `sessionId`、结构化 `session/update`、`session
 兼容协议，适合任意本地命令和没有稳定 ACP adapter 的 Agent。
 
 ```bash
-# Hermes 的 ACP 模式（推荐；可按需挂载本机 MCP Hub 只读或完整工具面）
+# Hermes 或 OpenCode 的 ACP 模式（推荐；可按需挂载本机 MCP Hub 只读或完整工具面）
 okron agent add hermes-acp --preset hermes-acp --mcp-hub gate
+okron agent add opencode-acp --preset opencode-acp --mcp-hub gate
 
 # 先只看启动参数，再真实跑一次
 okron agent test hermes-acp
@@ -137,25 +139,28 @@ Provider。
 除定时 `tick` 外，`okron` 提供仅绑定本机回环（`127.0.0.1`）的签名 Webhook 服务，事件先落 SQLite 持久去重，再经门控与任务锁串行投递：
 
 ```bash
-# 1. 初始化本机签名密钥（$OKRON_HOME/secrets/webhook.key，0600）
+# 1. 初始化全局或任务专属签名密钥（$OKRON_HOME/secrets/webhook[-<job>].key，0600）
 okron webhook init
+okron webhook init --job pr-review
 
-# 2. 注册事件驱动任务（--after-agent 支持 queue | merge | replace，replace 需 ACP）
+# 2. 注册事件驱动任务（--webhook-source 支持 okron | github | gitlab | codeup）
 okron job add pr-review \
   --schedule webhook \
+  --webhook-source codeup \
   --after-agent replace \
   --gate pr-filter \
-  --agent hermes-acp \
+  --agent opencode-acp \
   --prompt "审查最新变更事件"
 
 # 3. 启动本机监听与调度器（默认 127.0.0.1:8787，4 workers）
 okron webhook serve --port 8787 --workers 4
 
-# 4. 查看最近投递状态（不含原始请求体）
+# 4. 查看最近投递状态与手工裁剪历史终态记录
 okron webhook events --job pr-review --limit 20
+okron webhook prune --keep 500
 ```
 
-请求契约：`POST /webhook/<job>`，JSON 对象不超 32 KiB，携带 `X-Okron-Id`、`X-Okron-Timestamp`（±300s）与 `X-Okron-Signature: sha256=<hex>`（对 `<timestamp>.<job>.<event_id>.<raw_body>` 计算 HMAC-SHA256）。首次入队返回 `202`，同 `(job, id)` 重试返回 `200`。门控可通过 `OKRON_EVENT_FILE` 读取当前批次事件并决定 `run` 或 `skip`。
+请求契约：`POST /webhook/<job>`，JSON 对象不超 32 KiB。默认 `okron` 源校验 `X-Okron-Id`、`X-Okron-Timestamp`（±300s）与 `X-Okron-Signature: sha256=<hex>`（对 `<timestamp>.<job>.<event_id>.<raw_body>` 计算 HMAC-SHA256）；`github` 源原生校验 `X-GitHub-Delivery` 与 `X-Hub-Signature-256`；`gitlab` / `codeup` 源原生校验 `X-Codeup-Token` / `X-Gitlab-Token` 与投递 ID 头，并自动透传 `X-*-Event` 事件类型。首次入队返回 `202`，同 `(job, id)` 重试返回 `200`。门控可通过 `OKRON_EVENT_FILE` 读取当前批次事件并决定 `run` 或 `skip`。
 
 门控脚本只做一件事：把判定写到 stdout 最后一行。
 

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import agents, core, jobs
 from .runtime import AcpRunner
-from .webhook_http import make_server
+from .webhook_http import TargetAuth, make_server
 from .webhook_queue import WebhookQueue
 
 
@@ -22,7 +22,11 @@ def open_queue() -> WebhookQueue:
     return WebhookQueue(core.home() / "webhook.sqlite3")
 
 
-def _key_path() -> Path:
+def _key_path(job: str | None = None) -> Path:
+    if job is not None:
+        if not jobs.NAME_RE.fullmatch(job):
+            raise ValueError(f"bad job name {job!r}")
+        return core.home() / "secrets" / f"webhook-{job}.key"
     return core.home() / "secrets" / "webhook.key"
 
 
@@ -31,6 +35,8 @@ def _read_key(path: Path) -> bytes:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError as exc:
         raise ValueError(f"missing webhook key {path}, run okron webhook init") from exc
+    except OSError as exc:
+        raise ValueError(f"cannot read webhook key {path}: {exc}") from exc
     with os.fdopen(fd, "rb") as f:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.getuid():
@@ -41,14 +47,61 @@ def _read_key(path: Path) -> bytes:
         return key
 
 
-def init_key() -> Path:
+def init_key(job: str | None = None) -> Path:
     core.ensure_dirs()
-    path = _key_path()
+    path = _key_path(job)
     with core.file_lock("webhook-init"):
         if not path.exists():
             core.write_text_atomic(path, secrets.token_hex(32) + "\n")
         _read_key(path)
     return path
+
+
+def is_service_running() -> bool:
+    lock_path = core.home() / "locks" / "webhook.serve"
+    if not lock_path.exists():
+        return False
+    try:
+        with lock_path.open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return False
+
+
+def doctor_summary() -> str:
+    secrets_dir = core.home() / "secrets"
+    key_files = []
+    if secrets_dir.is_dir():
+        for path in sorted(secrets_dir.glob("webhook*.key")):
+            if path.name == "webhook.key" or path.name.startswith("webhook-"):
+                key_files.append(path)
+    running = is_service_running()
+    db_path = core.home() / "webhook.sqlite3"
+    if not key_files and not running and not db_path.exists():
+        return "not configured"
+    bad_keys = []
+    for path in key_files:
+        try:
+            _read_key(path)
+        except ValueError:
+            bad_keys.append(path.name)
+    key_part = (
+        f"⚠ invalid key ({', '.join(bad_keys)})"
+        if bad_keys
+        else (f"{len(key_files)} key(s) ok" if key_files else "no key")
+    )
+    svc_part = "running" if running else "stopped"
+    if db_path.exists():
+        counts = open_queue().counts()
+        q_part = f"queued={counts['queued']} running={counts['running']} history={counts['terminal']}"
+    else:
+        q_part = "no queue db"
+    return f"{svc_part}, {key_part}, {q_part}"
 
 
 def _job(name: str) -> dict | None:
@@ -159,18 +212,52 @@ class Dispatcher:
             future.result()
 
 
+def _load_startup_secret(secret_file: str | None) -> bytes | None:
+    if secret_file:
+        return _read_key(Path(secret_file))
+    global_path = _key_path()
+    if os.path.lexists(global_path):
+        return _read_key(global_path)
+    per_job = sorted((core.home() / "secrets").glob("webhook-*.key"))
+    if not per_job:
+        return _read_key(global_path)
+    for path in per_job:
+        _read_key(path)
+    return None
+
+
 def serve(port: int, workers: int, secret_file: str | None = None) -> None:
     if not 0 <= port <= 65535 or not 1 <= workers <= 32:
         raise ValueError("expected --port 0..65535 and --workers 1..32")
-    secret = _read_key(Path(secret_file) if secret_file else _key_path())
     core.ensure_dirs()
+    default_secret = _load_startup_secret(secret_file)
+
+    def resolve_auth(name: str) -> TargetAuth:
+        job = _job(name)
+        if job is None:
+            return "okron", default_secret, False
+        source = str(job.get("webhook_source") or "okron")
+        enabled = job.get("enabled", True) is True
+        if secret_file:
+            return source, default_secret, enabled
+        per_job_path = _key_path(name)
+        if os.path.lexists(per_job_path):
+            try:
+                return source, _read_key(per_job_path), enabled
+            except ValueError as exc:
+                core.append_log({"kind": "alert", "code": "webhook_key_invalid",
+                                 "job": name, "error": str(exc)})
+                return source, None, False
+        return source, default_secret, enabled
+
     with (core.home() / "locks" / "webhook.serve").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ValueError("webhook service already running for this home") from exc
         queue = open_queue()
-        with make_server(("127.0.0.1", port), queue, secret, accepts) as server:
+        with make_server(("127.0.0.1", port), queue, default_secret, accepts,
+                         resolve_auth=resolve_auth) as server:
             queue.recover()
             stopping = threading.Event()
             dispatcher = Dispatcher(queue, workers, stopping)

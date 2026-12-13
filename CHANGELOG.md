@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.16.0 — 未发布
+
+### 新增（外部 Webhook 原生验签与运维管理）
+
+- **多源 Webhook 原生验签**：`job add --schedule webhook` 新增 `--webhook-source okron|github|gitlab|codeup`（默认 `okron`，严格按任务声明协议验签，禁止跨协议降级）：
+  - `github`：校验 `X-GitHub-Delivery` 与 `X-Hub-Signature-256`（对原始请求体 HMAC-SHA256），透传 `X-GitHub-Event`；
+  - `gitlab`：校验 `X-Gitlab-Token` 与 `X-Gitlab-Event-UUID`（兼容 `X-Request-Id`），透传 `X-Gitlab-Event`；
+  - `codeup`：校验 `X-Codeup-Token`（兼容 `X-Gitlab-Token`）与 `X-Codeup-Delivery`（兼容 `X-Gitlab-Event-UUID` / `X-Request-Id` / `X-EagleEye-TraceId`），透传 `X-Codeup-Event`。
+- **按任务隔离签名密钥**：`okron webhook init --job <name>` 生成 `0600` 的 `secrets/webhook-<job>.key`；服务端优先使用任务专属密钥，不存在时回退全局 `secrets/webhook.key`。
+- **SQLite 队列终态裁剪**：新增 `okron webhook prune [--keep 500] [--job <name>] [--dry-run]`，并在运行期自动按单任务上限（默认保留最近 1000 条终态记录）裁剪历史，活跃（`queued` / `running`）事件永不删除。
+- **运维体检与结构化观测**：`okron doctor` 新增 `webhook :` 行（服务运行态、密钥有效性与队列统计）；`okron status` 新增 `--json` 输出；`docs/install.md` 补充 `webhook serve` 的 `launchd` 与 `systemd` 守护模板。
+
+### 新增与加固（OpenCode ACP 一等支持与权限边界）
+
+- **新增 `opencode-acp` 预设**：默认启动 `opencode acp`、`protocol=acp`、`permission_policy=read`。
+- **显式工具名优先匹配白名单**：当 Provider 在 `toolCall` 中提供显式工具名（如 OpenCode `name="write", title="<filename>"`）时，`tool:<glob>` 与裸工具名规则仅匹配工具名，防止目标文件名（如 `apply_patch`）与白名单同名而误批其他写工具；仅在工具名缺失时回退匹配 `title`。
+- 新增 `tests/test_opencode_acp.py` 本机真实 OpenCode ACP v2.5.1 全链路测试与 `tests/test_webhook_ops.py`，测试总数 **221**；OpenSpec `add-webhook-ops-and-opencode-acp` 校验通过并归档。
+
+### 真实 Provider 验收矩阵
+
+- **OpenCode v2.5.1（`opencode acp`）实测通过**：支持原生 `session/request_permission`（`shell` 命中 `auto:command:git *` 自动放行、`rm -rf` 与伪装文件名的 `write` 自动拒绝）、`--mcp-hub gate` 通过 OpenCode Code Mode `execute` 调用只读工具并拦截写工具、运行中 `session/cancel` 约 110ms 确认取消（`stop_reason=cancelled`）、进程重启后 `session/load` 约 780ms 恢复会话历史并重绑 MCP Hub。
+- **Hermes Agent v0.23.6（`hermes acp`）复核通过**：冷启动网关 + MCP Hub `tool_search` / `tool_call` 只读调用、会话复用、`session/cancel` 与 `session/load` 均保持兼容。
+
 ## 0.15.0 — 未发布
 
 ### 修复（ACP 稳定性与权限边界）

@@ -57,6 +57,10 @@ def cmd_status(args) -> int:
     files.append(home / "log.jsonl")
     files = [path for path in files if path.exists()]
     if not files:
+        if getattr(args, "json", False):
+            print(json.dumps({"gates": {}, "open_circuits": [], "alerts": []},
+                             ensure_ascii=False, indent=1))
+            return 0
         print(f"no log yet at {home / 'log.jsonl'}")
         return 0
     agg: dict[str, dict] = {}
@@ -88,12 +92,6 @@ def cmd_status(args) -> int:
             except (TypeError, ValueError):
                 pass
             g["last"] = str(row.get("ts") or g["last"])
-    print(f"{'gate':28} {'run':>5} {'skip':>5} {'skip%':>6} {'err':>4} {'avg ms':>7}  last")
-    for name, g in sorted(agg.items()):
-        n = g["run"] + g["skip"]
-        pct = f"{100 * g['skip'] / n:.0f}%" if n else "-"
-        avg = f"{g['ms'] // n}" if n else "-"
-        print(f"{name:28} {g['run']:5} {g['skip']:5} {pct:>6} {g['error']:4} {avg:>7}  {g['last']}")
     now = time.time()
     open_circuits = []
     for path in sorted((core.home() / "state").glob("*.json")):
@@ -101,10 +99,6 @@ def cmd_status(args) -> int:
         until = float(st.get("not_before") or 0)
         if until > now and int(st.get("consecutive_errors") or 0):
             open_circuits.append((path.stem, until, st.get("last_error") or ""))
-    if open_circuits:
-        print("\n⚠ circuit open (门控连续失败后已暂停):")
-        for name, until, last_error in open_circuits:
-            print(f"  {name:28} retry after {core.iso(until)}  {last_error[:80]}")
     open_names = {name for name, _, _ in open_circuits}
     # circuit_open 告警已经在上面的“circuit open”块里展示；这里只保留历史告警，
     # 避免同一个门控在 status 输出里出现两次。
@@ -112,6 +106,33 @@ def cmd_status(args) -> int:
         row for row in alerts
         if not (row.get("code") == "circuit_open" and row.get("gate") in open_names)
     ][-5:]
+    if getattr(args, "json", False):
+        gates_out = {}
+        for name, g in sorted(agg.items()):
+            n = g["run"] + g["skip"]
+            gates_out[name] = {
+                "run": g["run"], "skip": g["skip"], "error": g["error"],
+                "skip_rate": round(g["skip"] / n, 4) if n else None,
+                "avg_ms": (g["ms"] // n) if n else None,
+                "last": g["last"],
+            }
+        circuits_out = [
+            {"gate": name, "retry_after": core.iso(until), "last_error": last_error}
+            for name, until, last_error in open_circuits
+        ]
+        print(json.dumps({"gates": gates_out, "open_circuits": circuits_out,
+                          "alerts": recent_alerts}, ensure_ascii=False, indent=1))
+        return 0
+    print(f"{'gate':28} {'run':>5} {'skip':>5} {'skip%':>6} {'err':>4} {'avg ms':>7}  last")
+    for name, g in sorted(agg.items()):
+        n = g["run"] + g["skip"]
+        pct = f"{100 * g['skip'] / n:.0f}%" if n else "-"
+        avg = f"{g['ms'] // n}" if n else "-"
+        print(f"{name:28} {g['run']:5} {g['skip']:5} {pct:>6} {g['error']:4} {avg:>7}  {g['last']}")
+    if open_circuits:
+        print("\n⚠ circuit open (门控连续失败后已暂停):")
+        for name, until, last_error in open_circuits:
+            print(f"  {name:28} retry after {core.iso(until)}  {last_error[:80]}")
     if recent_alerts:
         print("\n最近告警（log.jsonl，最多 5 条）:")
         for row in recent_alerts:
@@ -294,7 +315,7 @@ def cmd_job(args) -> int:
         try:
             saved = jobs_mod.add({
                 "name": args.name, "schedule": args.schedule, "gate": args.gate,
-                "after_agent": args.after_agent,
+                "after_agent": args.after_agent, "webhook_source": args.webhook_source,
                 "agent": args.agent, "prompt": args.prompt, "timeout_s": args.timeout,
                 "notify_command": args.notify_cmd, "allow_write": args.allow_write,
             })
@@ -362,12 +383,15 @@ def cmd_webhook(args) -> int:
 
     try:
         if args.webhook_cmd == "init":
-            print(f"webhook key: {webhook.init_key()}")
+            print(f"webhook key: {webhook.init_key(args.job)}")
         elif args.webhook_cmd == "events":
             if args.limit < 1:
                 raise ValueError("--limit must be >= 1")
             rows = webhook.open_queue().recent(args.job, args.limit)
             print(json.dumps(rows, ensure_ascii=False, indent=1))
+        elif args.webhook_cmd == "prune":
+            result = webhook.open_queue().prune(keep=args.keep, job=args.job, dry_run=args.dry_run)
+            print(json.dumps(result, ensure_ascii=False, indent=1))
         else:
             webhook.serve(args.port, args.workers, args.secret_file)
     except (OSError, ValueError, sqlite3.Error) as exc:
@@ -440,6 +464,9 @@ def cmd_doctor(args) -> int:
     else:
         print("timer   : no tick.log (not scheduled yet)")
 
+    from . import webhook as webhook_mod
+    print(f"webhook : {webhook_mod.doctor_summary()}")
+
     defects = list((core.home() / "state" / "defects").glob("*/*.json"))
     if defects:
         print(f"defects : ⚠ {len(defects)} invalid definition(s) — see *_invalid alerts in log.jsonl")
@@ -467,6 +494,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_gate_check)
 
     p = sub.add_parser("status", help="gate skip-rate table")
+    p.add_argument("--json", action="store_true", help="emit structured JSON")
     p.set_defaults(func=cmd_status)
 
     p = sub.add_parser("commit", help="set a gate watermark manually")
@@ -544,6 +572,8 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--schedule", required=True, help="'*/30 * * * *', 'every 30m' or 'webhook'")
     q.add_argument("--after-agent", choices=jobs_mod.AFTER_AGENT_POLICIES,
                    help="webhook delivery policy (default: queue, replace requires ACP)")
+    q.add_argument("--webhook-source", choices=jobs_mod.WEBHOOK_SOURCES,
+                   help="webhook signature format (default: okron)")
     q.add_argument("--gate")
     q.add_argument("--agent")
     q.add_argument("--prompt", required=True)
@@ -575,7 +605,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("webhook", help="receive signed events on loopback")
     hooks = p.add_subparsers(dest="webhook_cmd", required=True)
-    hooks.add_parser("init", help="create a private signing key if absent")
+    q = hooks.add_parser("init", help="create a private signing key if absent")
+    q.add_argument("--job", help="create a per-job key ($OKRON_HOME/secrets/webhook-<job>.key)")
     q = hooks.add_parser("serve", help="listen on 127.0.0.1 and dispatch pending events")
     q.add_argument("--port", type=int, default=8787)
     q.add_argument("--workers", type=int, default=4)
@@ -583,6 +614,10 @@ def build_parser() -> argparse.ArgumentParser:
     q = hooks.add_parser("events", help="list recent deliveries without request bodies")
     q.add_argument("--job")
     q.add_argument("--limit", type=int, default=20)
+    q = hooks.add_parser("prune", help="keep only the newest N terminal events per job")
+    q.add_argument("--keep", type=int, default=500)
+    q.add_argument("--job", help="only prune one job")
+    q.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_webhook)
 
     p = sub.add_parser("tick", help="run due jobs (call every minute from system cron)")

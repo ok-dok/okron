@@ -16,6 +16,7 @@ MAX_EVENT_BYTES = 32 * 1024
 MAX_ACTIVE_EVENTS = 1024
 MAX_BATCH_EVENTS = 16
 MAX_BATCH_BYTES = 64 * 1024
+MAX_TERMINAL_PER_JOB = 1000
 EVENT_ID = re.compile(r"[a-zA-Z0-9_-]{1,128}")
 
 
@@ -43,6 +44,7 @@ class WebhookQueue:
                     seq INTEGER PRIMARY KEY,
                     job TEXT NOT NULL,
                     id TEXT NOT NULL,
+                    event_type TEXT,
                     payload TEXT,
                     status TEXT NOT NULL,
                     run_id TEXT,
@@ -52,6 +54,9 @@ class WebhookQueue:
                 );
                 CREATE INDEX IF NOT EXISTS events_active ON events(status, job, seq);
             """)
+            cols = {row["name"] for row in db.execute("PRAGMA table_info(events)")}
+            if "event_type" not in cols:
+                db.execute("ALTER TABLE events ADD COLUMN event_type TEXT")
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -59,7 +64,8 @@ class WebhookQueue:
             db.row_factory = sqlite3.Row
             yield db
 
-    def enqueue(self, job: str, event_id: str, payload: dict) -> bool:
+    def enqueue(self, job: str, event_id: str, payload: dict, *,
+                event_type: str | None = None) -> bool:
         if not EVENT_ID.fullmatch(event_id):
             raise ValueError("invalid event id")
         if not isinstance(payload, dict):
@@ -76,8 +82,9 @@ class WebhookQueue:
                 raise QueueFull
             now = time.time()
             db.execute(
-                "INSERT INTO events(job, id, payload, status, received_at, updated_at) VALUES (?, ?, ?, 'queued', ?, ?)",
-                (job, event_id, encoded.decode("utf-8"), now, now),
+                """INSERT INTO events(job, id, event_type, payload, status, received_at, updated_at)
+                   VALUES (?, ?, ?, ?, 'queued', ?, ?)""",
+                (job, event_id, event_type or None, encoded.decode("utf-8"), now, now),
             )
         return True
 
@@ -109,14 +116,17 @@ class WebhookQueue:
             ).fetchone():
                 return []
             rows = db.execute(
-                "SELECT seq, id, payload FROM events WHERE job = ? AND status = 'queued' ORDER BY seq LIMIT ?",
+                """SELECT seq, id, event_type, payload FROM events
+                   WHERE job = ? AND status = 'queued' ORDER BY seq LIMIT ?""",
                 (job, MAX_BATCH_EVENTS if merge else 1),
             ).fetchall()
             events: list[dict] = []
             sequences = []
             bytes_used = len(b'{"events":[]}')
             for row in rows:
-                event = {"id": row["id"], "payload": json.loads(row["payload"])}
+                event: dict = {"id": row["id"], "payload": json.loads(row["payload"])}
+                if row["event_type"]:
+                    event["event"] = row["event_type"]
                 bytes_used += len(_encode(event)) + bool(events)
                 if bytes_used > MAX_BATCH_BYTES:
                     break
@@ -139,6 +149,57 @@ class WebhookQueue:
                    WHERE job = ? AND id = ? AND status = 'running'""",
                 ((status, run_id, now, job, event_id) for event_id in ids),
             )
+            if MAX_TERMINAL_PER_JOB >= 0:
+                db.execute(
+                    """DELETE FROM events
+                       WHERE job = ? AND status NOT IN ('queued', 'running')
+                         AND seq NOT IN (
+                             SELECT seq FROM events
+                             WHERE job = ? AND status NOT IN ('queued', 'running')
+                             ORDER BY seq DESC LIMIT ?
+                         )""",
+                    (job, job, MAX_TERMINAL_PER_JOB),
+                )
+
+    def prune(self, keep: int = 500, job: str | None = None, *, dry_run: bool = False) -> dict:
+        """按任务裁剪终态事件记录；queued 与 running 记录永不清理。"""
+        if keep < 0:
+            raise ValueError("keep must be >= 0")
+        kept = removed = 0
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if job is not None:
+                targets = [job]
+            else:
+                targets = [
+                    row["job"] for row in db.execute(
+                        "SELECT DISTINCT job FROM events WHERE status NOT IN ('queued', 'running') ORDER BY job"
+                    )
+                ]
+            for target in targets:
+                rows = db.execute(
+                    """SELECT seq FROM events
+                       WHERE job = ? AND status NOT IN ('queued', 'running')
+                       ORDER BY seq DESC""",
+                    (target,),
+                ).fetchall()
+                kept += len(rows[:keep])
+                stale = [row["seq"] for row in rows[keep:]]
+                removed += len(stale)
+                if stale and not dry_run:
+                    db.executemany("DELETE FROM events WHERE seq = ?", ((seq,) for seq in stale))
+        return {"job": job or "*", "kept": kept, "removed": removed, "dry_run": dry_run}
+
+    def counts(self) -> dict[str, int]:
+        with self._connect() as db:
+            out = {"queued": 0, "running": 0, "terminal": 0}
+            for row in db.execute("SELECT status, COUNT(*) AS n FROM events GROUP BY status"):
+                status = str(row["status"])
+                if status in ("queued", "running"):
+                    out[status] += int(row["n"])
+                else:
+                    out["terminal"] += int(row["n"])
+            return out
 
     def release(self, job: str, ids: list[str]) -> None:
         now = time.time()
@@ -157,10 +218,16 @@ class WebhookQueue:
             )
 
     def recent(self, job: str | None = None, limit: int = 20) -> list[dict]:
-        sql = "SELECT job, id, status, run_id, received_at, updated_at FROM events"
+        sql = "SELECT job, id, event_type, status, run_id, received_at, updated_at FROM events"
         params: tuple[str | int, ...] = (max(0, limit),)
         if job is not None:
             sql += " WHERE job = ?"
             params = (job, *params)
         with self._connect() as db:
-            return [dict(row) for row in db.execute(sql + " ORDER BY seq DESC LIMIT ?", params)]
+            rows = []
+            for row in db.execute(sql + " ORDER BY seq DESC LIMIT ?", params):
+                item = dict(row)
+                if item.get("event_type") is None:
+                    item.pop("event_type", None)
+                rows.append(item)
+            return rows

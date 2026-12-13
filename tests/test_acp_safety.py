@@ -9,6 +9,7 @@ import sys
 
 import pytest
 
+from okron import agents, cli
 from okron.acp.transport import start_process, stop_process
 from okron.permissions import decide_permission
 
@@ -36,6 +37,25 @@ def test_command_rule_only_applies_to_execute_requests(policy):
 def test_bare_rule_matches_name_without_approving_unrelated_tools(entry):
     assert decide_permission("auto", "edit", "Edit notes", allow=[entry]) == (False, None)
     assert decide_permission("auto", "edit", "Edit notes", tool=entry, allow=[entry]) == (True, f"auto:{entry}")
+
+
+@pytest.mark.parametrize("allow_entry", ["tool:apply_patch", "apply_patch"])
+def test_explicit_tool_name_prevents_filename_title_from_matching_allowlist(allow_entry):
+    # OpenCode sends toolCall.name="write" and toolCall.title="<target filename>".
+    assert decide_permission("auto", "edit", "apply_patch", tool="write", allow=[allow_entry]) == (False, None)
+    assert decide_permission("auto", "edit", "note.txt", tool="apply_patch", allow=[allow_entry]) == (
+        True, f"auto:{allow_entry}",
+    )
+    assert decide_permission("auto", "edit", "apply_patch", tool="", allow=[allow_entry]) == (
+        True, f"auto:{allow_entry}",
+    )
+
+
+def test_opencode_acp_preset_registers_cleanly(okdo_home):
+    assert cli.main(["agent", "add", "oc", "--preset", "opencode-acp", "--mcp-hub", "gate"]) == 0
+    spec = agents.load("oc")
+    assert (spec["protocol"], spec["command"], spec["args"]) == ("acp", "opencode", ["acp"])
+    assert (spec["permission_policy"], spec["mcp_hub"]) == ("read", "gate")
 
 
 @pytest.mark.parametrize("leader_exit", ["eof", "term"])

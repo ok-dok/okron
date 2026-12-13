@@ -116,6 +116,52 @@ launchctl print gui/$(id -u)/com.okron.tick | head -5   # 确认已加载
 
 `tick` 每分钟最多跑一轮，单任务单飞锁保证不会重叠执行。macOS 上如果装了 cron 但 `tick.log` 一直不更新，多半是 TCC 拦了 `/usr/sbin/cron`——给它「完全磁盘访问权限」，或改用上面的 launchd。
 
+## Webhook 常驻服务（可选）
+
+启用 `--schedule webhook` 任务时，`okron webhook serve` 仅绑定 `127.0.0.1`，由本机反向代理或隧道转发请求。可用 launchd（macOS）或 systemd（Linux）托管：
+
+### macOS（launchd）
+
+```xml
+<!-- ~/Library/LaunchAgents/com.okron.webhook.plist -->
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.okron.webhook</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/path/to/okron</string>
+    <string>webhook</string>
+    <string>serve</string>
+    <string>--port</string><string>8787</string>
+  </array>
+  <key>KeepAlive</key><true/>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>/Users/you/.okron/webhook.log</string>
+  <key>StandardErrorPath</key><string>/Users/you/.okron/webhook.err.log</string>
+</dict>
+</plist>
+```
+
+### Linux（systemd user unit）
+
+```ini
+# ~/.config/systemd/user/okron-webhook.service
+[Unit]
+Description=okron loopback webhook dispatcher
+
+[Service]
+ExecStart=/path/to/okron webhook serve --port 8787 --workers 4
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+```
+
+运行状况可通过 `okron doctor`（查看服务运行态、密钥有效性与队列积压）和 `okron webhook prune --keep 500` 维护。
+
 ## 凭据
 
 连接凭据放在 `$OKRON_HOME/secrets/<server>.json`，权限 0600（权限过宽会在 `log.jsonl` 里记一条 `secrets_permissions` 告警）。

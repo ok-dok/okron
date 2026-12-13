@@ -32,6 +32,8 @@ PRESETS: dict[str, dict] = {
                "mcp_target": "hermes", "description": "Hermes Agent one-shot"},
     "hermes-acp": {"protocol": "acp", "command": "hermes", "args": ["acp"],
                    "permission_policy": "read", "description": "Hermes Agent ACP"},
+    "opencode-acp": {"protocol": "acp", "command": "opencode", "args": ["acp"],
+                     "permission_policy": "read", "description": "OpenCode ACP"},
     "qoder-acp": {"protocol": "acp", "command": "qodercli", "args": ["--acp"],
                   "permission_policy": "read", "description": "Qoder CLI ACP (verify command)"},
     "echo": {"command": "/bin/cat", "args": [], "prompt_mode": "stdin",

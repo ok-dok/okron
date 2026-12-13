@@ -122,6 +122,7 @@ def allowlist_match(entries: list[str] | tuple[str, ...], *, kind: str = "",
     kind_text = kind.strip().lower()
     title_text = title.strip()
     tool_text = tool.strip()
+    tool_candidates = (tool_text,) if tool_text else (title_text,)
     command_text = command.strip() or title_text
 
     for entry in entries:
@@ -142,7 +143,7 @@ def allowlist_match(entries: list[str] | tuple[str, ...], *, kind: str = "",
                     return entry
             elif name == "tool":
                 if any(candidate and fnmatchcase(candidate.lower(), pattern.lower())
-                       for candidate in (title_text, tool_text)):
+                       for candidate in tool_candidates):
                     return entry
             elif kind_text == "execute" and command_text and fnmatchcase(command_text, pattern):
                 return entry
@@ -151,7 +152,7 @@ def allowlist_match(entries: list[str] | tuple[str, ...], *, kind: str = "",
         if fnmatchcase(kind_text, entry.lower()):
             return entry
         if any(candidate and fnmatchcase(candidate.lower(), entry.lower())
-               for candidate in (title_text, tool_text)):
+               for candidate in tool_candidates):
             return entry
     return None
 
