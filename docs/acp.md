@@ -32,8 +32,8 @@ okron                         ACP Provider（hermes acp / qodercli --acp …）
 ## 注册
 
 ```bash
-# 内置 preset
-okron agent add hermes-acp --preset hermes-acp
+# 内置 preset（按需挂载本机 MCP Hub 只读或完整工具面）
+okron agent add hermes-acp --preset hermes-acp --mcp-hub gate
 
 # 自定义 ACP Provider
 okron agent add my-acp \
@@ -44,6 +44,7 @@ okron agent add my-acp \
   --permission-policy auto \
   --allow-tool apply_patch \
   --allow-command 'git *' \
+  --mcp-hub agent \
   --timeout 1800
 
 okron agent test my-acp
@@ -61,6 +62,7 @@ okron agent test my-acp --exec --prompt "回复 OK"
   "permission_policy": "auto",
   "permission_allow": ["tool:apply_patch", "command:git *"],
   "permission_mode": null,
+  "mcp_hub": "agent",
   "timeout_s": 1800,
   "env": {},
   "cwd": null
@@ -68,7 +70,8 @@ okron agent test my-acp --exec --prompt "回复 OK"
 ```
 
 ACP 的提示词**不进入 argv**；`--args` 中出现 `{{prompt}}` 会在注册时被拒绝。
-启动参数仍可展开 `{{job}}` / `{{run_id}}` / `{{mcp_config}}` / `{{gate_context}}`。
+启动参数、`cwd` 与 `env` 在启动前单遍展开 `{{job}}` / `{{run_id}}` / `{{mcp_config}}` / `{{gate_context}}`，并与 run record 中的 `argv` 完全一致。
+`--mcp-hub` 默认关闭（`null`），与 CLI 的 `--mcp-target` 互斥；启用时在 `session/new` 和 `session/load` 的 `mcpServers` 中仅注入本机 stdio 启动项 `python -m okron.cli --home <OKRON_HOME> mcp serve --profile <gate|agent>`，凭据仍留在 okron 侧。
 
 ## 权限
 
@@ -97,8 +100,7 @@ ACP 的提示词**不进入 argv**；`--args` 中出现 `{{prompt}}` 会在注�
 
 命令字段优先读取 `toolCall.rawInput.command` / `cmd` / `shellCommand` /
 `argv`；如果 Provider 没有提供，则尝试从标题中的
-`Run command: ...` 部分提取。命令匹配默认区分大小写，kind/工具名匹配忽略
-大小写。
+`Run command: ...` 部分提取。`command:<glob>` **只匹配 `kind=execute` 的执行类请求**（区分大小写），不会因编辑类请求携带命令文本而误批；`kind:` 与 `tool:` 匹配忽略大小写，裸条目只匹配 kind 或工具名（`all` / `any` 不会被当作通配符）。
 
 白名单只对 `auto` 和 `write` 生效；`permission_policy=read` 或 `bypass` 时
 配置非空白名单会在注册/加载时被拒绝，避免产生“以为被限制了”的假象。
@@ -127,20 +129,27 @@ ACP 的提示词**不进入 argv**；`--args` 中出现 `{{prompt}}` 会在注�
 Provider 侧审批（`permission_mode`，例如 `default` / `acceptEdits`），或改用默认
 会询问的 Provider。okron 不猜测 Provider 行为，也不会把“未收到请求”当成“已批准”。
 
-## 结果与超时
+## 结果、超时与会话生命周期
 
 - `stopReason=end_turn` → `status=ok`，退出码 `0`；
-- `max_tokens` / `max_turn_requests` / `refusal` / `cancelled` → `status=error`；
-- prompt 超时 → `status=timeout`，退出码 `124`，并回收整个 Provider 进程组；
-- run record 写入 `protocol`、`session_id`、`stop_reason`。
+- `max_tokens` / `max_turn_requests` / `refusal` / `cancelled` → `status=error`，退出码 `1`；
+- Provider 返回缺失 `stopReason` 的对象 → `status=error`，`stop_reason=null`（不伪造 `end_turn`）；
+- Webhook `after_agent=replace` 确认取消 → `status=replaced`，退出码 `130`，`stop_reason=cancelled`，保留同一会话供新事件继续；
+- 取消未获确认或服务停止打断 → `status=interrupted`，退出码 `130`，`stop_reason=null`，立即回收进程组并丢弃会话检查点；
+- prompt 超时 → `status=timeout`，退出码 `124`，按初始进程组 PGID 升级 `SIGTERM` → `SIGKILL` 回收整棵子进程树；
+- run record 写入 `protocol`、`session_id`、`stop_reason` 与 `session_action`（`new` / `reused` / `loaded` / `fallback`）。
 
-`tick` 采用 ephemeral 模式：每个 run 启动、握手、执行、关闭，不引入常驻调度器。
-`AcpProvider` / `AcpSession` / `Turn` 已经支持在同一进程内复用 session 与
-`cancel()`；后续 `webhook serve` 的 resident 模式直接复用这些接口。
+执行模式分两种：
 
-## 当前边界
+1. **`tick` / `job run`（ephemeral）**：每次执行独立启动、握手、执行并回收 Provider，不留常驻进程。
+2. **`webhook serve`（resident）**：每个 Webhook 任务按「Agent 配置 + 工作目录 + Hub 配置」计算指纹，串行复用常驻 `AcpRunner`（`session_action=reused`），并在 `$OKRON_HOME/state/webhook/<job>.json` 记录检查点。进程重启或 Provider 异常退出后，仅当 `initialize` 返回 `agentCapabilities.loadSession=true` 时调用 `session/load` 恢复（`loaded`）；不支持或加载失败时自动回退 `session/new`（`fallback`）并写审计日志，且绝不自动重放结果未知的在途提示词。加载期间回放的历史消息不会混入新一轮输出。
 
-- `session/new` 的 `mcpServers` 固定为空，尚未接入 okron MCP hub；
-- 不做 `session/load` / 断线恢复；
-- 不把宿主文件系统能力声明给 Provider（`clientCapabilities.fs` 为 false）；
-- 测试使用 `tests/fixtures/fake_acp.py` 真实子进程，覆盖 framing、权限、取消与超时。
+## 真实 Provider 验收与边界
+
+- **Hermes Agent v0.23.6（`hermes acp`）实测通过**：
+  - 冷启动需拉起本地网关与 `okron mcp serve`，握手耗时约 13s（客户端握手/建会话超时 `STARTUP_TIMEOUT_S` 设为 60s）；
+  - `--mcp-hub gate` 注入的只读工具通过 Hermes 的 `tool_search` / `tool_call` 桥接层可正常检索和调用，写工具按预期被隐藏；
+  - 同进程会话热复用单轮开销约 155ms；运行中 `session/cancel` 约 570ms 返回 `stopReason=cancelled`；
+  - 跨进程重启后通过 `session/load` 约 2.7s 恢复原 `sessionId`、历史上下文及 MCP Hub 绑定。
+- **文件系统能力**：不向 Provider 暴露客户端文件读写或终端代理（`clientCapabilities.fs` 与 `terminal` 均为 `false`）。
+- **权限边界**：客户端策略只拦截 `session/request_permission`；对不发权限请求的内置工具（如 Hermes `terminal`）需结合 Provider 配置或系统级隔离。

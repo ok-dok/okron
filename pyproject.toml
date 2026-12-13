@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "okron"
-version = "0.13.0"
+version = "0.15.0"
 description = "定时任务先过闸，再唤起 Agent：与宿主无关的门控编排层"
 readme = "README.md"
 requires-python = ">=3.11"

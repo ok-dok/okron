@@ -59,6 +59,24 @@ def test_acp_default_permission_policy_denies_edit(okdo_home):
     assert "denied" in result["stdout"]
 
 
+def test_missing_stop_reason_is_not_success(okdo_home):
+    spec = _register()
+    job = jobs.add({"name": "empty", "agent": spec["name"], "prompt": "missing-reason",
+                    "schedule": "every 1m"})
+    record = jobs.run_job(job)
+    assert (record["status"], record["exit"], record["stop_reason"]) == ("error", 1, None)
+    assert "stopReason" in record["stderr_tail"]
+
+
+def test_provider_receives_expanded_arguments(okdo_home):
+    spec = _register(args=[str(FAKE_ACP), "{{job}}", "{{run_id}}", "{{gate_context}}", "{{mcp_config}}"])
+    result = agents.spawn(spec, "argv", values={"job": "inbox", "run_id": "r1",
+                                                "gate_context": "{{literal}}", "mcp_config": "/tmp/config"})
+    actual = json.loads(result["stdout"])
+    assert actual == ["inbox", "r1", "{{literal}}", "/tmp/config"]
+    assert actual == result["argv"][2:]
+
+
 def test_acp_write_policy_allows_edit(okdo_home):
     spec = _register(permission_policy="write")
     result = agents.spawn(spec, "permission")

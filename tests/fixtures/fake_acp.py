@@ -100,6 +100,16 @@ def handle_prompt(request_id: int, params: dict) -> None:
     try:
         if "exit" in text:
             os._exit(7)
+        if text == "ignore-cancel":
+            time.sleep(15)
+            return
+        if text == "missing-reason":
+            respond(request_id, {})
+            return
+        if text == "argv":
+            text_chunk(session_id, json.dumps(sys.argv[1:]))
+            respond(request_id, {"stopReason": "end_turn"})
+            return
         text_chunk(session_id, "hello ")
         update(session_id, {"sessionUpdate": "agent_thought_chunk",
                             "content": {"type": "text", "text": "thinking"}})
@@ -153,6 +163,9 @@ def handle(message: dict) -> None:
     params = message.get("params")
     if not isinstance(params, dict):
         params = {}
+    if trace := os.environ.get("FAKE_ACP_TRACE"):
+        with open(trace, "a", encoding="utf-8") as log:
+            print(json.dumps({"pid": os.getpid(), "method": method, "params": params}), file=log)
 
     if method == "session/cancel":
         session_id = str(params.get("sessionId") or "")
@@ -162,18 +175,25 @@ def handle(message: dict) -> None:
         return
 
     if method == "initialize":
-        respond(request_id, {"protocolVersion": 1, "agentInfo": {"name": "fake-acp", "version": "1"}})
+        respond(request_id, {"protocolVersion": 1, "agentInfo": {"name": "fake-acp", "version": "1"},
+                             "agentCapabilities": {"loadSession": bool(os.environ.get("FAKE_ACP_LOAD"))}})
     elif method == "session/new":
         with _state_lock:
             _session_seq += 1
             session_id = f"s{_session_seq}"
         _cancel[session_id] = threading.Event()
         respond(request_id, {"sessionId": session_id})
+    elif method == "session/load":
+        if os.environ.get("FAKE_ACP_LOAD") == "reject":
+            respond_error(request_id, -32000, "session not found")
+        else:
+            text_chunk(params["sessionId"], "replayed text")
+            respond(request_id, {})
     elif method == "session/set_mode":
         respond(request_id, {})
     elif method == "session/prompt":
         session_id = str(params.get("sessionId") or "")
-        _cancel.setdefault(session_id, threading.Event())
+        _cancel[session_id] = threading.Event()
         threading.Thread(target=handle_prompt, args=(request_id, params), daemon=True).start()
     elif method == "session/close":
         respond(request_id, {})

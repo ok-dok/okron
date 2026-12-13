@@ -53,6 +53,15 @@ def _permission_policy(value: object) -> str:
         raise SystemExit(f"okron: {exc}") from exc
 
 
+def _check_hub(spec: dict, protocol: str) -> None:
+    if spec.get("mcp_hub") is None:
+        return
+    if protocol != "acp" or spec["mcp_hub"] not in ("gate", "agent"):
+        raise SystemExit("okron: --mcp-hub requires ACP and a gate or agent profile")
+    if spec.get("mcp_target"):
+        raise SystemExit("okron: choose either --mcp-hub or --mcp-target")
+
+
 def _permission_allow(value: object, policy: str) -> list[str]:
     try:
         allow = permissions_mod.normalize_allow(value)
@@ -78,7 +87,7 @@ def load(name: str) -> dict:
     if not str(data.get("command") or "").strip():
         raise SystemExit(f"okron: agent {name!r} is invalid: command missing")
     try:
-        _protocol(data.get("protocol"))
+        _check_hub(data, _protocol(data.get("protocol")))
         policy = _permission_policy(data.get("permission_policy"))
         _permission_allow(data.get("permission_allow"), policy)
     except SystemExit as exc:
@@ -103,7 +112,7 @@ def load_all() -> list[dict]:
             core.note_problem("agent", path.stem, "command missing")
             continue
         try:
-            _protocol(data.get("protocol"))
+            _check_hub(data, _protocol(data.get("protocol")))
             policy = _permission_policy(data.get("permission_policy"))
             _permission_allow(data.get("permission_allow"), policy)
         except SystemExit as exc:
@@ -122,6 +131,7 @@ def validate(spec: dict) -> dict:
     if not command:
         raise SystemExit("okron: agent needs --command")
     protocol = _protocol(spec.get("protocol"))
+    _check_hub(spec, protocol)
     args = core.normalize_args(spec.get("args"))
     mode = str(spec.get("prompt_mode") or "argv")
     if mode not in ("argv", "stdin"):
@@ -151,6 +161,7 @@ def validate(spec: dict) -> dict:
         "env": env, "cwd": spec.get("cwd") or None,
         "timeout_s": int(spec.get("timeout_s") or 1800),
         "mcp_target": spec.get("mcp_target") or None,
+        "mcp_hub": spec.get("mcp_hub"),
         "enabled": bool(spec.get("enabled", True)),
         "description": spec.get("description") or "",
     }

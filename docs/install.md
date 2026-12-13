@@ -152,12 +152,13 @@ okron mcp add old --url https://example.com/mcp    # 默认 --transport http
 $OKRON_HOME/            # 默认 ~/.okron
 ├── agents/            # harness 定义
 ├── mcp/               # 上游 server 定义（不含凭据）
-├── jobs/              # 任务定义
-├── state/             # 门控状态（水位线、跳过计数）
+├── jobs/              # 任务定义（cron / interval / webhook）
+├── state/             # 门控状态（水位线、跳过计数）与 state/webhook/<job>.json 会话检查点
 ├── runs/              # 每次执行的 run record
-├── locks/             # 单飞锁
+├── locks/             # 单飞锁与 webhook.serve 实例锁
 ├── generated/         # mcp export 的产物（弃用中）
-├── secrets/           # hub 持有的凭据，0600
+├── secrets/           # hub 持有的凭据与 webhook.key，0600
 ├── gates/             # 项目自己的门控脚本
+├── webhook.sqlite3    # Webhook 事件持久队列（启用 webhook 时创建，0600）
 └── log.jsonl          # 审计日志（门控判定、运行、调用）
 ```

@@ -157,7 +157,8 @@ def cmd_agent(args) -> int:
         print(f"{'name':16} {'protocol':8} {'command + args':56} mcp")
         for s in specs:
             line = (s["command"] + " " + " ".join(s.get("args", [])))[:56]
-            print(f"{s['name']:16} {str(s.get('protocol') or 'cli'):8} {line:56} {s.get('mcp_target') or '-'}")
+            mcp = s.get("mcp_hub") or s.get("mcp_target") or "-"
+            print(f"{s['name']:16} {str(s.get('protocol') or 'cli'):8} {line:56} {mcp}")
         return 0
     if args.agent_cmd == "show":
         print(agents_mod.as_json(agents_mod.load(args.name)))
@@ -191,6 +192,7 @@ def cmd_agent(args) -> int:
             "permission_allow": allow if allow_specified else base.get("permission_allow"),
             "env": args.env, "cwd": args.cwd, "timeout_s": args.timeout,
             "mcp_target": args.mcp_target if args.mcp_target is not None else base.get("mcp_target"),
+            "mcp_hub": args.mcp_hub,
             "description": args.description or base.get("description"),
         })
         print(f"agent {saved['name']} registered → {agents_mod.agent_path(saved['name'])}")
@@ -204,6 +206,7 @@ def cmd_agent(args) -> int:
                           "permission_mode": spec.get("permission_mode"),
                           "permission_policy": spec.get("permission_policy"),
                           "permission_allow": spec.get("permission_allow") or [],
+                          "mcp_hub": spec.get("mcp_hub"),
                           "timeout_s": spec.get("timeout_s"),
                           "mcp_target": spec.get("mcp_target")}, ensure_ascii=False, indent=1))
         if args.exec:
@@ -291,6 +294,7 @@ def cmd_job(args) -> int:
         try:
             saved = jobs_mod.add({
                 "name": args.name, "schedule": args.schedule, "gate": args.gate,
+                "after_agent": args.after_agent,
                 "agent": args.agent, "prompt": args.prompt, "timeout_s": args.timeout,
                 "notify_command": args.notify_cmd, "allow_write": args.allow_write,
             })
@@ -352,6 +356,26 @@ def cmd_tick(args) -> int:
     return 0
 
 
+def cmd_webhook(args) -> int:
+    import sqlite3
+    from . import webhook
+
+    try:
+        if args.webhook_cmd == "init":
+            print(f"webhook key: {webhook.init_key()}")
+        elif args.webhook_cmd == "events":
+            if args.limit < 1:
+                raise ValueError("--limit must be >= 1")
+            rows = webhook.open_queue().recent(args.job, args.limit)
+            print(json.dumps(rows, ensure_ascii=False, indent=1))
+        else:
+            webhook.serve(args.port, args.workers, args.secret_file)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        print(f"okron: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
 def cmd_runs(args) -> int:
     if args.keep < 0:
         print("okron: --keep must be >= 0", file=sys.stderr)
@@ -387,7 +411,8 @@ def cmd_doctor(args) -> int:
     except OSError as exc:
         print(f"writable: NO — {exc}")
 
-    secret_files = sorted((core.home() / "secrets").glob("*.json"))
+    secret_files = [p for p in sorted((core.home() / "secrets").glob("*"))
+                    if p.is_file() and not p.name.startswith(".")]
     loose = []
     for path in secret_files:
         try:
@@ -471,6 +496,8 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--cwd")
     q.add_argument("--timeout", type=int)
     q.add_argument("--mcp-target", choices=("claude", "codex", "hermes", ""))
+    q.add_argument("--mcp-hub", choices=("gate", "agent"),
+                   help="attach the local okron MCP hub to ACP sessions with this profile")
     q.add_argument("--description")
     q.set_defaults(func=cmd_agent)
     for name in ("list", "show", "remove", "test"):
@@ -514,7 +541,9 @@ def build_parser() -> argparse.ArgumentParser:
     j = p.add_subparsers(dest="job_cmd", required=True)
     q = j.add_parser("add")
     q.add_argument("name")
-    q.add_argument("--schedule", required=True, help="'*/30 * * * *' or 'every 30m'")
+    q.add_argument("--schedule", required=True, help="'*/30 * * * *', 'every 30m' or 'webhook'")
+    q.add_argument("--after-agent", choices=jobs_mod.AFTER_AGENT_POLICIES,
+                   help="webhook delivery policy (default: queue, replace requires ACP)")
     q.add_argument("--gate")
     q.add_argument("--agent")
     q.add_argument("--prompt", required=True)
@@ -543,6 +572,18 @@ def build_parser() -> argparse.ArgumentParser:
                    help="allow calling a read-write server (job must also opt in)")
     p.add_argument("--timeout", type=float, help="seconds (default 20)")
     p.set_defaults(func=cmd_call)
+
+    p = sub.add_parser("webhook", help="receive signed events on loopback")
+    hooks = p.add_subparsers(dest="webhook_cmd", required=True)
+    hooks.add_parser("init", help="create a private signing key if absent")
+    q = hooks.add_parser("serve", help="listen on 127.0.0.1 and dispatch pending events")
+    q.add_argument("--port", type=int, default=8787)
+    q.add_argument("--workers", type=int, default=4)
+    q.add_argument("--secret-file", help="default: $OKRON_HOME/secrets/webhook.key")
+    q = hooks.add_parser("events", help="list recent deliveries without request bodies")
+    q.add_argument("--job")
+    q.add_argument("--limit", type=int, default=20)
+    p.set_defaults(func=cmd_webhook)
 
     p = sub.add_parser("tick", help="run due jobs (call every minute from system cron)")
     p.add_argument("--now", help="ISO time for testing")

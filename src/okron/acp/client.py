@@ -11,6 +11,8 @@ from .errors import AcpError
 from .transport import JsonRpcTransport, start_process, stop_process
 
 MessageHandler = Callable[[str, dict[str, Any], int | str | None], None]
+# 冷启动时 Provider 可能需要启动网关和 MCP 进程。提示词另计执行超时。
+STARTUP_TIMEOUT_S = 60.0
 
 
 class AcpClient:
@@ -30,6 +32,7 @@ class AcpClient:
         self._handler: MessageHandler | None = None
         self._closed = False
         self.stderr_tail = ""
+        self.can_load = False
 
     # ------------------------------------------------------------ 生命周期
 
@@ -43,7 +46,7 @@ class AcpClient:
         self.transport = JsonRpcTransport(self.proc, self._dispatch)
         return self
 
-    def initialize(self, timeout_s: float = 10.0) -> dict[str, Any]:
+    def initialize(self, timeout_s: float = STARTUP_TIMEOUT_S) -> dict[str, Any]:
         result = self._rpc().request(
             "initialize",
             {
@@ -57,10 +60,20 @@ class AcpClient:
         )
         if not isinstance(result, dict):
             raise AcpError("initialize returned a non-object result", "protocol_error")
+        capabilities = result.get("agentCapabilities")
+        self.can_load = isinstance(capabilities, dict) and capabilities.get("loadSession") is True
         return result
 
+    def load_session(self, session_id: str, cwd: str, mcp_servers: list[dict[str, Any]] | None) -> None:
+        result = self._rpc().request(
+            "session/load", {"sessionId": session_id, "cwd": cwd, "mcpServers": mcp_servers or []},
+            timeout_s=STARTUP_TIMEOUT_S,
+        )
+        if not isinstance(result, dict):
+            raise AcpError("invalid session/load response", "protocol_error")
+
     def new_session(self, cwd: str, mcp_servers: list[dict[str, Any]] | None = None,
-                    timeout_s: float = 10.0) -> str:
+                    timeout_s: float = STARTUP_TIMEOUT_S) -> str:
         result = self._rpc().request(
             "session/new",
             {"cwd": cwd, "mcpServers": list(mcp_servers or [])},

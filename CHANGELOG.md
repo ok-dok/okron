@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.15.0 — 未发布
+
+### 修复（ACP 稳定性与权限边界）
+
+- **命令白名单不再误批非执行类操作**：`command:<glob>` 仅匹配 `toolCall.kind=execute` 的请求，避免编辑类请求因携带命令文本获批。
+- **未分类工具标题严格按词边界识别读动词**：仅在无 `kind`、标题首词为读动词且不含写动词时按读类放行，修复 `update budget`（含子串 `get`）与 `read and update` 被误判为只读的问题；裸条目不再把 `all` / `any` 当作通配符。
+- **缺失结束原因不再伪造成功**：Provider 返回无 `stopReason` 的对象时记录 `status=error`、`stop_reason=null`。
+- **ACP 启动参数与环境模板完整展开**：`command`、`args`、`cwd`、`env` 在启动前按单遍占位符展开，并与 run record 的 `argv` 一致。
+- **进程组可靠回收**：`stop_process` 基于初始进程组 PGID 探测存活成员并升级 `SIGTERM` → `SIGKILL`，即使组长提前退出或派生子进程忽略 `SIGTERM` 也不会残留后台进程或阻塞管道。
+
+### 新增（Webhook 事件触发）
+
+- 新增本机回环事件服务：`okron webhook init`（生成 `0600` 签名密钥 `$OKRON_HOME/secrets/webhook.key`）、`okron webhook serve`（仅监听 `127.0.0.1`，单实例文件锁保护）、`okron webhook events`（审计最近投递状态，不暴露请求体）。
+- HMAC-SHA256 验签与持久队列：`POST /webhook/<job>` 校验 `X-Okron-Id`、`X-Okron-Timestamp`（±300s 时间窗）、`X-Okron-Signature`（签名原文 `<timestamp>.<job>.<event_id>.<raw_body>`）及 32 KiB 体积上限；SQLite 按 `(job, id)` 持久去重（首次 `202`，重投 `200`）。
+- 事件调度与策略：`job add --schedule webhook --after-agent queue|merge|replace`（默认 `queue`；`tick` 自动跳过 Webhook 任务）。支持单任务 FIFO、待处理事件合并（上限 16 条 / 64 KiB）以及运行中 ACP 轮次取消后同会话替换（`replace`）。
+- 门控与锁协同：门控通过 `OKRON_EVENT_FILE`（`0600` 临时 JSON 文件）读取当前批次事件，返回 `skip` 时不创建 Agent 会话；与手工 `okron job run` 共用单任务锁，锁占用时跳过且不阻塞其他待执行任务。服务重启后保留 `queued` 事件，将未知结果的 `running` 事件标为 `interrupted`，避免静默重放。
+
+### 新增（ACP × MCP Hub 与会话恢复）
+
+- ACP 按需接入 MCP Hub：`agent add --mcp-hub gate|agent`（默认关闭，与 `--mcp-target` 互斥），在 `session/new` 与 `session/load` 中注入本机 stdio `okron mcp serve --profile <profile>`，不暴露远程凭据。
+- 任务级常驻会话与按能力恢复：Webhook 模式下按任务及配置指纹隔离 `AcpRunner` 会话，run record 新增 `session_action`（`new` / `reused` / `loaded` / `fallback`）。仅在 Provider 声明 `agentCapabilities.loadSession=true` 时发起 `session/load`，不支持或加载被拒时回退 `session/new` 并记审计日志；未确认取消时丢弃检查点并重建进程。
+- ACP 握手与建会话超时上调至 60s（`STARTUP_TIMEOUT_S`），兼容冷启动需拉起网关与 MCP 子进程的真实 Provider。
+- `okron doctor` 扩展检查 `secrets/` 下全部密钥文件（含 `webhook.key`）的权限。
+- 新增 48 条回归与端到端测试，测试总数 **213**；OpenSpec `add-webhook-trigger` 校验通过并归档。
+
+### 兼容性
+
+- `tick` 定时任务保持无常驻进程与 ephemeral ACP 行为；`mcp_hub` 默认关闭，存量 agent / job 定义完全兼容。
+
+### 真实 Provider 验收与边界
+
+- 已使用本机 **Hermes Agent v0.23.6**（`hermes acp`）配合隔离 `HERMES_HOME` 完成联调验收：冷启动网关 + `okron mcp serve --profile gate` 握手约 12.9s，只读工具经 Hermes `tool_search` / `tool_call` 桥接调用成功且写工具被隐藏；同会话热复用约 155ms；运行中 `session/cancel` 约 570ms 确认取消（`stop_reason=cancelled`）；跨进程重启后 `session/load` 约 2.7s 恢复同一 `session_id` 与历史上下文并继续调用 MCP Hub。
+- 延续已知边界：客户端权限策略仅作用于 Provider 主动发起的 `session/request_permission`；Hermes ACP 执行内置 `terminal` 工具时不发起客户端权限请求，强隔离仍需结合 Provider 侧审批配置或操作系统隔离。
+
 ## 0.13.0 — 未发布
 
 ### 新增

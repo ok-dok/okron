@@ -363,6 +363,14 @@ def acquire_lock(name: str, stale_s: float = 7200) -> Path | None:
     return path
 
 
+def is_locked(name: str, stale_s: float = 7200) -> bool:
+    path = home() / "locks" / f"{name}.lock"
+    try:
+        return time.time() - path.stat().st_mtime <= stale_s
+    except OSError:
+        return False
+
+
 def release_lock(path: Path | None) -> None:
     if path:
         path.unlink(missing_ok=True)
@@ -443,6 +451,8 @@ def parse_schedule(text: str) -> dict:
 def job_is_due(job: dict, now: datetime | None = None) -> bool:
     now = now or datetime.now()
     sched = job.get("schedule") or {}
+    if sched.get("kind") == "webhook":
+        return False
     if sched.get("kind") == "interval":
         last = float(job.get("last_run_at") or 0)
         return (now.timestamp() - last) >= max(1, int(sched.get("seconds") or 60))

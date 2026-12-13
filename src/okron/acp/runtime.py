@@ -42,9 +42,8 @@ class Turn:
     文本缓存供 run record 使用，不在这里做日志输出。
     """
 
-    def __init__(self, session: "AcpSession", future: Future[Any]) -> None:
+    def __init__(self, session: "AcpSession", future: Future[Any] | None = None) -> None:
         self.session = session
-        self._future = future
         self._lock = threading.Lock()
         self._done = threading.Event()
         self._message: list[str] = []
@@ -56,7 +55,8 @@ class Turn:
         self.stop_reason: str | None = None
         self.error: BaseException | None = None
         self.cancel_requested = False
-        future.add_done_callback(self._finish)
+        if future is not None:
+            future.add_done_callback(self._finish)
 
     @property
     def completed(self) -> bool:
@@ -79,7 +79,12 @@ class Turn:
             if isinstance(self.error, AcpError):
                 raise self.error
             raise AcpError(str(self.error), "turn_failed")
-        return self.stop_reason or "end_turn"
+        if not self.stop_reason:
+            raise AcpError("ACP prompt returned no stopReason", "protocol_error")
+        return self.stop_reason
+
+    def wait_done(self, timeout_s: float) -> bool:
+        return self._done.wait(timeout_s)
 
     def cancel(self) -> None:
         if self.completed:
@@ -175,11 +180,9 @@ class Turn:
     def _finish(self, future: Future[Any]) -> None:
         try:
             result = future.result()
-            if isinstance(result, dict):
-                reason = result.get("stopReason")
-                self.stop_reason = reason if isinstance(reason, str) and reason else "end_turn"
-            else:
-                self.stop_reason = "end_turn"
+            reason = result.get("stopReason") if isinstance(result, dict) else None
+            if isinstance(reason, str) and reason:
+                self.stop_reason = reason
         except BaseException as exc:  # Future 的异常在 wait 中重放
             self.error = exc
         finally:
@@ -201,10 +204,11 @@ class AcpSession:
         client = self.provider.client
         if client is None:
             raise AcpError("ACP provider is not started", "not_started")
-        future = client.prompt_async(self.session_id, text)
-        turn = Turn(self, future)
+        # 在写入管道之前安装路由，避免快速 Provider 的首条通知落到上个 turn。
+        turn = Turn(self)
         self._turn = turn
         self.provider.register_turn(turn)
+        client.prompt_async(self.session_id, text).add_done_callback(turn._finish)
         return turn
 
     def cancel(self) -> None:
@@ -255,10 +259,18 @@ class AcpProvider:
         return self
 
     def open_session(self, cwd: str | None = None,
-                     mcp_servers: list[dict[str, Any]] | None = None) -> AcpSession:
+                     mcp_servers: list[dict[str, Any]] | None = None,
+                     *, load_id: str | None = None) -> AcpSession:
         if self.client is None:
             raise AcpError("ACP provider is not started", "not_started")
-        session_id = self.client.new_session(cwd or self.cwd or "", mcp_servers)
+        directory = cwd or self.cwd or ""
+        if load_id:
+            if not self.client.can_load:
+                raise AcpError("Provider does not support session/load", "unsupported")
+            self.client.load_session(load_id, directory, mcp_servers)
+            session_id = load_id
+        else:
+            session_id = self.client.new_session(directory, mcp_servers)
         mode = self.agent.get("permission_mode")
         if isinstance(mode, str) and mode:
             try:
@@ -315,11 +327,7 @@ class AcpProvider:
             return
         session_id = params.get("sessionId")
         turn = self._turns.get(session_id) if isinstance(session_id, str) else None
-        if turn is None:
-            active = [t for t in self._turns.values() if not t.completed]
-            if len(active) == 1:
-                turn = active[0]
-        if turn is None:
+        if turn is None or turn.completed or turn.cancel_requested:
             client.deny_permission(request_id)
             return
 
@@ -334,7 +342,12 @@ class AcpProvider:
         options = params.get("options")
         option_id = choose_allow_option(options) if allowed else None
         if option_id is None:
-            client.deny_permission(request_id)
+            reject = next((item.get("optionId") for item in options or []
+                           if isinstance(item, dict) and item.get("kind") == "reject_once"), None)
+            if reject:
+                client.respond_permission(request_id, str(reject))
+            else:
+                client.deny_permission(request_id)
             turn.record_permission(kind=kind, title=title, allowed=False, rule=rule)
         else:
             client.respond_permission(request_id, option_id)

@@ -12,7 +12,7 @@
 
 - ``kind:<glob>``：匹配 ACP ``toolCall.kind``，例如 ``kind:execute``。
 - ``tool:<glob>``：匹配工具标题/名字，例如 ``tool:apply_patch``。
-- ``command:<glob>``：匹配命令字段，例如 ``command:git status``。
+- ``command:<glob>``：匹配 ``execute`` 类请求的命令字段，例如 ``command:git status``。
 - 裸条目：匹配 kind 或工具标题/名字；``*`` 表示全部。
 """
 
@@ -28,8 +28,9 @@ WRITE_KINDS = frozenset({"edit", "delete", "move", "execute", "switch_mode"})
 PERMISSION_POLICIES = ("read", "write", "auto", "bypass")
 ALLOW_PREFIXES = ("kind", "tool", "command")
 
-_READ_WORDS = ("read", "search", "list", "get", "view", "find", "fetch", "lookup", "grep")
-_WRITE_WORDS = ("write", "edit", "delete", "remove", "move", "rename", "create", "execute", "run", "shell")
+_READ_WORDS = frozenset({"read", "search", "list", "get", "view", "find", "fetch", "lookup", "grep"})
+_WRITE_WORDS = frozenset({"write", "edit", "delete", "remove", "move", "rename", "create", "update",
+                          "set", "patch", "execute", "run", "shell"})
 
 
 def normalize_policy(value: object) -> str:
@@ -87,8 +88,9 @@ def decide_permission(policy: str, kind: str, title: str = "", *,
 
     if kind_norm in READ_KINDS:
         return True, "read"
-    if (not kind_norm and any(word in title_text.lower() for word in _READ_WORDS)
-            and not any(word in title_text.lower() for word in _WRITE_WORDS)):
+    title_words = re.findall(r"[^\W_]+", title_text.lower()) if not kind_norm else []
+    title_has_write = not _WRITE_WORDS.isdisjoint(title_words)
+    if title_words and title_words[0] in _READ_WORDS and not title_has_write:
         return True, "read:title"
 
     if policy == "read":
@@ -96,9 +98,8 @@ def decide_permission(policy: str, kind: str, title: str = "", *,
 
     if policy == "write" and not entries and kind_norm in WRITE_KINDS:
         return True, "write"
-    if policy == "write" and not entries and not kind_norm:
-        if any(word in title_text.lower() for word in _WRITE_WORDS):
-            return True, "write:title"
+    if policy == "write" and not entries and title_has_write:
+        return True, "write:title"
 
     matched = allowlist_match(entries, kind=kind_norm, title=title_text,
                               tool=tool, command=command)
@@ -121,13 +122,13 @@ def allowlist_match(entries: list[str] | tuple[str, ...], *, kind: str = "",
     kind_text = kind.strip().lower()
     title_text = title.strip()
     tool_text = tool.strip()
-    command_text = command.strip()
+    command_text = command.strip() or title_text
 
     for entry in entries:
         entry = entry.strip()
         if not entry:
             continue
-        if entry == "*" or entry.lower() in ("all", "any"):
+        if entry == "*":
             return entry
 
         prefix, sep, pattern = entry.partition(":")
@@ -143,8 +144,7 @@ def allowlist_match(entries: list[str] | tuple[str, ...], *, kind: str = "",
                 if any(candidate and fnmatchcase(candidate.lower(), pattern.lower())
                        for candidate in (title_text, tool_text)):
                     return entry
-            elif any(candidate and fnmatchcase(candidate, pattern)
-                     for candidate in ([command_text] if command_text else [title_text])):
+            elif kind_text == "execute" and command_text and fnmatchcase(command_text, pattern):
                 return entry
             continue
 

@@ -38,6 +38,9 @@
 | `GATE_NOW` | 当前 epoch |
 | `GATE_LAST_ADMIT_TS` | 上次准入时间，**已扣除重叠窗口**（默认 300 秒） |
 | `GATE_LAST_ADMIT` | 同上，ISO 格式 |
+| `OKRON_JOB` | 当前触发门控的任务名（单独 `okron run` 时为空） |
+| `OKRON_RUN_ID` | 本次运行 ID，供 `okron call` 审计关联 |
+| `OKRON_EVENT_FILE` | Webhook 触发时的 `0600` 临时 JSON 文件路径，内容为本次领取的 `[{"id": "...", "payload": {...}}]` 数组 |
 
 ## 三种协议
 

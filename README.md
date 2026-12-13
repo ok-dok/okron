@@ -25,8 +25,8 @@ cron + Agent 的常见形态是"到点就起一整轮会话"：system prompt、�
 
 ## 状态
 
-- `src/`：v1 包（0.13.x），规格见 `openspec/specs/`，变更已归档。
-- 测试：`pytest`（165 条）；规格校验：`openspec validate --all --strict`。
+- `src/`：v1 包（0.15.0），规格见 `openspec/specs/`，变更已归档。
+- 测试：`pytest`（213 条）；规格校验：`openspec validate --all --strict`。
 
 ## 快速开始
 
@@ -71,8 +71,8 @@ ACP 是一等协议：它有 `sessionId`、结构化 `session/update`、`session
 兼容协议，适合任意本地命令和没有稳定 ACP adapter 的 Agent。
 
 ```bash
-# Hermes 的 ACP 模式（推荐）
-okron agent add hermes-acp --preset hermes-acp
+# Hermes 的 ACP 模式（推荐；可按需挂载本机 MCP Hub 只读或完整工具面）
+okron agent add hermes-acp --preset hermes-acp --mcp-hub gate
 
 # 先只看启动参数，再真实跑一次
 okron agent test hermes-acp
@@ -128,9 +128,34 @@ ACP 权限策略是**客户端策略边界，不是沙箱**；要强隔离仍需
 不到；需要强约束时请同时配置 Provider 侧审批（`permission_mode`），或换用会询问的
 Provider。
 
-每次 ACP 执行都会在 run record 写入 `protocol`、`session_id` 与 `stop_reason`，
-超时映射为 `status=timeout`、退出码 `124`。`tick` 使用 ephemeral ACP：每次 run
-启动并回收 Provider，不引入常驻调度器。
+每次 ACP 执行都会在 run record 写入 `protocol`、`session_id`、`stop_reason` 与 `session_action`，
+超时映射为 `status=timeout`、退出码 `124` 并回收整棵子进程树。`tick` 使用 ephemeral ACP：每次 run
+启动并回收 Provider，不引入常驻调度器；`webhook serve` 则按任务复用常驻会话并在重启后按 `loadSession` 能力恢复。
+
+## Webhook 事件触发
+
+除定时 `tick` 外，`okron` 提供仅绑定本机回环（`127.0.0.1`）的签名 Webhook 服务，事件先落 SQLite 持久去重，再经门控与任务锁串行投递：
+
+```bash
+# 1. 初始化本机签名密钥（$OKRON_HOME/secrets/webhook.key，0600）
+okron webhook init
+
+# 2. 注册事件驱动任务（--after-agent 支持 queue | merge | replace，replace 需 ACP）
+okron job add pr-review \
+  --schedule webhook \
+  --after-agent replace \
+  --gate pr-filter \
+  --agent hermes-acp \
+  --prompt "审查最新变更事件"
+
+# 3. 启动本机监听与调度器（默认 127.0.0.1:8787，4 workers）
+okron webhook serve --port 8787 --workers 4
+
+# 4. 查看最近投递状态（不含原始请求体）
+okron webhook events --job pr-review --limit 20
+```
+
+请求契约：`POST /webhook/<job>`，JSON 对象不超 32 KiB，携带 `X-Okron-Id`、`X-Okron-Timestamp`（±300s）与 `X-Okron-Signature: sha256=<hex>`（对 `<timestamp>.<job>.<event_id>.<raw_body>` 计算 HMAC-SHA256）。首次入队返回 `202`，同 `(job, id)` 重试返回 `200`。门控可通过 `OKRON_EVENT_FILE` 读取当前批次事件并决定 `run` 或 `skip`。
 
 门控脚本只做一件事：把判定写到 stdout 最后一行。
 

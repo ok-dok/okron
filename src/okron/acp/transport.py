@@ -16,6 +16,7 @@ import os
 import signal
 import subprocess
 import threading
+import time
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -257,6 +258,26 @@ def start_process(argv: list[str], cwd: str | None = None,
         raise AcpError(f"failed to start ACP provider: {exc}", "spawn_failed") from exc
 
 
+def _signal_group(group_id: int, sig: int) -> bool:
+    try:
+        os.killpg(group_id, sig)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _wait_for_group(proc: subprocess.Popen[bytes], grace_s: float) -> bool:
+    deadline = time.monotonic() + grace_s
+    while True:
+        proc.poll()  # 回收已退出的组长，再检查是否还有存活成员。
+        if not _signal_group(proc.pid, 0):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.05, remaining))
+
+
 def stop_process(proc: subprocess.Popen[bytes], grace_s: float = 2.0) -> None:
     """关闭 stdin → 等 grace → SIGTERM 进程组 → 再等 → SIGKILL。"""
     stdin = proc.stdin
@@ -265,30 +286,11 @@ def stop_process(proc: subprocess.Popen[bytes], grace_s: float = 2.0) -> None:
             stdin.close()
         except (OSError, ValueError):
             pass
-    try:
-        proc.wait(timeout=grace_s)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-    except OSError:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-    try:
-        proc.wait(timeout=grace_s)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-    except OSError:
-        try:
-            proc.kill()
-        except OSError:
-            pass
+    # start_new_session 让初始 PID 同时成为 PGID，组长退出后仍可用它回收子进程。
+    if not _wait_for_group(proc, grace_s):
+        _signal_group(proc.pid, signal.SIGTERM)
+        if not _wait_for_group(proc, grace_s):
+            _signal_group(proc.pid, signal.SIGKILL)
     try:
         proc.wait(timeout=grace_s)
     except subprocess.TimeoutExpired:
