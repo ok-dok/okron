@@ -32,6 +32,8 @@ stages:
             name: Install Python 3.12 and run checks
             with:
               run: |
+                # 任一条检查失败就中断：否则 step 成败只看最后一条 pytest。
+                set -euo pipefail
                 curl -LsSf https://astral.sh/uv/install.sh | sh
                 export PATH="$HOME/.local/bin:$PATH"
                 uv venv --python 3.12 .venv
