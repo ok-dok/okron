@@ -15,6 +15,7 @@
 ### 新增与加固（OpenCode ACP 一等支持与权限边界）
 
 - **新增 `opencode-acp` 预设**：默认启动 `opencode acp`、`protocol=acp`、`permission_policy=read`。
+- **移除 `okdo` 命令脚本别名**：保留 `okron` 与 `okcron` 可执行入口以及 `OKDO_*` / `~/.okdokit` 兼容读取，避免全局安装时与本机同名原生 `okdo` 二进制冲突。
 - **显式工具名优先匹配白名单**：当 Provider 在 `toolCall` 中提供显式工具名（如 OpenCode `name="write", title="<filename>"`）时，`tool:<glob>` 与裸工具名规则仅匹配工具名，防止目标文件名（如 `apply_patch`）与白名单同名而误批其他写工具；仅在工具名缺失时回退匹配 `title`。
 - 新增 `tests/test_opencode_acp.py` 本机真实 OpenCode ACP v2.5.1 全链路测试与 `tests/test_webhook_ops.py`，测试总数 **221**；OpenSpec `add-webhook-ops-and-opencode-acp` 校验通过并归档。
 

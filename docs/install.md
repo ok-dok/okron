@@ -2,7 +2,7 @@
 
 三种方式，按使用场景选。核心要求只有一条：**`okron` 在 PATH 上，且能 import 到 `okron`**。
 
-> 从 `0.10` 的 `okcron` 或更早的 `okdokit` 升级：`okcron` / `okdo` 命令、`OKCRON_*` / `OKDO_*` 环境变量、`~/.okcron` / `~/.okdokit` 目录都还能用；新安装用 `okron`、`OKRON_*`、`~/.okron`。迁移 0.10 状态目录只需 `mv ~/.okcron ~/.okron`，cron 里的 `okcron tick` 改成 `okron tick`。
+> 从 `0.10` 的 `okcron` 或更早的 `okdokit` 升级：`okcron` 命令、`OKCRON_*` / `OKDO_*` 环境变量、`~/.okcron` / `~/.okdokit` 目录都还能用（`okdo` 命令入口已移除，避免覆盖本机同名工具）；新安装用 `okron`、`OKRON_*`、`~/.okron`。迁移 0.10 状态目录只需 `mv ~/.okcron ~/.okron`，cron 里的 `okcron tick` 改成 `okron tick`。
 
 ## pipx（推荐，单机日常）
 

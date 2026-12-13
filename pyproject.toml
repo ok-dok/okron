@@ -26,9 +26,8 @@ dev = ["pytest>=8", "pytest-timeout>=2", "ruff>=0.6", "mypy>=1.10"]
 
 [project.scripts]
 okron = "okron.cli:main"
-# 兼容旧安装：0.10 的 `okcron` 和更早的 `okdo` 仍可用，迁移完成后再删。
+# 兼容 0.10 的 `okcron` 命令别名；移除 `okdo` 可执行入口以避免覆盖同名原生工具。
 okcron = "okron.cli:main"
-okdo = "okron.cli:main"
 
 [project.urls]
 Repository = "https://codeup.aliyun.com/65f3c291694f425d2772acd1/okron"

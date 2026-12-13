@@ -4,7 +4,7 @@
 
 `okron` 是一个与宿主无关的定时任务编排层：定时器只负责"到点"，门控脚本负责"该不该跑"，Agent 只在真正有活时被唤起。同一个任务可以交给 Claude Code、Codex、Hermes 或任意本地命令执行。
 
-> 0.11.0 起产品名修正为 `okron`。`okcron`、`okdo` 命令别名，`OKCRON_*`、`OKDO_*` 环境变量，`~/.okcron`、`~/.okdokit` 状态目录继续兼容；新安装用 `okron`、`OKRON_*`、`~/.okron`。从 0.10 迁移只需 `mv ~/.okcron ~/.okron`。
+> 0.11.0 起产品名修正为 `okron`。`okcron` 命令别名，`OKCRON_*`、`OKDO_*` 环境变量，`~/.okcron`、`~/.okdokit` 状态目录继续兼容（`okdo` 可执行别名已移除，避免与同名工具冲突）；新安装用 `okron`、`OKRON_*`、`~/.okron`。从 0.10 迁移只需 `mv ~/.okcron ~/.okron`。
 
 ```
 system cron ──每分钟──▶ okron tick
