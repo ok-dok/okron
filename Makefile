@@ -1,17 +1,24 @@
-PY ?= python
+PREFIX ?= $(HOME)/.local/bin
 
-.PHONY: test lint type check validate
+.PHONY: build test lint fmt validate install check
+
+build:
+	cargo build --release
 
 test:
-	$(PY) -m pytest
+	cargo test
 
 lint:
-	ruff check src tests
+	cargo fmt --all -- --check
+	cargo clippy --all-targets -- -D warnings
 
-type:
-	mypy
+fmt:
+	cargo fmt --all
 
 validate:
 	openspec validate --all --strict
 
-check: lint type test
+install:
+	PREFIX="$(PREFIX)" ./scripts/install.sh
+
+check: lint test validate

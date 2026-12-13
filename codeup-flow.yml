@@ -21,24 +21,24 @@ stages:
     name: Test
     jobs:
       test:
-        name: Python checks
+        name: Rust checks
         runsOn:
           group: public/cn-beijing
           container: build-steps-public-registry.cn-beijing.cr.aliyuncs.com/build-steps/alinux3:latest
         steps:
           check:
-            # alinux3 自带 Python 太老；用 uv 拉 3.12 再建 venv，避免 PEP 517 构建失败。
             step: Command
-            name: Install Python 3.12 and run checks
+            name: Install Rust toolchain and run fmt, clippy, test
             with:
               run: |
-                # 任一条检查失败就中断：否则 step 成败只看最后一条 pytest。
                 set -euo pipefail
-                curl -LsSf https://astral.sh/uv/install.sh | sh
-                export PATH="$HOME/.local/bin:$PATH"
-                uv venv --python 3.12 .venv
-                . .venv/bin/activate
-                uv pip install -e ".[dev,hub]"
-                ruff check src tests
-                mypy
-                pytest -q
+                if ! command -v cc >/dev/null 2>&1; then
+                  yum install -y gcc make python3
+                fi
+                if ! command -v cargo >/dev/null 2>&1; then
+                  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --component rustfmt,clippy
+                fi
+                export PATH="$HOME/.cargo/bin:$PATH"
+                cargo fmt --all -- --check
+                cargo clippy --all-targets -- -D warnings
+                cargo test

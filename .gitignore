@@ -1,16 +1,9 @@
-# Python
+# Rust
+/target/
+
+# Python (门控脚本与测试辅助脚本缓存)
 __pycache__/
 *.py[cod]
-*.egg-info/
-build/
-dist/
-.venv/
-venv/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-htmlcov/
 
 # 本地状态（绝不入库）
 .okdokit/

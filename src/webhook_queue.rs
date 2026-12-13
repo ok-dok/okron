@@ -1,0 +1,548 @@
+//! Webhook 事件的 SQLite 持久化队列：幂等去重、容量保护、分批领取与终态保留裁剪。
+
+use crate::core;
+use regex::Regex;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Map, Value};
+use std::ffi::CString;
+use std::fmt;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+pub const MAX_EVENT_BYTES: usize = 32 * 1024;
+pub const MAX_ACTIVE_EVENTS: usize = 1024;
+pub const MAX_BATCH_EVENTS: usize = 16;
+pub const MAX_BATCH_BYTES: usize = 64 * 1024;
+pub const MAX_TERMINAL_PER_JOB: usize = 1000;
+
+pub fn event_id_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[a-zA-Z0-9_-]{1,128}$").unwrap())
+}
+
+#[derive(Debug, Clone)]
+pub enum WebhookQueueError {
+    Invalid(String),
+    QueueFull,
+    Sqlite(String),
+}
+
+impl fmt::Display for WebhookQueueError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(msg) => write!(f, "{msg}"),
+            Self::QueueFull => write!(f, "webhook queue is full"),
+            Self::Sqlite(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for WebhookQueueError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Sqlite(err.to_string())
+    }
+}
+
+fn ensure_private_db_file(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| format!("invalid path {}", path.display()))?;
+    unsafe {
+        let fd = libc::open(
+            c_path.as_ptr(),
+            libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW,
+            0o600,
+        );
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!(
+                "cannot open webhook queue {}: {err}",
+                path.display()
+            ));
+        }
+        let chmod_rc = libc::fchmod(fd, 0o600);
+        let chmod_err = std::io::Error::last_os_error();
+        libc::close(fd);
+        if chmod_rc != 0 {
+            return Err(format!(
+                "cannot chmod webhook queue {}: {chmod_err}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct WebhookQueue {
+    path: PathBuf,
+}
+
+impl WebhookQueue {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        ensure_private_db_file(path)?;
+        let q = Self {
+            path: path.to_path_buf(),
+        };
+        let conn = q.connect().map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS events (
+                seq INTEGER PRIMARY KEY,
+                job TEXT NOT NULL,
+                id TEXT NOT NULL,
+                event_type TEXT,
+                payload TEXT,
+                status TEXT NOT NULL,
+                run_id TEXT,
+                received_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                UNIQUE(job, id)
+            );
+            CREATE INDEX IF NOT EXISTS events_active ON events(status, job, seq);",
+        )
+        .map_err(|e| format!("cannot initialize webhook queue schema: {e}"))?;
+
+        let mut has_event_type = false;
+        {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(events)")
+                .map_err(|e| e.to_string())?;
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| e.to_string())?;
+            for col in names.flatten() {
+                if col == "event_type" {
+                    has_event_type = true;
+                    break;
+                }
+            }
+        }
+        if !has_event_type {
+            conn.execute("ALTER TABLE events ADD COLUMN event_type TEXT", [])
+                .map_err(|e| format!("cannot migrate webhook queue schema: {e}"))?;
+        }
+        Ok(q)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn connect(&self) -> Result<Connection, WebhookQueueError> {
+        let conn = Connection::open(&self.path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(conn)
+    }
+
+    pub fn enqueue(
+        &self,
+        job: &str,
+        event_id: &str,
+        payload: &Map<String, Value>,
+        event_type: Option<&str>,
+    ) -> Result<bool, WebhookQueueError> {
+        if !event_id_re().is_match(event_id) {
+            return Err(WebhookQueueError::Invalid("invalid event id".to_string()));
+        }
+        let encoded = serde_json::to_string(payload)
+            .map_err(|e| WebhookQueueError::Invalid(format!("invalid payload: {e}")))?;
+        if encoded.len() > MAX_EVENT_BYTES {
+            return Err(WebhookQueueError::Invalid(
+                "event payload exceeds queue limit".to_string(),
+            ));
+        }
+
+        let conn = self.connect()?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res: Result<bool, WebhookQueueError> = (|| {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM events WHERE job = ?1 AND id = ?2",
+                    params![job, event_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                return Ok(false);
+            }
+            let active: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE status IN ('queued', 'running')",
+                [],
+                |row| row.get(0),
+            )?;
+            if active as usize >= MAX_ACTIVE_EVENTS {
+                return Err(WebhookQueueError::QueueFull);
+            }
+            let now = core::now_epoch_f64();
+            let ev_type = event_type.filter(|s| !s.is_empty());
+            conn.execute(
+                "INSERT INTO events(job, id, event_type, payload, status, received_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6)",
+                params![job, event_id, ev_type, encoded, now, now],
+            )?;
+            Ok(true)
+        })();
+
+        match res {
+            Ok(v) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(v)
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    pub fn pending_jobs(&self) -> Result<Vec<String>, WebhookQueueError> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT job FROM events WHERE status = 'queued' GROUP BY job ORDER BY MIN(seq)",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn has_pending(&self, job: &str) -> Result<bool, WebhookQueueError> {
+        let conn = self.connect()?;
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM events WHERE job = ?1 AND status = 'queued' LIMIT 1",
+                params![job],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn latest_pending(&self, job: &str) -> Result<i64, WebhookQueueError> {
+        let conn = self.connect()?;
+        let seq: Option<i64> = conn.query_row(
+            "SELECT MAX(seq) FROM events WHERE job = ?1 AND status = 'queued'",
+            params![job],
+            |row| row.get(0),
+        )?;
+        Ok(seq.unwrap_or(0))
+    }
+
+    pub fn claim(&self, job: &str, merge: bool) -> Result<Vec<Value>, WebhookQueueError> {
+        let conn = self.connect()?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res: Result<Vec<Value>, WebhookQueueError> = (|| {
+            let running: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM events WHERE job = ?1 AND status = 'running' LIMIT 1",
+                    params![job],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if running.is_some() {
+                return Ok(Vec::new());
+            }
+
+            let limit = if merge { MAX_BATCH_EVENTS } else { 1 } as i64;
+            let mut stmt = conn.prepare(
+                "SELECT seq, id, event_type, payload FROM events
+                 WHERE job = ?1 AND status = 'queued' ORDER BY seq LIMIT ?2",
+            )?;
+            let fetched: Vec<(i64, String, Option<String>, String)> = stmt
+                .query_map(params![job, limit], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?
+                            .unwrap_or_else(|| "{}".to_string()),
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let mut events: Vec<Value> = Vec::new();
+            let mut sequences: Vec<i64> = Vec::new();
+            let mut bytes_used = b"{\"events\":[]}".len();
+
+            for (seq, id, ev_type, raw_payload) in fetched {
+                let parsed: Value =
+                    serde_json::from_str(&raw_payload).unwrap_or_else(|_| json!({}));
+                let mut ev = Map::new();
+                ev.insert("id".to_string(), json!(id));
+                ev.insert("payload".to_string(), parsed);
+                if let Some(et) = ev_type.filter(|s| !s.is_empty()) {
+                    ev.insert("event".to_string(), json!(et));
+                }
+                let ev_val = Value::Object(ev);
+                let encoded_len = serde_json::to_string(&ev_val).map(|s| s.len()).unwrap_or(0);
+                bytes_used += encoded_len + usize::from(!events.is_empty());
+                if bytes_used > MAX_BATCH_BYTES {
+                    break;
+                }
+                events.push(ev_val);
+                sequences.push(seq);
+            }
+
+            let now = core::now_epoch_f64();
+            for seq in sequences {
+                conn.execute(
+                    "UPDATE events SET status = 'running', updated_at = ?1 WHERE seq = ?2",
+                    params![now, seq],
+                )?;
+            }
+            Ok(events)
+        })();
+
+        match res {
+            Ok(v) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(v)
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    pub fn finish(
+        &self,
+        job: &str,
+        ids: &[String],
+        status: &str,
+        run_id: Option<&str>,
+    ) -> Result<(), WebhookQueueError> {
+        self.finish_with_cap(job, ids, status, run_id, Some(MAX_TERMINAL_PER_JOB))
+    }
+
+    pub fn finish_with_cap(
+        &self,
+        job: &str,
+        ids: &[String],
+        status: &str,
+        run_id: Option<&str>,
+        max_terminal_per_job: Option<usize>,
+    ) -> Result<(), WebhookQueueError> {
+        if status.is_empty() || status == "queued" || status == "running" {
+            return Err(WebhookQueueError::Invalid(
+                "final event status must be terminal".to_string(),
+            ));
+        }
+        let now = core::now_epoch_f64();
+        let conn = self.connect()?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res: Result<(), WebhookQueueError> = (|| {
+            for event_id in ids {
+                conn.execute(
+                    "UPDATE events SET status = ?1, run_id = ?2, updated_at = ?3, payload = NULL
+                     WHERE job = ?4 AND id = ?5 AND status = 'running'",
+                    params![status, run_id, now, job, event_id],
+                )?;
+            }
+            if let Some(cap) = max_terminal_per_job {
+                conn.execute(
+                    "DELETE FROM events
+                     WHERE job = ?1 AND status NOT IN ('queued', 'running')
+                       AND seq NOT IN (
+                           SELECT seq FROM events
+                           WHERE job = ?2 AND status NOT IN ('queued', 'running')
+                           ORDER BY seq DESC LIMIT ?3
+                       )",
+                    params![job, job, cap as i64],
+                )?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    pub fn prune(
+        &self,
+        keep: usize,
+        job: Option<&str>,
+        dry_run: bool,
+    ) -> Result<Value, WebhookQueueError> {
+        let conn = self.connect()?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let mut kept = 0usize;
+        let mut removed = 0usize;
+
+        let res: Result<(), WebhookQueueError> = (|| {
+            let targets: Vec<String> = if let Some(j) = job {
+                vec![j.to_string()]
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT DISTINCT job FROM events WHERE status NOT IN ('queued', 'running') ORDER BY job",
+                )?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+
+            for target in targets {
+                let mut stmt = conn.prepare(
+                    "SELECT seq FROM events
+                     WHERE job = ?1 AND status NOT IN ('queued', 'running')
+                     ORDER BY seq DESC",
+                )?;
+                let seqs: Vec<i64> = stmt
+                    .query_map(params![target], |row| row.get::<_, i64>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                kept += seqs.len().min(keep);
+                let stale = if seqs.len() > keep {
+                    &seqs[keep..]
+                } else {
+                    &[]
+                };
+                removed += stale.len();
+                if !stale.is_empty() && !dry_run {
+                    for seq in stale {
+                        conn.execute("DELETE FROM events WHERE seq = ?1", params![seq])?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        match res {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(json!({
+                    "job": job.unwrap_or("*"),
+                    "kept": kept,
+                    "removed": removed,
+                    "dry_run": dry_run,
+                }))
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    pub fn counts(&self) -> Result<(usize, usize, usize), WebhookQueueError> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare("SELECT status, COUNT(*) AS n FROM events GROUP BY status")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut queued = 0usize;
+        let mut running = 0usize;
+        let mut terminal = 0usize;
+        for row in rows {
+            let (st, n) = row?;
+            let cnt = n.max(0) as usize;
+            match st.as_str() {
+                "queued" => queued += cnt,
+                "running" => running += cnt,
+                _ => terminal += cnt,
+            }
+        }
+        Ok((queued, running, terminal))
+    }
+
+    pub fn release(&self, job: &str, ids: &[String]) -> Result<(), WebhookQueueError> {
+        let now = core::now_epoch_f64();
+        let conn = self.connect()?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res: Result<(), WebhookQueueError> = (|| {
+            for event_id in ids {
+                conn.execute(
+                    "UPDATE events SET status = 'queued', updated_at = ?1
+                     WHERE job = ?2 AND id = ?3 AND status = 'running'",
+                    params![now, job, event_id],
+                )?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    pub fn recover(&self) -> Result<(), WebhookQueueError> {
+        let now = core::now_epoch_f64();
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE events SET status = 'interrupted', payload = NULL, updated_at = ?1 WHERE status = 'running'",
+            params![now],
+        )?;
+        Ok(())
+    }
+
+    pub fn recent(&self, job: Option<&str>, limit: usize) -> Result<Vec<Value>, WebhookQueueError> {
+        let conn = self.connect()?;
+        let lim = limit as i64;
+        let mut rows_out = Vec::new();
+
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
+            let job_s: String = row.get(0)?;
+            let id_s: String = row.get(1)?;
+            let ev_type: Option<String> = row.get(2)?;
+            let status_s: String = row.get(3)?;
+            let run_id: Option<String> = row.get(4)?;
+            let received_at: f64 = row.get(5)?;
+            let updated_at: f64 = row.get(6)?;
+
+            let mut obj = Map::new();
+            obj.insert("job".to_string(), json!(job_s));
+            obj.insert("id".to_string(), json!(id_s));
+            if let Some(et) = ev_type {
+                obj.insert("event_type".to_string(), json!(et));
+            }
+            obj.insert("status".to_string(), json!(status_s));
+            obj.insert(
+                "run_id".to_string(),
+                run_id.map(Value::String).unwrap_or(Value::Null),
+            );
+            obj.insert("received_at".to_string(), json!(received_at));
+            obj.insert("updated_at".to_string(), json!(updated_at));
+            Ok(Value::Object(obj))
+        };
+
+        if let Some(j) = job {
+            let mut stmt = conn.prepare(
+                "SELECT job, id, event_type, status, run_id, received_at, updated_at
+                 FROM events WHERE job = ?1 ORDER BY seq DESC LIMIT ?2",
+            )?;
+            let iter = stmt.query_map(params![j, lim], map_row)?;
+            for item in iter {
+                rows_out.push(item?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT job, id, event_type, status, run_id, received_at, updated_at
+                 FROM events ORDER BY seq DESC LIMIT ?1",
+            )?;
+            let iter = stmt.query_map(params![lim], map_row)?;
+            for item in iter {
+                rows_out.push(item?);
+            }
+        }
+        Ok(rows_out)
+    }
+}

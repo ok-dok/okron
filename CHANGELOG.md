@@ -1,6 +1,24 @@
 # Changelog
 
-## 0.16.0 — 未发布
+## 1.0.0 — 2026-12-14
+
+### 架构升级（Rust 单二进制重写）
+
+- **全量 Rust 原生单二进制（零外部运行时依赖）**：移除 Python 包与第三方 `mcp` SDK 运行时依赖，将门控引擎、任务调度、内嵌 ACP JSON-RPC 运行时、内置 MCP Hub（`stdio` + Streamable `http` SSE/JSON）、`okron call` 与 SQLite Webhook 服务统一编译为单个 `okron` 原生可执行文件。
+- **100% 原地状态与协议兼容**：完整保留 `~/.okron`（及 `~/.okcron`、`~/.okdokit` 回退）下的 JSON/SQLite 文件结构、`OKRON_*` / `OKCRON_*` / `OKDO_*` 环境变量、`GATE/1` 门控协议（并新增 `GATE_CURSOR` / `OKRON_CURSOR` 环境变量透传）与 `okcron` 命令兼容软链。
+
+### 新增（详尽 CLI 帮助、Shell 自动补全与跨平台服务管理）
+
+- **结构化中文帮助手册**：全面重写 `okron -h` / `--help` 及全部子命令说明，清晰展示「零 Token 门控前置」核心用途、各子命令职责、退出码契约与开箱即用示例。
+- **Shell 命令补全（`okron completions`）**：支持生成 `zsh`、`bash`、`fish` 补全脚本，并支持 `okron completions --install` 自动识别当前 Shell 并写入标准补全目录（`scripts/install.sh` / `make install` 默认自动部署）。
+- **系统服务生命周期管理（`okron service`）**：新增 `okron service enable | disable | start | stop | restart | status`，在 Linux 上原生生成并托管 `systemd`（`okron-tick.service`、`okron-tick.timer`、`okron-webhook.service`，支持 `--user` 与 `--system`），在 macOS 上原生生成并托管 `launchd`（`com.okron.tick.plist`、`com.okron.webhook.plist`），支持 `--target auto|all|tick|webhook`、`--backend`、`--dry-run` 与 `disable --remove`。
+
+### 验收与工程化
+
+- **全套 Rust 自动化与双真实 ACP 联调通过**：`cargo clippy --all-targets -- -D warnings` 零警告通过；完成核心单元/集成测试及本机真实 **OpenCode ACP v2.5.1**（Code Mode MCP Hub 只读调用与写拦截、`session/request_permission` 命令白名单与文件名伪装防护、`session/cancel` 替换与 `session/load` 恢复）和 **Hermes Agent ACP v0.23.6**（`tool_search`/`tool_call` MCP Hub 桥接、会话热复用、`session/cancel` 与 `session/load` 恢复）端到端验收。
+- 更新 `Makefile`、`scripts/install.sh`、`codeup-flow.yml`（Rust CI 流水线）与 OpenSpec 归档。
+
+## 0.16.0 — 2026-12-14
 
 ### 新增（外部 Webhook 原生验签与运维管理）
 

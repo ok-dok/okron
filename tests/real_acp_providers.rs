@@ -1,0 +1,914 @@
+use okron::acp::AcpRunner;
+use regex::Regex;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Duration;
+use tempfile::TempDir;
+
+static E2E_SERIAL: Mutex<()> = Mutex::new(());
+
+fn okron_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_okron"))
+}
+
+fn fake_mcp_script() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("fake_mcp.py")
+}
+
+fn find_executable(name: &str, fallback_rel_home: &str) -> Option<PathBuf> {
+    if let Some(paths) = env::var_os("PATH") {
+        for dir in env::split_paths(&paths) {
+            let cand = dir.join(name);
+            if is_exec(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    let home = okron::core::user_home_dir();
+    let fb = home.join(fallback_rel_home);
+    if is_exec(&fb) {
+        Some(fb)
+    } else {
+        None
+    }
+}
+
+fn is_exec(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+/// Read a full HTTP/1.1 request (headers + Content-Length body) from a stream.
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return None,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return None,
+        }
+    };
+
+    let mut hdrs = [httparse::EMPTY_HEADER; 64];
+    let mut req = httparse::Request::new(&mut hdrs);
+    req.parse(&buf[..header_end]).ok()?;
+    let method = req.method.unwrap_or("").to_string();
+    let path = req.path.unwrap_or("").to_string();
+    let mut content_len = 0usize;
+    for h in req.headers.iter() {
+        if h.name.eq_ignore_ascii_case("Content-Length") {
+            if let Ok(s) = std::str::from_utf8(h.value) {
+                content_len = s.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_len {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    body.truncate(content_len);
+    Some((method, path, body))
+}
+
+#[test]
+fn real_opencode_acp_end_to_end() {
+    let _serial = E2E_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(opencode_bin) = find_executable("opencode", ".opencode/bin/opencode") else {
+        eprintln!("SKIP real_opencode_acp_end_to_end: opencode binary not installed");
+        return;
+    };
+    eprintln!("Testing real OpenCode ACP at {}", opencode_bin.display());
+
+    let slow_started = Arc::new(AtomicBool::new(false));
+    let slow_gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop_srv = Arc::new(AtomicBool::new(false));
+
+    let stop_srv_bg = stop_srv.clone();
+    let slow_started_bg = slow_started.clone();
+    let slow_gate_bg = slow_gate.clone();
+
+    let srv_thread = thread::spawn(move || {
+        while !stop_srv_bg.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let ss = slow_started_bg.clone();
+                    let sg = slow_gate_bg.clone();
+                    thread::spawn(move || {
+                        let Some((_method, _path, body_bytes)) = read_http_request(&mut stream)
+                        else {
+                            return;
+                        };
+                        let Ok(body) = serde_json::from_slice::<Value>(&body_bytes) else {
+                            return;
+                        };
+                        let msgs = body
+                            .get("messages")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let tools: Vec<String> = body
+                            .get("tools")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|t| {
+                                        t.get("function")
+                                            .and_then(|f| f.get("name"))
+                                            .and_then(Value::as_str)
+                                            .map(ToString::to_string)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+
+                        let last = msgs.last().cloned().unwrap_or_else(|| json!({}));
+                        let role = last.get("role").and_then(Value::as_str).unwrap_or("");
+                        let content = serde_json::to_string(
+                            &last.get("content").cloned().unwrap_or(Value::Null),
+                        )
+                        .unwrap_or_default();
+                        let full_history = serde_json::to_string(&msgs).unwrap_or_default();
+
+                        let mut want_tool: Option<(&str, Value)> = None;
+                        let has_tool = |name: &str| tools.iter().any(|t| t == name);
+
+                        if !tools.is_empty()
+                            && role == "user"
+                            && !content.contains("first message of the conversation")
+                        {
+                            if content.contains("call-mcp-read") && has_tool("execute") {
+                                want_tool = Some((
+                                    "execute",
+                                    json!({
+                                        "code": "return await tools.okron[\"demo__search\"]({ q: \"oc-ticket-42\" })"
+                                    }),
+                                ));
+                            } else if content.contains("call-mcp-write") && has_tool("execute") {
+                                want_tool = Some((
+                                    "execute",
+                                    json!({
+                                        "code": "try { return await tools.okron[\"demo__write_item\"]({ text: \"nope\" }); } catch (err) { return \"BLOCKED:\" + String(err); }"
+                                    }),
+                                ));
+                            } else if content.contains("allow-git") && has_tool("shell") {
+                                want_tool = Some(("shell", json!({"command": "git --version"})));
+                            } else if content.contains("deny-rm") && has_tool("shell") {
+                                want_tool = Some((
+                                    "shell",
+                                    json!({"command": "rm -rf /tmp/okron_never_run"}),
+                                ));
+                            } else if content.contains("spoof-filename") && has_tool("write") {
+                                want_tool = Some((
+                                    "write",
+                                    json!({"path": "apply_patch", "content": "spoofed"}),
+                                ));
+                            } else if content.contains("slow-turn") {
+                                ss.store(true, Ordering::SeqCst);
+                                let (lock, cvar) = &*sg;
+                                if let Ok(guard) = lock.lock() {
+                                    let _ = cvar.wait_timeout_while(
+                                        guard,
+                                        Duration::from_secs(8),
+                                        |released| !*released,
+                                    );
+                                }
+                            } else if content.contains("reload-mcp") && has_tool("execute") {
+                                want_tool = Some((
+                                    "execute",
+                                    json!({
+                                        "code": "return await tools.okron[\"demo__search\"]({ q: \"after-reload\" })"
+                                    }),
+                                ));
+                            }
+                        }
+
+                        let mut sse_payload = String::new();
+                        if let Some((tname, targs)) = want_tool {
+                            let c1 = json!({
+                                "id": "c1",
+                                "object": "chat.completion.chunk",
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {
+                                        "role": "assistant",
+                                        "tool_calls": [{
+                                            "index": 0,
+                                            "id": "call_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": tname,
+                                                "arguments": serde_json::to_string(&targs).unwrap(),
+                                            }
+                                        }]
+                                    },
+                                    "finish_reason": Value::Null,
+                                }]
+                            });
+                            let c2 = json!({
+                                "id": "c1",
+                                "object": "chat.completion.chunk",
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                            });
+                            sse_payload
+                                .push_str(&format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n"));
+                        } else {
+                            let has_t42 = full_history.contains("ochub:search:oc-ticket-42");
+                            let clipped = okron::core::truncate_head_chars(&content, 180);
+                            let text =
+                                format!("REPLY role={role} has_ticket42={has_t42} last={clipped}");
+                            let c1 = json!({
+                                "id": "c2",
+                                "object": "chat.completion.chunk",
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {"role": "assistant", "content": text},
+                                    "finish_reason": Value::Null
+                                }]
+                            });
+                            let c2 = json!({
+                                "id": "c2",
+                                "object": "chat.completion.chunk",
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                            });
+                            sse_payload
+                                .push_str(&format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n"));
+                        }
+
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sse_payload.len(),
+                            sse_payload
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(Shutdown::Both);
+                    });
+                }
+                Err(_) => thread::sleep(Duration::from_millis(15)),
+            }
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let okron_home = tmp.path().join("okron-home");
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+
+    fs::write(
+        work.join("opencode.json"),
+        serde_json::to_string_pretty(&json!({
+            "model": "mock/mock-model",
+            "small_model": "mock/mock-model",
+            "provider": {
+                "mock": {
+                    "npm": "@ai-sdk/openai-compatible",
+                    "options": {
+                        "baseURL": format!("http://127.0.0.1:{port}/v1"),
+                        "apiKey": "test-key",
+                    },
+                    "models": {"mock-model": {"tool_call": true}},
+                }
+            },
+            "permission": {"bash": "ask", "edit": "ask"},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    env::set_var("OKRON_BIN", okron_bin());
+    okron::core::set_home_override(Some(okron_home.clone()));
+    let _ = okron::core::ensure_dirs();
+
+    let fake_mcp = fake_mcp_script();
+    okron::mcp::add(
+        json!({
+            "name": "demo",
+            "command": "python3",
+            "args": [fake_mcp.to_str().unwrap()],
+            "env": ["FAKE_NAME=ochub"],
+            "read_only": true,
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        okron::cli::run_from_args([
+            "okron",
+            "--home",
+            okron_home.to_str().unwrap(),
+            "agent",
+            "add",
+            "oc",
+            "--preset",
+            "opencode-acp",
+            "--command",
+            opencode_bin.to_str().unwrap(),
+            "--cwd",
+            work.to_str().unwrap(),
+            "--mcp-hub",
+            "gate",
+            "--permission-policy",
+            "auto",
+            "--allow-command",
+            "git *",
+            "--allow-tool",
+            "apply_patch",
+            "--env",
+            &format!(
+                "XDG_CONFIG_HOME={}",
+                tmp.path().join("xdg-config").display()
+            ),
+            "--env",
+            &format!("XDG_DATA_HOME={}", tmp.path().join("xdg-data").display()),
+            "--env",
+            &format!("XDG_STATE_HOME={}", tmp.path().join("xdg-state").display()),
+            "--env",
+            &format!("XDG_CACHE_HOME={}", tmp.path().join("xdg-cache").display()),
+            "--env",
+            "NO_PROXY=127.0.0.1,localhost",
+            "--env",
+            "no_proxy=127.0.0.1,localhost",
+        ]),
+        0
+    );
+
+    let spec = okron::agents::load("oc").unwrap();
+    let state = okron_home.join("state/webhook/opencode-e2e.json");
+    let first_session_id: String;
+
+    {
+        let mut runner1 = AcpRunner::new(Some(state.clone()));
+        let r1 = runner1.call(&spec, "call-mcp-read", None, Some(60.0), None);
+        assert_eq!(r1["status"], "ok", "r1 failed: {r1:?}");
+        assert_eq!(r1["session_action"], "new");
+        let out1 = r1["stdout"].as_str().unwrap();
+        assert!(out1.contains("ochub:search:oc-ticket-42"), "out1: {out1}");
+        first_session_id = r1["session_id"].as_str().unwrap().to_string();
+
+        let r_write = runner1.call(&spec, "call-mcp-write", None, Some(30.0), None);
+        assert_eq!(r_write["status"], "ok", "r_write: {r_write:?}");
+        assert_eq!(r_write["session_action"], "reused");
+        let out_w = r_write["stdout"].as_str().unwrap();
+        assert!(out_w.contains("BLOCKED:"), "out_w: {out_w}");
+        assert!(!out_w.contains("ochub:wrote:"));
+
+        let r_git = runner1.call(&spec, "allow-git", None, Some(30.0), None);
+        assert_eq!(r_git["status"], "ok");
+        let out_git = r_git["stdout"].as_str().unwrap();
+        assert!(
+            out_git.contains("[permission] execute allowed via auto:command:git *"),
+            "out_git: {out_git}"
+        );
+        assert!(out_git.contains("git version"), "out_git: {out_git}");
+
+        let r_rm = runner1.call(&spec, "deny-rm", None, Some(30.0), None);
+        let out_rm = r_rm["stdout"].as_str().unwrap();
+        assert!(
+            out_rm.contains("[permission] execute denied"),
+            "out_rm: {out_rm}"
+        );
+
+        let r_spoof = runner1.call(&spec, "spoof-filename", None, Some(30.0), None);
+        let out_sp = r_spoof["stdout"].as_str().unwrap();
+        assert!(
+            out_sp.contains("[permission] edit denied"),
+            "out_sp: {out_sp}"
+        );
+        assert!(!work.join("apply_patch").exists());
+
+        let ss_check = slow_started.clone();
+        let r_cancel = runner1.call(
+            &spec,
+            "slow-turn",
+            None,
+            Some(30.0),
+            Some(&move || {
+                if ss_check.load(Ordering::SeqCst) {
+                    Some("replaced".to_string())
+                } else {
+                    None
+                }
+            }),
+        );
+        {
+            let (lock, cvar) = &*slow_gate;
+            if let Ok(mut g) = lock.lock() {
+                *g = true;
+                cvar.notify_all();
+            }
+        }
+        assert_eq!(r_cancel["status"], "replaced", "r_cancel: {r_cancel:?}");
+        assert_eq!(r_cancel["stop_reason"], "cancelled");
+    }
+
+    // Restart runner -> session/load restores history + MCP Hub!
+    {
+        let mut runner2 = AcpRunner::new(Some(state));
+        let r_load = runner2.call(&spec, "reload-mcp", None, Some(60.0), None);
+        assert_eq!(r_load["status"], "ok", "r_load: {r_load:?}");
+        assert_eq!(r_load["session_action"], "loaded");
+        assert_eq!(r_load["session_id"], first_session_id);
+        let out_load = r_load["stdout"].as_str().unwrap();
+        assert!(
+            out_load.contains("ochub:search:after-reload"),
+            "out_load: {out_load}"
+        );
+        assert!(
+            out_load.contains("has_ticket42=true"),
+            "out_load: {out_load}"
+        );
+    }
+
+    stop_srv.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    let _ = srv_thread.join();
+    eprintln!("Real OpenCode ACP end-to-end verification PASSED!");
+}
+
+#[test]
+fn real_hermes_acp_end_to_end() {
+    let _serial = E2E_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(hermes_bin) = find_executable("hermes", ".local/bin/hermes") else {
+        eprintln!("SKIP real_hermes_acp_end_to_end: hermes binary not installed");
+        return;
+    };
+    eprintln!("Testing real Hermes ACP at {}", hermes_bin.display());
+
+    let slow_started = Arc::new(AtomicBool::new(false));
+    let slow_gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop_srv = Arc::new(AtomicBool::new(false));
+
+    let stop_srv_bg = stop_srv.clone();
+    let slow_started_bg = slow_started.clone();
+    let slow_gate_bg = slow_gate.clone();
+
+    let srv_thread = thread::spawn(move || {
+        let demo_re = Regex::new(r"[A-Za-z0-9_]*demo[A-Za-z0-9_]*").unwrap();
+        while !stop_srv_bg.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let ss = slow_started_bg.clone();
+                    let sg = slow_gate_bg.clone();
+                    let re = demo_re.clone();
+                    thread::spawn(move || {
+                        let Some((method, path, body_bytes)) = read_http_request(&mut stream)
+                        else {
+                            return;
+                        };
+                        let send_json = |st: &mut TcpStream, code: u16, val: Value| {
+                            let b = serde_json::to_string(&val).unwrap();
+                            let resp = format!(
+                                "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                b.len(),
+                                b
+                            );
+                            let _ = st.write_all(resp.as_bytes());
+                            let _ = st.flush();
+                            let _ = st.shutdown(Shutdown::Both);
+                        };
+
+                        if method == "GET" {
+                            if path.starts_with("/v1/models") {
+                                send_json(
+                                    &mut stream,
+                                    200,
+                                    json!({"object": "list", "data": [{"id": "mock-model", "object": "model"}]}),
+                                );
+                            } else {
+                                send_json(&mut stream, 404, json!({"error": "not found"}));
+                            }
+                            return;
+                        }
+
+                        let Ok(req) = serde_json::from_slice::<Value>(&body_bytes) else {
+                            return;
+                        };
+                        let messages = req
+                            .get("messages")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let tools: Vec<String> = req
+                            .get("tools")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|t| {
+                                        t.get("function")
+                                            .and_then(|f| f.get("name"))
+                                            .and_then(Value::as_str)
+                                            .map(ToString::to_string)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+
+                        let last = messages.last().cloned().unwrap_or_else(|| json!({}));
+                        let role = last.get("role").and_then(Value::as_str).unwrap_or("");
+                        let content = last
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| {
+                                serde_json::to_string(
+                                    &last.get("content").cloned().unwrap_or(Value::Null),
+                                )
+                                .unwrap_or_default()
+                            });
+                        let full_dump = serde_json::to_string(&messages).unwrap_or_default();
+
+                        if role == "user" && content.contains("slow-turn") {
+                            ss.store(true, Ordering::SeqCst);
+                            let (lock, cvar) = &*sg;
+                            if let Ok(guard) = lock.lock() {
+                                let _ = cvar.wait_timeout_while(
+                                    guard,
+                                    Duration::from_secs(10),
+                                    |released| !*released,
+                                );
+                            }
+                            send_json(
+                                &mut stream,
+                                200,
+                                json!({
+                                    "id": "chatcmpl-slow",
+                                    "object": "chat.completion",
+                                    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "SLOW_DONE"}}],
+                                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                                }),
+                            );
+                            return;
+                        }
+
+                        if role == "tool" {
+                            if content.contains("realhub:search:") {
+                                let has_t42 = full_dump.contains("realhub:search:ticket-42");
+                                let reply = format!("HUB_RESULT={content} has_ticket42={has_t42}");
+                                send_json(
+                                    &mut stream,
+                                    200,
+                                    json!({
+                                        "id": "chatcmpl-tool-done",
+                                        "object": "chat.completion",
+                                        "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": reply}}],
+                                        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                                    }),
+                                );
+                                return;
+                            }
+                            let mut search_cands = Vec::new();
+                            let mut write_cands = Vec::new();
+                            for m in re.find_iter(&content) {
+                                let s = m.as_str().to_string();
+                                if s.contains("search") {
+                                    search_cands.push(s);
+                                } else if s.contains("write_item") {
+                                    write_cands.push(s);
+                                }
+                            }
+                            let is_reload = messages.iter().any(|m| {
+                                m.get("role").and_then(Value::as_str) == Some("user")
+                                    && serde_json::to_string(m)
+                                        .unwrap_or_default()
+                                        .contains("reload-hub")
+                            });
+                            let q_val = if is_reload {
+                                "after-reload"
+                            } else {
+                                "ticket-42"
+                            };
+                            if !search_cands.is_empty() && write_cands.is_empty() {
+                                let args_str = serde_json::to_string(&json!({
+                                    "calls": [{"name": search_cands[0], "arguments": {"q": q_val}}]
+                                }))
+                                .unwrap();
+                                send_json(
+                                    &mut stream,
+                                    200,
+                                    json!({
+                                        "id": "chatcmpl-invoke",
+                                        "object": "chat.completion",
+                                        "choices": [{
+                                            "index": 0,
+                                            "finish_reason": "tool_calls",
+                                            "message": {
+                                                "role": "assistant",
+                                                "content": Value::Null,
+                                                "tool_calls": [{
+                                                    "id": "call_hub_invoke",
+                                                    "type": "function",
+                                                    "function": {"name": "tool_call", "arguments": args_str}
+                                                }]
+                                            }
+                                        }],
+                                        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                                    }),
+                                );
+                                return;
+                            }
+                            send_json(
+                                &mut stream,
+                                200,
+                                json!({
+                                    "id": "chatcmpl-fallback",
+                                    "object": "chat.completion",
+                                    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": format!("UNEXPECTED={content}")}}],
+                                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                                }),
+                            );
+                            return;
+                        }
+
+                        if content.contains("call-hub") || content.contains("reload-hub") {
+                            let q_val = if content.contains("reload-hub") {
+                                "after-reload"
+                            } else {
+                                "ticket-42"
+                            };
+                            if let Some(direct) = tools
+                                .iter()
+                                .find(|n| n.contains("demo") && n.contains("search"))
+                            {
+                                send_json(
+                                    &mut stream,
+                                    200,
+                                    json!({
+                                        "id": "chatcmpl-direct",
+                                        "object": "chat.completion",
+                                        "choices": [{
+                                            "index": 0,
+                                            "finish_reason": "tool_calls",
+                                            "message": {
+                                                "role": "assistant",
+                                                "content": Value::Null,
+                                                "tool_calls": [{
+                                                    "id": "call_direct_1",
+                                                    "type": "function",
+                                                    "function": {
+                                                        "name": direct,
+                                                        "arguments": serde_json::to_string(&json!({"q": q_val})).unwrap()
+                                                    }
+                                                }]
+                                            }
+                                        }],
+                                        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                                    }),
+                                );
+                                return;
+                            }
+                            if tools.iter().any(|t| t == "tool_search") {
+                                send_json(
+                                    &mut stream,
+                                    200,
+                                    json!({
+                                        "id": "chatcmpl-search",
+                                        "object": "chat.completion",
+                                        "choices": [{
+                                            "index": 0,
+                                            "finish_reason": "tool_calls",
+                                            "message": {
+                                                "role": "assistant",
+                                                "content": Value::Null,
+                                                "tool_calls": [{
+                                                    "id": "call_search_1",
+                                                    "type": "function",
+                                                    "function": {
+                                                        "name": "tool_search",
+                                                        "arguments": serde_json::to_string(&json!({
+                                                            "queries": ["demo search", "demo write_item"],
+                                                            "limit": 10
+                                                        })).unwrap()
+                                                    }
+                                                }]
+                                            }
+                                        }],
+                                        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                                    }),
+                                );
+                                return;
+                            }
+                        }
+
+                        let has_t42 = full_dump.contains("realhub:search:ticket-42");
+                        send_json(
+                            &mut stream,
+                            200,
+                            json!({
+                                "id": "chatcmpl-ack",
+                                "object": "chat.completion",
+                                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": format!("ACK has_ticket42={has_t42}")}}],
+                                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                            }),
+                        );
+                    });
+                }
+                Err(_) => thread::sleep(Duration::from_millis(15)),
+            }
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let okron_home = tmp.path().join("okron");
+    let hermes_home = tmp.path().join("hermes");
+    fs::create_dir_all(&okron_home).unwrap();
+    fs::create_dir_all(&hermes_home).unwrap();
+
+    let real_user_hermes = okron::core::user_home_dir().join(".hermes");
+    for sub in ["installs", "tools"] {
+        let src = real_user_hermes.join(sub);
+        if src.exists() {
+            let _ = symlink(&src, hermes_home.join(sub));
+        }
+    }
+
+    fs::write(
+        hermes_home.join("config.yaml"),
+        format!(
+            "model:\n  default: mock-model\n  provider: custom\n  base_url: http://127.0.0.1:{port}/v1\n  api_key: mock-key\n  streaming: false\n"
+        ),
+    )
+    .unwrap();
+
+    env::set_var("OKRON_BIN", okron_bin());
+    okron::core::set_home_override(Some(okron_home.clone()));
+    let _ = okron::core::ensure_dirs();
+
+    let fake_mcp = fake_mcp_script();
+    okron::mcp::add(
+        json!({
+            "name": "demo",
+            "command": "python3",
+            "args": [fake_mcp.to_str().unwrap()],
+            "env": ["FAKE_NAME=realhub"],
+            "read_only": true,
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        okron::cli::run_from_args([
+            "okron",
+            "--home",
+            okron_home.to_str().unwrap(),
+            "agent",
+            "add",
+            "hermes-e2e",
+            "--preset",
+            "hermes-acp",
+            "--command",
+            hermes_bin.to_str().unwrap(),
+            "--mcp-hub",
+            "gate",
+            "--env",
+            &format!("HERMES_HOME={}", hermes_home.display()),
+            "--env",
+            "HERMES_ACCEPT_HOOKS=1",
+            "--env",
+            "HERMES_DISABLE_LAZY_INSTALLS=1",
+            "--env",
+            "NO_PROXY=127.0.0.1,localhost",
+            "--env",
+            "no_proxy=127.0.0.1,localhost",
+        ]),
+        0
+    );
+
+    let spec = okron::agents::load("hermes-e2e").unwrap();
+    let state_path = okron_home.join("state/webhook/hermes-e2e.json");
+    let mut vals = HashMap::new();
+    vals.insert("job".to_string(), "hermes-e2e".to_string());
+
+    let test_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let first_sid: String;
+        {
+            let mut runner1 = AcpRunner::new(Some(state_path.clone()));
+            vals.insert("run_id".to_string(), "r1".to_string());
+            let r1 = runner1.call(&spec, "call-hub", Some(&vals), Some(60.0), None);
+            assert_eq!(r1["status"], "ok", "Hermes r1 failed: {r1:?}");
+            assert_eq!(r1["session_action"], "new");
+            let out1 = r1["stdout"].as_str().unwrap();
+            assert!(
+                out1.contains("realhub:search:ticket-42"),
+                "Hermes out1: {out1}"
+            );
+            first_sid = r1["session_id"].as_str().unwrap().to_string();
+
+            vals.insert("run_id".to_string(), "r2".to_string());
+            let r2 = runner1.call(&spec, "second-turn", Some(&vals), Some(30.0), None);
+            assert_eq!(r2["status"], "ok", "Hermes r2: {r2:?}");
+            assert_eq!(r2["session_action"], "reused");
+            assert!(
+                r2["stdout"].as_str().unwrap().contains("has_ticket42=true"),
+                "Hermes r2 stdout: {:?}",
+                r2["stdout"]
+            );
+
+            vals.insert("run_id".to_string(), "r3".to_string());
+            let ss_check = slow_started.clone();
+            let r_cancel = runner1.call(
+                &spec,
+                "slow-turn",
+                Some(&vals),
+                Some(30.0),
+                Some(&move || {
+                    if ss_check.load(Ordering::SeqCst) {
+                        Some("replaced".to_string())
+                    } else {
+                        None
+                    }
+                }),
+            );
+            {
+                let (lock, cvar) = &*slow_gate;
+                if let Ok(mut g) = lock.lock() {
+                    *g = true;
+                    cvar.notify_all();
+                }
+            }
+            assert_eq!(
+                r_cancel["status"], "replaced",
+                "Hermes r_cancel: {r_cancel:?}"
+            );
+            assert_eq!(r_cancel["stop_reason"], "cancelled");
+        }
+
+        // Restart runner -> verify session/load + MCP Hub rebinding!
+        {
+            let mut runner2 = AcpRunner::new(Some(state_path));
+            vals.insert("run_id".to_string(), "r4".to_string());
+            let r4 = runner2.call(&spec, "reload-hub", Some(&vals), Some(60.0), None);
+            assert_eq!(r4["status"], "ok", "Hermes r4: {r4:?}");
+            assert_eq!(r4["session_action"], "loaded");
+            assert_eq!(r4["session_id"], first_sid);
+            let out4 = r4["stdout"].as_str().unwrap();
+            assert!(
+                out4.contains("realhub:search:after-reload"),
+                "Hermes out4: {out4}"
+            );
+            assert!(out4.contains("has_ticket42=true"), "Hermes out4: {out4}");
+        }
+    }));
+
+    // Always tear down isolated Hermes gateway daemon cleanly!
+    {
+        let (lock, cvar) = &*slow_gate;
+        if let Ok(mut g) = lock.lock() {
+            *g = true;
+            cvar.notify_all();
+        }
+    }
+    let _ = Command::new(&hermes_bin)
+        .args(["gateway", "stop"])
+        .env("HERMES_HOME", &hermes_home)
+        .env("HERMES_DISABLE_LAZY_INSTALLS", "1")
+        .output();
+
+    stop_srv.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    let _ = srv_thread.join();
+
+    if let Err(payload) = test_result {
+        std::panic::resume_unwind(payload);
+    }
+    eprintln!("Real Hermes ACP end-to-end verification PASSED!");
+}

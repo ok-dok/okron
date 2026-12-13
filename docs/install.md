@@ -1,172 +1,109 @@
-# 安装
+# 安装与服务管理
 
-三种方式，按使用场景选。核心要求只有一条：**`okron` 在 PATH 上，且能 import 到 `okron`**。
+`v1.0.0` 起，`okron` 为**零外部运行时依赖的 Rust 原生单二进制**——内置 ACP 运行时、MCP Hub（`stdio` + Streamable `http`）与 SQLite Webhook 队列，无需安装 Python、`pipx` 或 `mcp` SDK。
 
-> 从 `0.10` 的 `okcron` 或更早的 `okdokit` 升级：`okcron` 命令、`OKCRON_*` / `OKDO_*` 环境变量、`~/.okcron` / `~/.okdokit` 目录都还能用（`okdo` 命令入口已移除，避免覆盖本机同名工具）；新安装用 `okron`、`OKRON_*`、`~/.okron`。迁移 0.10 状态目录只需 `mv ~/.okcron ~/.okron`，cron 里的 `okcron tick` 改成 `okron tick`。
+> 从 `0.x` Python 版或更早的 `okcron` / `okdokit` 升级：状态目录 `~/.okron`（以及回退目录 `~/.okcron`、`~/.okdokit`）下的 `agents/`、`mcp/`、`jobs/`、`gates/`、`secrets/`、`state/`、`runs/`、`webhook.sqlite3` 与 `OKRON_*` / `OKCRON_*` / `OKDO_*` 环境变量 **100% 原地兼容**，无需迁移任何 JSON 或数据库。若此前通过 `uv tool` 或 `pipx` 安装过旧版，先执行 `uv tool uninstall okron`（或 `pipx uninstall okron`），再安装 Rust 二进制即可。
 
-## pipx（推荐，单机日常）
+## 源码编译与全局安装（推荐）
 
-```bash
-pipx install "okron[hub]"
-okron --version
-```
-
-升级：
-
-```bash
-pipx upgrade okron
-```
-
-## uv / venv（开发或固定版本）
+需要 Rust 工具链（`rustc >= 1.80`）：
 
 ```bash
 git clone git@codeup.aliyun.com:65f3c291694f425d2772acd1/okron.git
 cd okron
-uv venv .venv --python 3.13
-source .venv/bin/activate
-uv pip install -e ".[hub,dev]"
-pytest -q
+
+# 编译 Release 单二进制、安装 okron（及 okcron 兼容软链）到 ~/.local/bin，并自动安装 Shell 补全
+make install
+
+okron --version
+okron doctor
 ```
 
-## 容器
+如需自定义安装目录（例如 `/usr/local/bin`）：
 
-镜像里装一次即可，注意状态目录要挂出来，否则重建即丢任务：
+```bash
+PREFIX=/usr/local/bin make install
+```
+
+也可直接使用 Cargo 安装二进制后再部署补全：
+
+```bash
+cargo install --path .
+okron completions --install
+```
+
+## Shell 命令自动补全（`okron completions`）
+
+`make install` 会自动执行 `okron completions --install`。你也可以随时手动安装或导出 `zsh` / `bash` / `fish` 补全脚本：
+
+```bash
+# 自动识别当前 $SHELL 并写入标准补全目录
+# - Zsh : 优先写入 /opt/homebrew/share/zsh/site-functions/_okron 或 /usr/local/share/zsh/site-functions/_okron，回退 ~/.zfunc/_okron
+# - Bash: ~/.local/share/bash-completion/completions/okron
+# - Fish: ~/.config/fish/completions/okron.fish
+okron completions --install
+
+# 显式指定目标 Shell 或自定义目录
+okron completions --install --shell zsh
+okron completions --install --shell bash --dir ~/.local/share/bash-completion/completions
+
+# 仅输出补全脚本到 stdout（例如在 ~/.zshrc 中动态加载）
+okron completions zsh
+```
+
+安装完成后，新开终端输入 `okron <TAB>`、`okron service <TAB>`、`okron agent add --preset <TAB>` 即可补全全部子命令与参数。
+
+## 系统服务自启与生命周期管理（`okron service`）
+
+`okron` 内置跨平台服务管理命令，在 **Linux** 上原生生成并调用 `systemd`（`okron-tick.service` + `okron-tick.timer` + `okron-webhook.service`），在 **macOS** 上原生生成并调用 `launchd`（`com.okron.tick.plist` + `com.okron.webhook.plist`）：
+
+```bash
+# 1. 生成服务单元、注册开机/登录自启并立即启动
+# 默认 --target auto：始终启用每分钟 tick 定时器；若已存在 webhook 密钥或 webhook 任务，自动一并启用 webhook 服务
+okron service enable
+
+# 2. 查看服务单元安装路径与当前活动状态
+okron service status
+
+# 3. 日常启停与重启
+okron service start
+okron service restart
+okron service restart --target webhook   # 仅重启 Webhook 常驻服务
+okron service stop
+
+# 4. 取消开机自启（加 --remove 同时删除生成的 unit/timer/plist 文件）
+okron service disable
+okron service disable --remove
+```
+
+进阶选项：
+
+- `--target auto|all|tick|webhook`：精确指定管理组件（例如尚未建任务但想提前拉起双方：`okron service enable --target all`）。
+- `--user`（默认）/ `--system`：Linux 默认写入 `~/.config/systemd/user/` 并调用 `systemctl --user`；服务器全局部署可传 `--system` 写入 `/etc/systemd/system/`。
+- `--port <PORT>` / `--workers <N>`：定制生成的 `okron-webhook.service` 监听端口（默认 `8787`）与并发工作线程数（默认 `4`）。
+- `--dry-run`：仅预览将写入的单元内容和将执行的 `systemctl` / `launchctl` 命令，不改动宿主机（支持跨平台预览，如在 macOS 上执行 `okron service enable --backend systemd --dry-run`）。
+
+## 容器部署
+
+多阶段构建后镜像内仅需单个静态/原生二进制：
 
 ```dockerfile
-FROM python:3.13-slim
-RUN pip install --no-cache-dir "okron[hub]"
+FROM rust:1.85-bookworm AS builder
+WORKDIR /src
+COPY . .
+RUN cargo build --release
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /src/target/release/okron /usr/local/bin/okron
 ENV OKRON_HOME=/data/okron
 VOLUME /data/okron
 ENTRYPOINT ["okron"]
 ```
 
-```bash
-docker run --rm -v okron:/data/okron okron doctor
-```
+## 凭据与安全边界
 
-容器里跑 `tick` 有两种方式：
-
-- 宿主机 cron 调 `docker run --rm -v okron:/data/okron okron tick`；
-- 容器内用 supervisor/cron 每分钟调一次。
-
-不要用 `sleep 60 && okron tick` 的循环——崩了会留幽灵进程，违背"调度器无常驻状态"的约定。
-
-## 依赖
-
-| 装法 | 依赖 |
-|---|---|
-| `okron`（核心） | 无第三方依赖，纯标准库 |
-| `okron[hub]` | `mcp>=1.10,<2`（只有 `mcp serve` / `call` 需要） |
-
-不装 `[hub]` 时，`okron tick`、`run`、`job`、`agent`、`mcp add/list/export` 全部可用；只有 `mcp serve` 和 `call` 会报缺少 SDK。
-
-## 首次配置
-
-```bash
-okron init                 # 建状态目录
-okron agent add claude --preset claude
-okron mcp add inbox --command /path/to/inbox-mcp   # 默认只读；需要写工具加 --read-write
-okron job add inbox-triage --schedule "*/30 * * * *" \
-  --gate inbox-triage --agent claude --prompt "处理新工单"
-```
-
-## 定时驱动
-
-`okron` 不常驻，靠外部定时器每分钟跑一次 `okron tick`。`tick` 本身是幂等的：本轮没到期的任务直接跳过。
-
-### macOS（launchd，推荐）
-
-macOS 的 cron 受 TCC 限制，也不继承登录会话的环境（PATH、凭据、GUI 权限），所以用 launchd：
-
-```bash
-cat > ~/Library/LaunchAgents/com.okron.tick.plist <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>com.okron.tick</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/path/to/okron</string>
-    <string>tick</string>
-  </array>
-  <key>StartInterval</key><integer>60</integer>
-  <key>RunAtLoad</key><false/>
-  <key>EnvironmentVariables</key>
-  <dict><key>OKRON_HOME</key><string>/Users/you/.okron</string></dict>
-  <key>StandardOutPath</key><string>/Users/you/.okron/tick.log</string>
-  <key>StandardErrorPath</key><string>/Users/you/.okron/tick.err.log</string>
-</dict>
-</plist>
-PLIST
-
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.okron.tick.plist
-launchctl print gui/$(id -u)/com.okron.tick | head -5   # 确认已加载
-```
-
-卸载：`launchctl bootout gui/$(id -u)/com.okron.tick && rm ~/Library/LaunchAgents/com.okron.tick.plist`。
-
-注意 `ProgramArguments` 里必须写 `okron` 的**绝对路径**（launchd 不读 shell 的 PATH）；换了安装位置要同步改。
-
-### Linux（cron）
-
-```cron
-* * * * *  /path/to/okron tick >> ~/.okron/tick.log 2>&1
-```
-
-`tick` 每分钟最多跑一轮，单任务单飞锁保证不会重叠执行。macOS 上如果装了 cron 但 `tick.log` 一直不更新，多半是 TCC 拦了 `/usr/sbin/cron`——给它「完全磁盘访问权限」，或改用上面的 launchd。
-
-## Webhook 常驻服务（可选）
-
-启用 `--schedule webhook` 任务时，`okron webhook serve` 仅绑定 `127.0.0.1`，由本机反向代理或隧道转发请求。可用 launchd（macOS）或 systemd（Linux）托管：
-
-### macOS（launchd）
-
-```xml
-<!-- ~/Library/LaunchAgents/com.okron.webhook.plist -->
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>com.okron.webhook</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/path/to/okron</string>
-    <string>webhook</string>
-    <string>serve</string>
-    <string>--port</string><string>8787</string>
-  </array>
-  <key>KeepAlive</key><true/>
-  <key>RunAtLoad</key><true/>
-  <key>StandardOutPath</key><string>/Users/you/.okron/webhook.log</string>
-  <key>StandardErrorPath</key><string>/Users/you/.okron/webhook.err.log</string>
-</dict>
-</plist>
-```
-
-### Linux（systemd user unit）
-
-```ini
-# ~/.config/systemd/user/okron-webhook.service
-[Unit]
-Description=okron loopback webhook dispatcher
-
-[Service]
-ExecStart=/path/to/okron webhook serve --port 8787 --workers 4
-Restart=on-failure
-RestartSec=3
-
-[Install]
-WantedBy=default.target
-```
-
-运行状况可通过 `okron doctor`（查看服务运行态、密钥有效性与队列积压）和 `okron webhook prune --keep 500` 维护。
-
-## 凭据
-
-连接凭据放在 `$OKRON_HOME/secrets/<server>.json`，权限 0600（权限过宽会在 `log.jsonl` 里记一条 `secrets_permissions` 告警）。
-
-推荐结构，stdio 与 http 都能读懂：
+连接凭据放在 `$OKRON_HOME/secrets/<server>.json`，Webhook 签名密钥放在 `$OKRON_HOME/secrets/webhook[-<job>].key`，权限均为 `0600`（权限过宽会在 `log.jsonl` 记录告警并在 `okron doctor` 中提示）。
 
 ```json
 {
@@ -175,36 +112,22 @@ WantedBy=default.target
 }
 ```
 
-扁平写法仍然可用，按传输类型解释：stdio 全部当环境变量，http 全部当请求头。嵌套值会被跳过并记日志，不会把 `str(dict)` 塞进环境变量。`env`/`headers` 写成了非对象（字符串、数组）同样只跳过并记 `secrets_bad_shape`，不会让连接崩掉。
+- 凭据仅由 `okron` 进程读取，不注入门控脚本的 `env`/`argv`，也不会被 `mcp export` 或 `tools/list` 暴露。
+- `notify_command` 由 `/bin/sh -c` 执行（run record 从 stdin 传入），只应填写受信任的本地命令，切勿拼接外部不受控输入。
 
-凭据只由 okron 进程读取，不进入门控脚本的 env/argv，也不会被 `mcp export` 导出。
-
-⚠️ 边界：门控脚本会继承调用它的进程（你的 shell / cron）的**全部**环境变量。okron 只保证 secrets 文件不被注入门控；如果你在 shell 里 `export` 了 token，门控读得到。不要给 cron 配全局凭据，也不要把长期 token 放在 `~/.zshenv`。
-
-`notify_command` 由 `/bin/sh -c` 执行（run record 从 stdin 传入），只应填你自己写的命令，不要拼接外部输入。
-
-## 迁移：`sse` 传输已移除
-
-HTTP+SSE 在 2025-03-26 被规范弃用，`okron` 只支持 `stdio` 和 `http`。旧的 `$OKRON_HOME/mcp/*.json` 里如果还留着 `"transport": "sse"`，`okron call` 和 `okron mcp export` 会直接拒绝并提示重加，不会静默按 http 连接。迁移方式：
-
-```bash
-okron mcp remove old
-okron mcp add old --url https://example.com/mcp    # 默认 --transport http
-```
-
-## 目录
+## 状态目录结构
 
 ```
 $OKRON_HOME/            # 默认 ~/.okron
-├── agents/            # harness 定义
-├── mcp/               # 上游 server 定义（不含凭据）
+├── agents/            # Agent 执行器定义
+├── mcp/               # 上游 MCP server 定义（不含敏感凭据）
 ├── jobs/              # 任务定义（cron / interval / webhook）
-├── state/             # 门控状态（水位线、跳过计数）与 state/webhook/<job>.json 会话检查点
-├── runs/              # 每次执行的 run record
-├── locks/             # 单飞锁与 webhook.serve 实例锁
-├── generated/         # mcp export 的产物（弃用中）
-├── secrets/           # hub 持有的凭据与 webhook.key，0600
-├── gates/             # 项目自己的门控脚本
-├── webhook.sqlite3    # Webhook 事件持久队列（启用 webhook 时创建，0600）
-└── log.jsonl          # 审计日志（门控判定、运行、调用）
+├── state/             # 门控状态（水位线、跳过计数、断路器）与 state/webhook/<job>.json 会话检查点
+├── runs/              # 每次执行的 run record 快照
+├── locks/             # 任务级单飞锁与 webhook.serve 单实例锁
+├── generated/         # mcp export 产物（兼容保留）
+├── secrets/           # MCP 凭据与 webhook[-<job>].key（严格 0600）
+├── gates/             # 本地门控脚本
+├── webhook.sqlite3    # Webhook 事件持久化去重队列（0600）
+└── log.jsonl          # 结构化审计日志（满 5 MiB 自动轮转）
 ```

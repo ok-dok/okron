@@ -25,32 +25,53 @@ cron + Agent 的常见形态是"到点就起一整轮会话"：system prompt、�
 
 ## 状态
 
-- `src/`：v1 包（0.16.0），规格见 `openspec/specs/`，变更已归档。
-- 测试：`pytest`（221 条）；规格校验：`openspec validate --all --strict`。
+- **架构**：Rust 单二进制（`v1.0.0`，零 Python / Node 运行时依赖，内置 MCP Hub、ACP JSON-RPC 运行时与 SQLite Webhook 队列）。
+- **规格与验证**：规格见 `openspec/specs/`（`openspec validate --all --strict`）；自动化测试见 `tests/*.rs`（`cargo test`，含本机真实 OpenCode ACP 与 Hermes ACP 端到端验收）。
 
 ## 快速开始
 
 ```bash
-# 注册执行者与 MCP server
+# 1. 编译安装到 ~/.local/bin 并自动安装当前 Shell 的 Tab 命令补全
+make install
+
+# 2. 初始化状态目录与环境体检
+okron init && okron doctor
+
+# 3. 注册执行者与 MCP server
 okron agent add claude --preset claude
+okron agent add coder --preset opencode-acp --mcp-hub gate
 okron mcp add inbox --command /path/to/inbox-mcp   # 默认只读；需要写工具加 --read-write
 
-# 先写门控：stdout 最后一行是判定；没这个文件 `job add --gate` 会拒绝
+# 4. 编写门控脚本：stdout 最后一行输出判定 JSON
 mkdir -p ~/.okron/gates
-cat > ~/.okron/gates/inbox-triage.py <<'PY'
-print('{"v":1,"decision":"skip","reason":"inbox empty"}')
-PY
-chmod +x ~/.okron/gates/inbox-triage.py
+cat > ~/.okron/gates/inbox-triage.sh <<'SH'
+#!/bin/sh
+echo '{"v":1,"decision":"skip","reason":"inbox empty"}'
+SH
+chmod +x ~/.okron/gates/inbox-triage.sh
 
-# 注册任务：每 30 分钟问一次"有新工单吗"
+# 5. 注册定时任务：每 30 分钟问一次"有新工单吗"
 okron job add inbox-triage \
   --schedule "*/30 * * * *" \
   --gate inbox-triage \
-  --agent claude \
+  --agent coder \
   --prompt "处理新工单"
 
-# 由系统 cron 每分钟驱动（--quiet：没到期任务时不写 tick.log）
-* * * * *  okron tick --quiet >> ~/.okron/tick.log 2>&1
+# 6. 一键注册系统后台自启服务（Linux systemd unit+timer / macOS launchd）并查看状态
+okron service enable
+okron service status
+```
+
+常用服务运维与补全命令：
+
+```bash
+okron service enable             # 注册开机/登录自启并立即启动（智能识别 tick 与 webhook）
+okron service start              # 启动后台服务
+okron service restart            # 重启后台服务（如更新配置后重启 webhook）
+okron service stop               # 停止后台服务
+okron service status             # 查看服务单元安装路径与当前运行态
+okron service disable --remove   # 取消自启并移除 unit/timer/plist 文件
+okron completions --install      # 自动识别 zsh/bash/fish 并安装 Tab 命令补全
 ```
 
 内置 harness preset，等价的原始命令如下：

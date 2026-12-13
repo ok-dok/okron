@@ -2,9 +2,7 @@
 
 ## Purpose
 把 MCP 的定义、连接与凭据收敛到单一入口：Agent 只认识一个 stdio 条目，门控只通过 CLI 取数，长期凭据不再散落在每个宿主的凭据库里。
-
 ## Requirements
-
 ### Requirement: 注册 MCP server 定义
 
 系统 MUST 支持注册、查询、移除 MCP server 定义，传输类型支持 `stdio` 与 `http`（Streamable HTTP）。HTTP+SSE 传输已于 2025-03-26 弃用，系统 MUST NOT 接受 `sse` 传输类型：注册时拒绝，历史定义在连接与导出时也 MUST 拒绝并给出迁移提示，MUST NOT 静默按其它传输处理。每条定义 MUST 带有 `read_only` 标记，缺省为 `true`；`read_only=true` 的定义不得声明写工具。
@@ -83,3 +81,13 @@ hub MUST 支持至少两种工具面：`gate` 只暴露 `read_only` 工具，`ag
 - **WHEN** 三个上游中有一个启动失败
 - **THEN** 其余两个的工具仍可列出与调用
 - **AND** 失败上游的工具调用返回明确错误并记录原因
+
+### Requirement: 单二进制内置 MCP Hub 与一次性调用
+
+`okron mcp serve` 与 `okron call` MUST 直接内置于 `okron` 二进制中，无需额外安装外部 Python MCP SDK，同时支持 `stdio` 与 Streamable `http` 上游传输。
+
+#### Scenario: 无 Python SDK 环境下运行 Hub
+
+- **WHEN** 仅分发单个 `okron` 二进制并执行 `okron mcp serve` 或 `okron call`
+- **THEN** 无需外部 Python 包即可连接上游 MCP 服务并按策略过滤与审计调用
+

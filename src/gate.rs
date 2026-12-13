@@ -1,0 +1,600 @@
+//! GATE/1 本地门控判定引擎：水位线、跳过预算、失败策略、指数退避断路器与三种宿主输出协议。
+
+use crate::core;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::io::Read;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub const PROTOCOLS: [&str; 3] = ["hermes", "exit", "json"];
+const MAX_CONTEXT_CHARS: usize = 8192;
+
+pub fn resolve_gate(name: &str) -> Result<PathBuf, String> {
+    if name.contains('/') || name.starts_with('.') || name.is_empty() {
+        return Err(format!("okron: illegal gate name {name:?}"));
+    }
+    let dirs = core::gate_dirs();
+    for root in &dirs {
+        let base = core::expand_tilde(root);
+        for cand in [
+            base.join(name),
+            base.join(format!("{name}.py")),
+            base.join(format!("{name}.sh")),
+        ] {
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    let joined = dirs
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!("okron: no gate {name:?} in {joined}"))
+}
+
+pub fn gate_state_path(name: &str) -> PathBuf {
+    core::home().join("state").join(format!("{name}.json"))
+}
+
+pub fn load_gate_state(name: &str) -> Map<String, Value> {
+    match core::read_json(&gate_state_path(name)) {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    }
+}
+
+pub fn save_gate_state(name: &str, st: &Map<String, Value>) {
+    let _ = core::write_json(&gate_state_path(name), st);
+}
+
+pub struct ScriptOutput {
+    pub ok: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub ms: u64,
+    pub returncode: i32,
+}
+
+pub fn run_gate_script(
+    name: &str,
+    gate: &Path,
+    st: &Map<String, Value>,
+    env_extra: Option<&HashMap<String, String>>,
+) -> ScriptOutput {
+    let timeout_s = core::env_float("OKRON_TIMEOUT", 20.0).max(0.1);
+    let max_output = core::env_int("OKRON_MAX_OUTPUT", 8192).max(256) as usize;
+    let overlap = core::env_int("OKRON_OVERLAP", 300) as f64;
+
+    let last_admit = st
+        .get("last_admit_at")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let effective_admit = (last_admit - overlap).max(0.0);
+
+    let mut cmd = Command::new(gate);
+    if let Some(parent) = gate.parent() {
+        if !parent.as_os_str().is_empty() {
+            cmd.current_dir(parent);
+        }
+    }
+    let cursor_str = st
+        .get("cursor")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("GATE_NAME", name)
+        .env("GATE_STATE", core::home().join("state"))
+        .env("GATE_CURSOR", &cursor_str)
+        .env("OKRON_CURSOR", &cursor_str)
+        .env("GATE_NOW", (core::now_epoch_f64() as i64).to_string())
+        .env("GATE_LAST_ADMIT", core::iso(Some(effective_admit)))
+        .env("GATE_LAST_ADMIT_TS", (effective_admit as i64).to_string());
+    if let Some(extra) = env_extra {
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+    }
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+
+    let started = Instant::now();
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(exc) => {
+            return ScriptOutput {
+                ok: false,
+                stdout: String::new(),
+                stderr: format!("spawn failed: {exc}"),
+                ms: 0,
+                returncode: -1,
+            }
+        }
+    };
+
+    let pid = child.id() as i32;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = stderr_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let deadline = started + Duration::from_secs_f64(timeout_s);
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    unsafe {
+                        libc::killpg(pid, libc::SIGKILL);
+                    }
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break None,
+        }
+    };
+
+    let out_raw = out_handle.join().unwrap_or_default();
+    let err_raw = err_handle.join().unwrap_or_default();
+    let ms = started.elapsed().as_millis() as u64;
+    let rc = if timed_out {
+        -9
+    } else {
+        status.and_then(|s| s.code()).unwrap_or(-1)
+    };
+    let ok = !timed_out && rc == 0;
+    let err_msg = if timed_out {
+        format!("timeout after {timeout_s:.0}s")
+    } else {
+        let trimmed = err_raw.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else if ok {
+            String::new()
+        } else {
+            format!("exit {rc}")
+        }
+    };
+    let (out_tail, _) = core::truncate_tail_chars(&out_raw, max_output);
+    let (err_tail, _) = core::truncate_tail_chars(&err_msg, 800);
+
+    ScriptOutput {
+        ok,
+        stdout: out_tail,
+        stderr: err_tail,
+        ms,
+        returncode: rc,
+    }
+}
+
+pub fn parse_verdict(stdout: &str) -> Option<Map<String, Value>> {
+    let last_line = stdout
+        .lines()
+        .rev()
+        .find(|ln| !ln.trim().is_empty())?
+        .trim();
+    let raw: Value = serde_json::from_str(last_line).ok()?;
+    let mut map = raw.as_object()?.clone();
+    if map.contains_key("wakeAgent") && !map.contains_key("decision") {
+        let wake = map.get("wakeAgent").and_then(Value::as_bool) != Some(false);
+        let ctx = map.get("context").cloned().unwrap_or(Value::Null);
+        let mut legacy = Map::new();
+        legacy.insert("v".to_string(), json!(0));
+        legacy.insert(
+            "decision".to_string(),
+            json!(if wake { "run" } else { "skip" }),
+        );
+        legacy.insert("reason".to_string(), json!("legacy wakeAgent"));
+        legacy.insert("context".to_string(), ctx);
+        return Some(legacy);
+    }
+    let decision = map.get("decision").and_then(Value::as_str)?.to_lowercase();
+    if decision != "run" && decision != "skip" {
+        return None;
+    }
+    map.insert("decision".to_string(), Value::String(decision));
+    Some(map)
+}
+
+pub fn verdict_problem(verdict: &Map<String, Value>) -> Option<String> {
+    if let Some(nb) = verdict.get("not_before") {
+        if !nb.is_null() && !nb.is_number() {
+            return Some(format!(
+                "not_before must be epoch seconds (number), got {}",
+                core::json_type_name(nb)
+            ));
+        }
+    }
+    if let Some(budget) = verdict.get("max_consecutive_skips") {
+        if !budget.is_null() {
+            match budget.as_i64() {
+                Some(n) if n >= 0 && !budget.is_boolean() => {}
+                _ => {
+                    return Some(format!(
+                        "max_consecutive_skips must be a non-negative integer, got {budget}"
+                    ))
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn format_context(ctx: Option<&Value>) -> String {
+    let Some(val) = ctx else {
+        return String::new();
+    };
+    match val {
+        Value::Null => String::new(),
+        Value::String(s) => s.trim_end().to_string(),
+        Value::Array(arr) if arr.is_empty() => String::new(),
+        Value::Object(map) if map.is_empty() => String::new(),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| match v {
+                Value::String(s) => format!("- {k}: {s}"),
+                other => format!(
+                    "- {k}: {}",
+                    serde_json::to_string(other).unwrap_or_default()
+                ),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+pub fn clip_context(ctx: &Value) -> Value {
+    if ctx.is_null() {
+        return Value::Null;
+    }
+    let text = match ctx {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    };
+    if text.chars().count() <= MAX_CONTEXT_CHARS {
+        return ctx.clone();
+    }
+    let head = core::truncate_head_chars(&text, MAX_CONTEXT_CHARS);
+    Value::String(format!("{head}…(truncated)"))
+}
+
+pub fn error_code(err: &str) -> &'static str {
+    let lower = err.to_lowercase();
+    if lower.starts_with("timeout") {
+        "timeout"
+    } else if lower.contains("invalid verdict") || lower.contains("unparseable") {
+        "parse_error"
+    } else {
+        "crashed"
+    }
+}
+
+pub fn decide(
+    name: &str,
+    gate: &Path,
+    st: &Map<String, Value>,
+    env_extra: Option<&HashMap<String, String>>,
+) -> Map<String, Value> {
+    let now = core::now_epoch_f64();
+    let nb = st.get("not_before").and_then(Value::as_f64).unwrap_or(0.0);
+    if nb > now {
+        let mut m = Map::new();
+        m.insert("decision".to_string(), json!("skip"));
+        m.insert(
+            "reason".to_string(),
+            json!(format!("backoff until {}", core::iso(Some(nb)))),
+        );
+        m.insert("context".to_string(), Value::Null);
+        m.insert("ms".to_string(), json!(0));
+        m.insert("error".to_string(), json!(""));
+        m.insert("source".to_string(), json!("backoff"));
+        return m;
+    }
+
+    let mut run = run_gate_script(name, gate, st, env_extra);
+    let mut verdict = if run.ok {
+        parse_verdict(&run.stdout)
+    } else {
+        None
+    };
+    if let Some(ref v) = verdict {
+        if let Some(problem) = verdict_problem(v) {
+            verdict = None;
+            run.stderr = format!("invalid verdict: {problem}");
+        }
+    }
+
+    let skip_exit = core::env_int("OKRON_SKIP_EXIT", 10) as i32;
+    if verdict.is_none() && run.returncode == skip_exit && run.stdout.trim().is_empty() {
+        let mut m = Map::new();
+        m.insert("v".to_string(), json!(0));
+        m.insert("decision".to_string(), json!("skip"));
+        m.insert(
+            "reason".to_string(),
+            json!(format!("exit {} (no-work)", run.returncode)),
+        );
+        verdict = Some(m);
+    } else if verdict.is_none() && run.ok && run.stdout.trim().is_empty() {
+        let mut m = Map::new();
+        m.insert("v".to_string(), json!(0));
+        m.insert("decision".to_string(), json!("skip"));
+        m.insert("reason".to_string(), json!("empty output (no-work)"));
+        verdict = Some(m);
+    }
+
+    let Some(mut v) = verdict else {
+        let detail = if run.stderr.is_empty() {
+            "unparseable verdict".to_string()
+        } else {
+            run.stderr
+        };
+        let errors = st
+            .get("consecutive_errors")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            + 1;
+        let limit = core::env_int("OKRON_MAX_ERRORS", 3).max(1);
+        let code = error_code(&detail);
+        if errors >= limit {
+            let base = core::env_float("OKRON_ERROR_BACKOFF", 300.0).max(1.0);
+            let exp = (errors - limit).min(4) as u32;
+            let backoff = base * (2f64.powi(exp as i32));
+            let until = now + backoff;
+            let mut m = Map::new();
+            m.insert("decision".to_string(), json!("skip"));
+            m.insert(
+                "reason".to_string(),
+                json!(format!(
+                    "circuit open: {errors} consecutive errors, retry after {}",
+                    core::iso(Some(until))
+                )),
+            );
+            m.insert("context".to_string(), Value::Null);
+            m.insert("ms".to_string(), json!(run.ms));
+            m.insert("error".to_string(), json!(detail));
+            m.insert("source".to_string(), json!("circuit"));
+            m.insert("errors".to_string(), json!(errors));
+            m.insert("opened".to_string(), json!(errors == limit));
+            m.insert("code".to_string(), json!(code));
+            m.insert("exit".to_string(), json!(run.returncode));
+            m.insert("not_before".to_string(), json!(until));
+            return m;
+        }
+        let open_policy = core::on_error_policy() != "closed";
+        let mut m = Map::new();
+        m.insert(
+            "decision".to_string(),
+            json!(if open_policy { "run" } else { "skip" }),
+        );
+        m.insert(
+            "reason".to_string(),
+            json!(if open_policy {
+                "gate error → wake (fail-open)"
+            } else {
+                "gate error → skip (fail-closed)"
+            }),
+        );
+        m.insert("context".to_string(), Value::Null);
+        m.insert("ms".to_string(), json!(run.ms));
+        m.insert("error".to_string(), json!(detail));
+        m.insert("source".to_string(), json!("error"));
+        m.insert("errors".to_string(), json!(errors));
+        m.insert("code".to_string(), json!(code));
+        m.insert("exit".to_string(), json!(run.returncode));
+        return m;
+    };
+
+    v.insert("ms".to_string(), json!(run.ms));
+    v.insert("error".to_string(), json!(""));
+    v.insert("source".to_string(), json!("gate"));
+    if let Some(ctx) = v.get("context").cloned() {
+        if !ctx.is_null() {
+            v.insert("context".to_string(), clip_context(&ctx));
+        }
+    }
+
+    let default_budget = core::env_int("OKRON_MAX_SKIPS", 6);
+    let budget = v
+        .get("max_consecutive_skips")
+        .and_then(Value::as_i64)
+        .filter(|&b| b > 0)
+        .unwrap_or(default_budget);
+    let consecutive_skips = st
+        .get("consecutive_skips")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if v.get("decision").and_then(Value::as_str) == Some("skip") && consecutive_skips >= budget {
+        v.insert("decision".to_string(), json!("run"));
+        v.insert(
+            "reason".to_string(),
+            json!(format!("skip budget exhausted ({budget})")),
+        );
+        v.insert("source".to_string(), json!("budget"));
+    }
+    v
+}
+
+pub fn apply_gate_state(
+    mut st: Map<String, Value>,
+    verdict: &Map<String, Value>,
+) -> Map<String, Value> {
+    let now = core::now_epoch_f64();
+    let decision = verdict
+        .get("decision")
+        .and_then(Value::as_str)
+        .unwrap_or("skip");
+    let reason = verdict.get("reason").and_then(Value::as_str).unwrap_or("");
+    let ms = verdict.get("ms").and_then(Value::as_u64).unwrap_or(0);
+
+    st.insert("last_decision".to_string(), json!(decision));
+    st.insert("last_reason".to_string(), json!(reason));
+    st.insert("last_evaluated_at".to_string(), json!(now));
+    st.insert("last_duration_ms".to_string(), json!(ms));
+
+    match verdict.get("source").and_then(Value::as_str) {
+        Some("error") => {
+            let errs = st
+                .get("consecutive_errors")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                + 1;
+            let err_text = verdict.get("error").and_then(Value::as_str).unwrap_or("");
+            st.insert("consecutive_errors".to_string(), json!(errs));
+            st.insert(
+                "last_error".to_string(),
+                json!(core::truncate_head_chars(err_text, 400)),
+            );
+        }
+        Some("circuit") => {
+            let errs = verdict
+                .get("errors")
+                .and_then(Value::as_i64)
+                .or_else(|| st.get("consecutive_errors").and_then(Value::as_i64))
+                .unwrap_or(0);
+            st.insert("consecutive_errors".to_string(), json!(errs));
+        }
+        Some("gate") => {
+            st.insert("consecutive_errors".to_string(), json!(0));
+            st.remove("last_error");
+        }
+        _ => {}
+    }
+
+    if decision == "run" {
+        let total_runs = st.get("total_runs").and_then(Value::as_i64).unwrap_or(0) + 1;
+        st.insert("consecutive_skips".to_string(), json!(0));
+        st.insert("last_admit_at".to_string(), json!(now));
+        st.insert("total_runs".to_string(), json!(total_runs));
+        st.remove("not_before");
+    } else {
+        let skips = st
+            .get("consecutive_skips")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            + 1;
+        let total_skips = st.get("total_skips").and_then(Value::as_i64).unwrap_or(0) + 1;
+        st.insert("consecutive_skips".to_string(), json!(skips));
+        st.insert("total_skips".to_string(), json!(total_skips));
+        if let Some(nb) = verdict.get("not_before").and_then(Value::as_f64) {
+            if nb > 0.0 {
+                st.insert("not_before".to_string(), json!(nb));
+            }
+        }
+    }
+    st
+}
+
+pub fn evaluate_gate(
+    name: &str,
+    env_extra: Option<&HashMap<String, String>>,
+) -> Result<Map<String, Value>, String> {
+    let _ = core::ensure_dirs();
+    let _guard = core::file_lock(&format!("gate-{name}"));
+    let gate_path = resolve_gate(name)?;
+    let st = load_gate_state(name);
+    let mut verdict = decide(name, &gate_path, &st, env_extra);
+    let updated = apply_gate_state(st, &verdict);
+    save_gate_state(name, &updated);
+
+    let err_short = core::truncate_head_chars(
+        verdict.get("error").and_then(Value::as_str).unwrap_or(""),
+        200,
+    );
+    core::append_log(json!({
+        "kind": "gate",
+        "gate": name,
+        "decision": verdict.get("decision").and_then(Value::as_str).unwrap_or("skip"),
+        "reason": verdict.get("reason").and_then(Value::as_str).unwrap_or(""),
+        "source": verdict.get("source").and_then(Value::as_str).unwrap_or(""),
+        "code": verdict.get("code").and_then(Value::as_str).unwrap_or(""),
+        "ms": verdict.get("ms").and_then(Value::as_u64).unwrap_or(0),
+        "error": err_short,
+    }));
+
+    if verdict.get("source").and_then(Value::as_str) == Some("circuit")
+        && verdict.get("opened").and_then(Value::as_bool) == Some(true)
+    {
+        let last_err = core::truncate_head_chars(
+            updated
+                .get("last_error")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            200,
+        );
+        core::append_log(json!({
+            "kind": "alert",
+            "code": "circuit_open",
+            "gate": name,
+            "message": verdict.get("reason").and_then(Value::as_str).unwrap_or(""),
+            "errors": updated.get("consecutive_errors").and_then(Value::as_i64).unwrap_or(0),
+            "retry_at": core::iso(verdict.get("not_before").and_then(Value::as_f64)),
+            "last_error": last_err,
+        }));
+    }
+
+    verdict.insert("gate".to_string(), json!(name));
+    Ok(verdict)
+}
+
+pub fn emit(verdict: &Map<String, Value>, protocol: &str) -> i32 {
+    let proto = if PROTOCOLS.contains(&protocol) {
+        protocol
+    } else {
+        "hermes"
+    };
+    let run = verdict.get("decision").and_then(Value::as_str) == Some("run");
+    if proto == "json" {
+        println!(
+            "{}",
+            serde_json::to_string(verdict).unwrap_or_else(|_| "{}".to_string())
+        );
+        return 0;
+    }
+    let body = if run {
+        format_context(verdict.get("context"))
+    } else {
+        String::new()
+    };
+    if !body.is_empty() {
+        println!("{body}");
+    }
+    if proto == "hermes" {
+        println!("{}", json!({"wakeAgent": run}));
+        return 0;
+    }
+    if run {
+        0
+    } else {
+        core::env_int("OKRON_SKIP_EXIT", 10) as i32
+    }
+}
