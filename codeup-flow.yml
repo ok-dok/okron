@@ -32,8 +32,13 @@ stages:
             with:
               run: |
                 set -euo pipefail
+                # 测试用 python3 跑 tests/fixtures/fake_acp.py 与 fake_mcp.py；
+                # 镜像一般自带 cc（rusqlite 要编 C）却不一定带 python3，缺了测试直接 error。
+                if ! command -v python3 >/dev/null 2>&1; then
+                  yum install -y python3
+                fi
                 if ! command -v cc >/dev/null 2>&1; then
-                  yum install -y gcc make python3
+                  yum install -y gcc make
                 fi
                 # 镜像自带的 cargo 可能是 1.87（实测），低于依赖树要求的 1.88；
                 # 只有当 rustup 存在时 toolchain 才是可控的，所以无条件走 rustup。
