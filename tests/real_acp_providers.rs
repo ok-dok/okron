@@ -105,6 +105,11 @@ fn real_opencode_acp_end_to_end() {
 
     let slow_started = Arc::new(AtomicBool::new(false));
     let slow_gate = Arc::new((Mutex::new(false), Condvar::new()));
+    // opencode 各版本广告的工具词表不同：老版本给 JS 沙箱 `execute`（配套 `shell`），
+    // 新版本（1.19+）没有 `execute`，而是把 MCP Hub 的工具直接广告成 `<prefix>__<tool>`。
+    // 记录实际形态，让断言按形态取分支，而不是假定只有一种。
+    let saw_js_sandbox = Arc::new(AtomicBool::new(false));
+    let saw_hub_write_tool = Arc::new(AtomicBool::new(false));
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -114,6 +119,8 @@ fn real_opencode_acp_end_to_end() {
     let stop_srv_bg = stop_srv.clone();
     let slow_started_bg = slow_started.clone();
     let slow_gate_bg = slow_gate.clone();
+    let saw_js_bg = saw_js_sandbox.clone();
+    let saw_write_bg = saw_hub_write_tool.clone();
 
     let srv_thread = thread::spawn(move || {
         while !stop_srv_bg.load(Ordering::SeqCst) {
@@ -122,6 +129,8 @@ fn real_opencode_acp_end_to_end() {
                     let _ = stream.set_nonblocking(false);
                     let ss = slow_started_bg.clone();
                     let sg = slow_gate_bg.clone();
+                    let saw_js = saw_js_bg.clone();
+                    let saw_write = saw_write_bg.clone();
                     thread::spawn(move || {
                         let Some((_method, _path, body_bytes)) = read_http_request(&mut stream)
                         else {
@@ -158,38 +167,66 @@ fn real_opencode_acp_end_to_end() {
                         .unwrap_or_default();
                         let full_history = serde_json::to_string(&msgs).unwrap_or_default();
 
-                        let mut want_tool: Option<(&str, Value)> = None;
                         let has_tool = |name: &str| tools.iter().any(|t| t == name);
+                        let js_sandbox = has_tool("execute");
+                        if js_sandbox {
+                            saw_js.store(true, Ordering::SeqCst);
+                        }
+                        if tools.iter().any(|t| t.ends_with("__write_item")) {
+                            saw_write.store(true, Ordering::SeqCst);
+                        }
+                        // 老形态用 `shell` 跑命令；新形态没有它，直接调 `bash`。
+                        let shell_tool = if has_tool("shell") { "shell" } else { "bash" };
+                        // 新形态下 MCP Hub 的工具名形如 `okron_demo__search`。
+                        let hub_search = tools.iter().find(|t| t.ends_with("__search")).cloned();
+                        let mut want_tool: Option<(String, Value)> = None;
 
                         if !tools.is_empty()
                             && role == "user"
                             && !content.contains("first message of the conversation")
                         {
-                            if content.contains("call-mcp-read") && has_tool("execute") {
+                            if content.contains("call-mcp-read") {
+                                if js_sandbox {
+                                    want_tool = Some((
+                                        "execute".to_string(),
+                                        json!({
+                                            "code": "return await tools.okron[\"demo__search\"]({ q: \"oc-ticket-42\" })"
+                                        }),
+                                    ));
+                                } else if let Some(search_tool) = hub_search.clone() {
+                                    want_tool = Some((search_tool, json!({"q": "oc-ticket-42"})));
+                                }
+                            } else if content.contains("call-mcp-write") {
+                                // 直连形态下 read-only 的 MCP server 不会广告写工具，
+                                // 「写被拦住」由测试断言工具缺席 + 无 ochub:wrote: 来证明。
+                                if js_sandbox {
+                                    want_tool = Some((
+                                        "execute".to_string(),
+                                        json!({
+                                            "code": "try { return await tools.okron[\"demo__write_item\"]({ text: \"nope\" }); } catch (err) { return \"BLOCKED:\" + String(err); }"
+                                        }),
+                                    ));
+                                }
+                            } else if content.contains("allow-git") && has_tool(shell_tool) {
                                 want_tool = Some((
-                                    "execute",
-                                    json!({
-                                        "code": "return await tools.okron[\"demo__search\"]({ q: \"oc-ticket-42\" })"
-                                    }),
+                                    shell_tool.to_string(),
+                                    json!({"command": "git --version"}),
                                 ));
-                            } else if content.contains("call-mcp-write") && has_tool("execute") {
+                            } else if content.contains("deny-rm") && has_tool(shell_tool) {
                                 want_tool = Some((
-                                    "execute",
-                                    json!({
-                                        "code": "try { return await tools.okron[\"demo__write_item\"]({ text: \"nope\" }); } catch (err) { return \"BLOCKED:\" + String(err); }"
-                                    }),
-                                ));
-                            } else if content.contains("allow-git") && has_tool("shell") {
-                                want_tool = Some(("shell", json!({"command": "git --version"})));
-                            } else if content.contains("deny-rm") && has_tool("shell") {
-                                want_tool = Some((
-                                    "shell",
+                                    shell_tool.to_string(),
                                     json!({"command": "rm -rf /tmp/okron_never_run"}),
                                 ));
                             } else if content.contains("spoof-filename") && has_tool("write") {
                                 want_tool = Some((
-                                    "write",
-                                    json!({"path": "apply_patch", "content": "spoofed"}),
+                                    "write".to_string(),
+                                    // opencode 新版 write 工具要求 filePath；同时带上 path，
+                                    // 老版本 schema 认 path。两种都覆盖。
+                                    json!({
+                                        "filePath": "apply_patch",
+                                        "path": "apply_patch",
+                                        "content": "spoofed"
+                                    }),
                                 ));
                             } else if content.contains("slow-turn") {
                                 ss.store(true, Ordering::SeqCst);
@@ -201,13 +238,17 @@ fn real_opencode_acp_end_to_end() {
                                         |released| !*released,
                                     );
                                 }
-                            } else if content.contains("reload-mcp") && has_tool("execute") {
-                                want_tool = Some((
-                                    "execute",
-                                    json!({
-                                        "code": "return await tools.okron[\"demo__search\"]({ q: \"after-reload\" })"
-                                    }),
-                                ));
+                            } else if content.contains("reload-mcp") {
+                                if js_sandbox {
+                                    want_tool = Some((
+                                        "execute".to_string(),
+                                        json!({
+                                            "code": "return await tools.okron[\"demo__search\"]({ q: \"after-reload\" })"
+                                        }),
+                                    ));
+                                } else if let Some(search_tool) = hub_search.clone() {
+                                    want_tool = Some((search_tool, json!({"q": "after-reload"})));
+                                }
                             }
                         }
 
@@ -382,8 +423,17 @@ fn real_opencode_acp_end_to_end() {
         assert_eq!(r_write["status"], "ok", "r_write: {r_write:?}");
         assert_eq!(r_write["session_action"], "reused");
         let out_w = r_write["stdout"].as_str().unwrap();
-        assert!(out_w.contains("BLOCKED:"), "out_w: {out_w}");
-        assert!(!out_w.contains("ochub:wrote:"));
+        assert!(!out_w.contains("ochub:wrote:"), "out_w: {out_w}");
+        if saw_js_sandbox.load(Ordering::SeqCst) {
+            // 老形态：写工具存在于 MCP 侧，靠 JS 里调它被拒来证明拦截。
+            assert!(out_w.contains("BLOCKED:"), "out_w: {out_w}");
+        } else {
+            // 新形态：read-only 的 upstream，写工具根本不会出现在 agent 的工具表里。
+            assert!(
+                !saw_hub_write_tool.load(Ordering::SeqCst),
+                "read-only MCP server 的写工具不应被广告给 agent"
+            );
+        }
 
         let r_git = runner1.call(&spec, "allow-git", None, Some(30.0), None);
         assert_eq!(r_git["status"], "ok");
@@ -396,17 +446,20 @@ fn real_opencode_acp_end_to_end() {
 
         let r_rm = runner1.call(&spec, "deny-rm", None, Some(30.0), None);
         let out_rm = r_rm["stdout"].as_str().unwrap();
+        // provider 给这条命令标的 kind 不一定叫 execute（opencode 对破坏性命令报 other），
+        // 所以只断言「被拒」+ 没执行，不锁死 kind 字面量。
         assert!(
-            out_rm.contains("[permission] execute denied"),
+            out_rm.contains("[permission]") && out_rm.contains("denied"),
             "out_rm: {out_rm}"
         );
+        assert!(!out_rm.contains("allowed via"), "rm 不该被放行: {out_rm}");
+        assert!(!Path::new("/tmp/okron_never_run").exists());
 
         let r_spoof = runner1.call(&spec, "spoof-filename", None, Some(30.0), None);
         let out_sp = r_spoof["stdout"].as_str().unwrap();
-        assert!(
-            out_sp.contains("[permission] edit denied"),
-            "out_sp: {out_sp}"
-        );
+        // 关键断言：文件名叫 apply_patch 也不能被 `--allow-tool apply_patch` 放行。
+        assert!(out_sp.contains("denied"), "out_sp: {out_sp}");
+        assert!(!out_sp.contains("allowed via"), "out_sp: {out_sp}");
         assert!(!work.join("apply_patch").exists());
 
         let ss_check = slow_started.clone();
