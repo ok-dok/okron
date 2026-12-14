@@ -4,6 +4,11 @@
 # Python (门控脚本与测试辅助脚本缓存)
 __pycache__/
 *.py[cod]
+# Python 时代的本地环境/缓存，重写后不再使用
+.venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
 
 # 本地状态（绝不入库）
 .okdokit/

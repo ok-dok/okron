@@ -1,0 +1,6 @@
+# 锁定工具链：依赖树（icu_* 2.4）要求 rustc ≥ 1.88，
+# 而构建镜像自带的 cargo 可能是 1.87，靠 rustup 才能保证一致。
+[toolchain]
+channel = "stable"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
