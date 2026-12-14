@@ -70,8 +70,10 @@ pub fn read_key(path: &Path) -> Result<Vec<u8>, String> {
             std::io::Error::last_os_error()
         ));
     }
-    let mode = st.st_mode as u32;
-    let is_reg = (mode & (libc::S_IFMT as u32)) == (libc::S_IFREG as u32);
+    // mode_t 在 macOS 是 u16、Linux 是 u32：统一升到 u64 再比。
+    // 直接 `as u32` 会在 Linux 上被 clippy 判成 unnecessary_cast（-D warnings 即红）。
+    let mode = u64::from(st.st_mode);
+    let is_reg = (mode & u64::from(libc::S_IFMT)) == u64::from(libc::S_IFREG);
     let my_uid = unsafe { libc::getuid() };
     if !is_reg || (mode & 0o077) != 0 || st.st_uid != my_uid {
         return Err(
