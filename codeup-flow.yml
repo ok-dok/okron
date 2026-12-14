@@ -32,11 +32,25 @@ stages:
             with:
               run: |
                 set -euo pipefail
-                # 测试用 python3 跑 tests/fixtures/fake_acp.py 与 fake_mcp.py；
-                # 镜像一般自带 cc（rusqlite 要编 C）却不一定带 python3，缺了测试直接 error。
-                if ! command -v python3 >/dev/null 2>&1; then
-                  yum install -y python3
+                # 测试夹具（fake_acp.py / fake_mcp.py）要 Python ≥3.7：它们用了
+                # `from __future__ import annotations`，而 alinux3 自带的 python3 是 3.6，
+                # 直接运行会 SyntaxError，表现为 ACP 测试 status=error（run 20 即此因）。
+                py_ok() {
+                  "$1" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 7) else 1)' \
+                    >/dev/null 2>&1
+                }
+                if ! command -v python3 >/dev/null 2>&1 || ! py_ok python3; then
+                  { yum install -y python3.11 || yum install -y python3.9 \
+                    || yum install -y python39 || true; } >/dev/null
+                  for cand in python3.11 python3.9 python39 python3; do
+                    if command -v "$cand" >/dev/null 2>&1 && py_ok "$cand"; then
+                      ln -sf "$(command -v "$cand")" /usr/local/bin/python3
+                      break
+                    fi
+                  done
                 fi
+                python3 -V
+                py_ok python3 || { echo "python3 >= 3.7 is required by tests/fixtures" >&2; exit 1; }
                 if ! command -v cc >/dev/null 2>&1; then
                   yum install -y gcc make
                 fi

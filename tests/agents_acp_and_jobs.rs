@@ -189,17 +189,17 @@ fn presets_hyphen_args_single_pass_template_and_acp_lifecycle() {
     {
         let mut runner = acp::AcpRunner::new(Some(state_path.clone()));
         let r1 = runner.call(&spec, "argv", None, None, None);
-        assert_eq!(r1["status"], "ok");
+        assert_eq!(r1["status"], "ok", "r1: {r1:?}");
         assert_eq!(r1["session_action"], "new");
         assert!(r1["stdout"].as_str().unwrap().contains("\"--acp-flag\""));
 
         let r2 = runner.call(&spec, "permission-command", None, None, None);
-        assert_eq!(r2["status"], "ok");
+        assert_eq!(r2["status"], "ok", "r2: {r2:?}");
         assert_eq!(r2["session_action"], "reused");
         assert!(r2["stdout"].as_str().unwrap().contains("approved"));
 
         let r3 = runner.call(&spec, "permission-tool", None, None, None);
-        assert_eq!(r3["status"], "ok");
+        assert_eq!(r3["status"], "ok", "r3: {r3:?}");
         assert!(r3["stdout"].as_str().unwrap().contains("denied"));
 
         let r_missing = runner.call(&spec, "missing-reason", None, None, None);
