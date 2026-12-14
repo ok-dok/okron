@@ -882,7 +882,7 @@ fn real_hermes_acp_end_to_end() {
             let out1 = r1["stdout"].as_str().unwrap();
             assert!(
                 out1.contains("realhub:search:ticket-42"),
-                "Hermes out1: {out1}"
+                "Hermes out1: {out1}\nr1: {r1:?}"
             );
             first_sid = r1["session_id"].as_str().unwrap().to_string();
 
