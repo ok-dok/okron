@@ -578,6 +578,11 @@ pub fn execute(action: &str, opts: &ServiceOptions) -> Result<(), String> {
         }
         (ServiceBackend::Launchd, "restart") => {
             let domain = launchd_domain(opts.system_scope);
+            let missing_any = (want_tick && !dir.join("com.okron.tick.plist").exists())
+                || (want_webhook && !dir.join("com.okron.webhook.plist").exists());
+            if missing_any && !opts.dry_run {
+                write_unit_files(backend, &dir, &exe, &home, want_tick, want_webhook, opts)?;
+            }
             if !skip_os_ctl {
                 for (flag, label, file) in [
                     (want_tick, "com.okron.tick", "com.okron.tick.plist"),
@@ -587,16 +592,14 @@ pub fn execute(action: &str, opts: &ServiceOptions) -> Result<(), String> {
                         continue;
                     }
                     let plist_path = dir.join(file);
-                    if !plist_path.exists() && !opts.dry_run {
-                        write_unit_files(
-                            backend,
-                            &dir,
-                            &exe,
-                            &home,
-                            label == "com.okron.tick",
-                            label == "com.okron.webhook",
-                            opts,
-                        )?;
+                    let service_id = format!("{domain}/{label}");
+                    let loaded = opts.dry_run
+                        || Command::new("launchctl")
+                            .args(["print", &service_id])
+                            .output()
+                            .map(|o| o.status.success())
+                            .unwrap_or(false);
+                    if !loaded {
                         run_launchctl(
                             &[
                                 "bootstrap".to_string(),
@@ -608,11 +611,7 @@ pub fn execute(action: &str, opts: &ServiceOptions) -> Result<(), String> {
                         )?;
                     }
                     run_launchctl(
-                        &[
-                            "kickstart".to_string(),
-                            "-k".to_string(),
-                            format!("{domain}/{label}"),
-                        ],
+                        &["kickstart".to_string(), "-k".to_string(), service_id],
                         opts.dry_run,
                         false,
                     )?;

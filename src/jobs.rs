@@ -24,7 +24,15 @@ pub fn job_path(name: &str) -> PathBuf {
     core::home().join("jobs").join(format!("{name}.json"))
 }
 
+fn validate_job_name(name: &str) -> Result<(), String> {
+    if !agents::name_re().is_match(name) {
+        return Err(format!("okron: bad job name {name:?}"));
+    }
+    Ok(())
+}
+
 pub fn load(name: &str) -> Result<Map<String, Value>, String> {
+    validate_job_name(name)?;
     let path = job_path(name);
     if !path.exists() {
         return Err(format!("okron: unknown job {name:?} (okron job list)"));
@@ -304,6 +312,9 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
                 .unwrap_or("okron")),
         );
     }
+    if let Some(problem) = definition_problem(&out) {
+        return Err(format!("okron: {problem}"));
+    }
     Ok(out)
 }
 
@@ -321,6 +332,9 @@ pub fn add(spec: &Map<String, Value>) -> Result<Map<String, Value>, String> {
 }
 
 pub fn remove(name: &str) -> bool {
+    if validate_job_name(name).is_err() {
+        return false;
+    }
     let path = job_path(name);
     let existed = {
         let _guard = core::file_lock(&format!("job-definition-{name}"));
@@ -335,6 +349,7 @@ pub fn remove(name: &str) -> bool {
 }
 
 pub fn set_enabled(name: &str, enabled: bool) -> Result<Map<String, Value>, String> {
+    validate_job_name(name)?;
     let _guard = core::file_lock(&format!("job-definition-{name}"));
     let mut spec = load(name)?;
     spec.insert("enabled".to_string(), json!(enabled));
@@ -793,11 +808,8 @@ pub fn run_job_locked(
     runner: Option<CustomRunner<'_>>,
 ) -> Result<Option<Map<String, Value>>, String> {
     let job_name = job.get("name").and_then(Value::as_str).unwrap_or("unknown");
-    let stale_s = job
-        .get("timeout_s")
-        .and_then(Value::as_f64)
-        .unwrap_or(3600.0)
-        + 300.0;
+    validate_job_name(job_name)?;
+    let stale_s = lock_stale_seconds(job);
     let Some(lock_path) = core::acquire_lock(&format!("job-{job_name}"), stale_s) else {
         core::append_log(json!({"kind": "job", "action": "locked", "job": job_name}));
         return Ok(None);
@@ -805,6 +817,16 @@ pub fn run_job_locked(
     let res = run_job(job, force, now_opt, events, runner);
     core::release_lock(Some(&lock_path));
     res.map(Some)
+}
+
+pub fn lock_stale_seconds(job: &Map<String, Value>) -> f64 {
+    let job_timeout = job.get("timeout_s").and_then(Value::as_f64);
+    let agent_timeout = job
+        .get("agent")
+        .and_then(Value::as_str)
+        .and_then(|name| agents::load(name).ok())
+        .and_then(|ag| ag.get("timeout_s").and_then(Value::as_f64));
+    job_timeout.or(agent_timeout).unwrap_or(1800.0).max(1.0) + 300.0
 }
 
 pub fn tick(
@@ -890,7 +912,14 @@ pub fn tick(
     out
 }
 
-pub fn prune_runs(keep: usize, job: Option<&str>, dry_run: bool) -> Map<String, Value> {
+pub fn prune_runs(
+    keep: usize,
+    job: Option<&str>,
+    dry_run: bool,
+) -> Result<Map<String, Value>, String> {
+    if let Some(j) = job {
+        validate_job_name(j)?;
+    }
     let base = core::home().join("runs");
     let roots: Vec<PathBuf> = if let Some(j) = job {
         vec![base.join(j)]
@@ -942,7 +971,7 @@ pub fn prune_runs(keep: usize, job: Option<&str>, dry_run: bool) -> Map<String, 
         }
     }
 
-    json!({
+    Ok(json!({
         "job": job.unwrap_or("*"),
         "kept": kept,
         "removed": removed,
@@ -951,10 +980,15 @@ pub fn prune_runs(keep: usize, job: Option<&str>, dry_run: bool) -> Map<String, 
     })
     .as_object()
     .cloned()
-    .unwrap()
+    .unwrap())
 }
 
 pub fn recent_runs(job: Option<&str>, limit: usize) -> Vec<Map<String, Value>> {
+    if let Some(j) = job {
+        if validate_job_name(j).is_err() {
+            return Vec::new();
+        }
+    }
     let base = core::home().join("runs");
     let roots: Vec<PathBuf> = if let Some(j) = job {
         vec![base.join(j)]

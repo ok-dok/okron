@@ -52,7 +52,20 @@ pub fn server_path(name: &str) -> PathBuf {
     core::home().join("mcp").join(format!("{name}.json"))
 }
 
+fn validate_server_name(name: &str) -> Result<(), String> {
+    if !name_re().is_match(name) {
+        return Err(format!("okron: bad server name {name:?}"));
+    }
+    if name.contains("__") {
+        return Err(
+            "okron: server name must not contain '__' (reserved for tool namespacing)".to_string(),
+        );
+    }
+    Ok(())
+}
+
 pub fn load(name: &str) -> Result<Map<String, Value>, String> {
+    validate_server_name(name)?;
     let path = server_path(name);
     if !path.exists() {
         return Err(format!(
@@ -264,6 +277,9 @@ pub fn add(spec: &Map<String, Value>) -> Result<Map<String, Value>, String> {
 }
 
 pub fn remove(name: &str) -> bool {
+    if validate_server_name(name).is_err() {
+        return false;
+    }
     let path = server_path(name);
     let existed = path.exists();
     let _ = fs::remove_file(&path);

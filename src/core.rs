@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,6 +18,7 @@ const ALIASES: [&str; 3] = ["OKRON_", "OKCRON_", "OKDO_"];
 
 static HOME_OVERRIDE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 static THREAD_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+static HELD_LOCKS: OnceLock<Mutex<HashMap<PathBuf, File>>> = OnceLock::new();
 
 pub fn set_home_override(path: Option<PathBuf>) {
     let lock = HOME_OVERRIDE.get_or_init(|| Mutex::new(None));
@@ -374,58 +375,108 @@ pub fn file_lock(name: &str) -> FileLockGuard {
     }
 }
 
-/// 单任务单飞 O_EXCL 锁；超过 `stale_s` 判定为崩溃残留并回收。
-pub fn acquire_lock(name: &str, stale_s: f64) -> Option<PathBuf> {
+/// 单任务单飞锁：持有进程内 `flock` 文件描述符，进程退出/崩溃时由内核自动释放。
+///
+/// 相比基于 mtime 的“先删除 stale 文件再 O_EXCL 创建”，flock 不会出现两个进程
+/// 同时删除/重建同一路径导致的双持有窗口，也不再依赖不准确的 mtime 阈值。
+/// `stale_s` 保留参数以兼容既有调用方，flock 实现下无需使用。
+pub fn acquire_lock(name: &str, _stale_s: f64) -> Option<PathBuf> {
     let path = home().join("locks").join(format!("{name}.lock"));
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let open_excl = || {
-        OpenOptions::new()
+    let held = HELD_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    if held.lock().map(|g| g.contains_key(&path)).unwrap_or(false) {
+        return None;
+    }
+
+    for _ in 0..8 {
+        let mut file = match OpenOptions::new()
+            .read(true)
             .write(true)
-            .create_new(true)
+            .create(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
-    };
-    let mut file = match open_excl() {
-        Ok(f) => f,
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            let is_stale = fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
-                .map(|age| age.as_secs_f64() > stale_s)
-                .unwrap_or(false);
-            if !is_stale {
+        {
+            Ok(f) => f,
+            Err(_) => return None,
+        };
+        let fd = file.as_raw_fd();
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        // 确认锁住的是路径当前指向的 inode（防止收到别人刚释放并删除的旧文件）。
+        let same_inode = match (file.metadata(), fs::metadata(&path)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        };
+        if !same_inode {
+            unsafe {
+                libc::flock(fd, libc::LOCK_UN);
+            }
+            continue;
+        }
+        let _ = file.set_len(0);
+        let _ = write!(
+            file,
+            "{} {}",
+            std::process::id(),
+            iso(Some(now_epoch_f64()))
+        );
+        if let Ok(mut guard) = held.lock() {
+            if guard.contains_key(&path) {
                 return None;
             }
-            let _ = fs::remove_file(&path);
-            open_excl().ok()?
+            guard.insert(path.clone(), file);
+            return Some(path);
         }
-        Err(_) => return None,
-    };
-    let _ = write!(
-        file,
-        "{} {}",
-        std::process::id(),
-        iso(Some(now_epoch_f64()))
-    );
-    Some(path)
+        return None;
+    }
+    None
 }
 
-pub fn is_locked(name: &str, stale_s: f64) -> bool {
+pub fn is_locked(name: &str, _stale_s: f64) -> bool {
     let path = home().join("locks").join(format!("{name}.lock"));
-    fs::metadata(&path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
-        .map(|age| age.as_secs_f64() <= stale_s)
-        .unwrap_or(false)
+    if let Some(held) = HELD_LOCKS.get() {
+        if held.lock().map(|g| g.contains_key(&path)).unwrap_or(false) {
+            return true;
+        }
+    }
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+    else {
+        return false;
+    };
+    let fd = file.as_raw_fd();
+    let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        unsafe {
+            libc::flock(fd, libc::LOCK_UN);
+        }
+        false
+    } else {
+        std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
+    }
 }
 
 pub fn release_lock(path: Option<&Path>) {
-    if let Some(p) = path {
+    let Some(p) = path else { return };
+    let held = HELD_LOCKS
+        .get()
+        .and_then(|m| m.lock().ok().and_then(|mut g| g.remove(p)));
+    if let Some(file) = held {
+        // 仍持有 flock 时删除路径；随后 drop(file) 释放锁，等待者会重新创建/校验 inode。
         let _ = fs::remove_file(p);
+        drop(file);
     }
 }
 
@@ -640,15 +691,21 @@ pub fn parse_schedule(text: &str) -> Result<Value, String> {
         let n: i64 = caps[1]
             .parse()
             .map_err(|_| format!("invalid interval number in {trimmed:?}"))?;
-        let mult = match &caps[2] {
+        if n < 1 {
+            return Err(format!("interval must be at least 1 unit in {trimmed:?}"));
+        }
+        let mult: i64 = match &caps[2] {
             "s" => 1,
             "m" => 60,
             "h" => 3600,
             _ => 60,
         };
+        let seconds = n
+            .checked_mul(mult)
+            .ok_or_else(|| format!("interval is too large in {trimmed:?}"))?;
         return Ok(json!({
             "kind": "interval",
-            "seconds": n * mult,
+            "seconds": seconds,
             "raw": trimmed,
         }));
     }

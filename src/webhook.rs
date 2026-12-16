@@ -276,12 +276,7 @@ impl Dispatcher {
                 if !job.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
                     continue;
                 }
-                let stale_s = job
-                    .get("timeout_s")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(3600.0)
-                    + 300.0;
-                if core::is_locked(&format!("job-{name}"), stale_s) {
+                if core::is_locked(&format!("job-{name}"), jobs::lock_stale_seconds(job)) {
                     continue;
                 }
             }

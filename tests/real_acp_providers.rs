@@ -939,10 +939,19 @@ fn real_hermes_acp_end_to_end() {
                     .unwrap_or_default();
                 // 宿主侧日志能区分「宿主根本没交工具」和「交了但执行期借用失败」，一并带出来。
                 let mut host_lines: Vec<String> = Vec::new();
+                let mut okron_registered_in_host = false;
                 for f in ["logs/agent.log", "logs/errors.log"] {
                     if let Ok(text) = fs::read_to_string(hermes_home.join(f)) {
                         for line in text.lines() {
-                            if (line.contains("registered ") && line.contains("tool(s)"))
+                            let is_registered =
+                                line.contains("registered ") && line.contains("tool(s)");
+                            if is_registered
+                                && (line.contains("editor_okron_")
+                                    || line.to_lowercase().contains("okron"))
+                            {
+                                okron_registered_in_host = true;
+                            }
+                            if is_registered
                                 || line.contains("acp_mcp_discovery_failed")
                                 || line.contains("Failed to connect to MCP server")
                             {
@@ -958,10 +967,24 @@ fn real_hermes_acp_end_to_end() {
                 if host_lines.len() > 6 {
                     host_lines = host_lines.split_off(host_lines.len() - 6);
                 }
+                // 只有宿主日志确实出现过 okron MCP server 的注册记录，才能把问题归因到宿主侧；
+                // 否则可能是 okron 自身 mcpServers 注入回归，必须失败而不是静默 SKIP。
+                if !okron_registered_in_host {
+                    panic!(
+                        "Hermes 没让模型看到 okron hub 工具，且宿主日志中找不到 okron MCP server 注册记录（可能是 okron mcpServers 注入回归）：\n\
+                         宿主日志线索：\n{}\n{}",
+                        if host_lines.is_empty() {
+                            "  (无)".to_string()
+                        } else {
+                            host_lines.join("\n")
+                        },
+                        diagnostics.join("\n")
+                    );
+                }
                 eprintln!(
-                    "SKIP real_hermes_acp_end_to_end: hermes {} 没让模型看到 okron hub 工具（两次会话只见到 {:?}，tool_search 对 demo 零命中）。\n\
+                    "SKIP real_hermes_acp_end_to_end: hermes {} 没让模型看到 okron hub 工具（两次会话只见到 {:?}，tool_search 对 demo 零命中），但宿主日志显示 okron MCP server 已送达并注册。\n\
                      宿主日志线索：\n{}\n\
-                     判定：okron 的 ACP mcpServers 广播有效（real_opencode_acp_end_to_end 通过），这里是宿主侧在 session-local MCP 借用/重连环节失手。\n{}",
+                     判定：这是宿主侧 session-local MCP 借用/重连环节失手，不是 okron ACP mcpServers 注入问题。\n{}",
                     ver.trim(),
                     last_tools.lock().map(|g| g.clone()).unwrap_or_default(),
                     if host_lines.is_empty() { "  (无)".to_string() } else { host_lines.join("\n") },

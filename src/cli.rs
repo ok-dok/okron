@@ -1917,12 +1917,19 @@ where
                     eprintln!("okron: --keep must be >= 0");
                     return 2;
                 }
-                let result = jobs::prune_runs(keep as usize, job.as_deref(), dry_run);
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&result).unwrap_or_default()
-                );
-                0
+                match jobs::prune_runs(keep as usize, job.as_deref(), dry_run) {
+                    Ok(result) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&result).unwrap_or_default()
+                        );
+                        0
+                    }
+                    Err(err) => {
+                        eprintln!("{err}");
+                        2
+                    }
+                }
             }
         },
         Commands::Service { cmd } => {

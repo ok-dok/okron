@@ -273,6 +273,10 @@ fn handle_connection(mut stream: TcpStream, queue: &WebhookQueue, resolve_auth: 
 
     let header_end = loop {
         if let Some(end) = find_header_end(&raw) {
+            if end > MAX_HEADER_BYTES {
+                write_json_response(&mut stream, 400, "invalid_request");
+                return;
+            }
             break end;
         }
         if raw.len() >= MAX_HEADER_BYTES {
@@ -491,9 +495,11 @@ impl WebhookHttpServer {
         unsafe {
             let _ = libc::poll(&mut pfd, 1, timeout_ms);
         }
+        let mut accepted = 0usize;
         loop {
             match self.listener.accept() {
                 Ok((mut stream, _peer)) => {
+                    accepted += 1;
                     let _ = stream.set_nonblocking(false);
                     let prev = self.active_conns.fetch_add(1, Ordering::SeqCst);
                     if prev >= MAX_CONNECTIONS {
@@ -503,6 +509,9 @@ impl WebhookHttpServer {
                             b"HTTP/1.0 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
                         );
                         let _ = stream.shutdown(Shutdown::Both);
+                        if accepted >= 32 {
+                            break;
+                        }
                         continue;
                     }
                     let queue = self.queue.clone();
@@ -512,6 +521,9 @@ impl WebhookHttpServer {
                         handle_connection(stream, &queue, &resolver);
                         counter.fetch_sub(1, Ordering::SeqCst);
                     });
+                    if accepted >= 32 {
+                        break;
+                    }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(_) => break,

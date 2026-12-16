@@ -13,6 +13,13 @@
 - **Shell 命令补全（`okron completions`）**：支持生成 `zsh`、`bash`、`fish` 补全脚本，并支持 `okron completions --install` 自动识别当前 Shell 并写入标准补全目录（`scripts/install.sh` / `make install` 默认自动部署）。
 - **系统服务生命周期管理（`okron service`）**：新增 `okron service enable | disable | start | stop | restart | status`，在 Linux 上原生生成并托管 `systemd`（`okron-tick.service`、`okron-tick.timer`、`okron-webhook.service`，支持 `--user` 与 `--system`），在 macOS 上原生生成并托管 `launchd`（`com.okron.tick.plist`、`com.okron.webhook.plist`），支持 `--target auto|all|tick|webhook`、`--backend`、`--dry-run` 与 `disable --remove`。
 
+### 修复（安全与稳定性）
+
+- **名称路径穿越防护**：`job` / `agent` / `mcp` 的加载与删除、`runs prune --job`、`job logs` 统一校验名称格式，拒绝 `/`、`..` 与绝对路径，防止删除或改写状态目录外的 JSON 文件。
+- **调度解析校验**：`every 0m` 等零间隔不再被写入；间隔换算使用溢出检查，超大间隔返回明确错误而非 panic。
+- **单任务锁改 `flock`**：替换基于 mtime 的 stale 删除逻辑，避免并发抢占双持有；stale 超时计算同步考虑任务与 Agent 的 `timeout_s`。
+- **Webhook 与平台细节**：请求头大小限制不再被单次读缓冲绕过；单轮 accept 设有上限避免本地连接洪峰饿死队列调度；`launchd` `restart` 在服务未加载时先 `bootstrap`；CLI 模式 Agent `command` 支持模板变量展开；Hermes 实机用例仅在宿主日志确认收到 okron MCP 注册后才 SKIP，不再掩盖 okron 侧回归。
+
 ### 验收与工程化
 
 - **全套 Rust 自动化与双真实 ACP 联调通过**：`cargo clippy --all-targets -- -D warnings` 零警告通过；完成核心单元/集成测试及本机真实 **OpenCode ACP v2.5.1**（Code Mode MCP Hub 只读调用与写拦截、`session/request_permission` 命令白名单与文件名伪装防护、`session/cancel` 替换与 `session/load` 恢复）和 **Hermes Agent ACP v0.23.6**（`tool_search`/`tool_call` MCP Hub 桥接、会话热复用、`session/cancel` 与 `session/load` 恢复）端到端验收。

@@ -136,6 +136,9 @@ fn check_hub(spec: &Map<String, Value>, protocol: &str) -> Result<(), String> {
 }
 
 pub fn load(name: &str) -> Result<Map<String, Value>, String> {
+    if !name_re().is_match(name) {
+        return Err(format!("okron: bad agent name {name:?}"));
+    }
     let path = agent_path(name);
     if !path.exists() {
         return Err(format!("okron: unknown agent {name:?} (okron agent list)"));
@@ -395,6 +398,9 @@ pub fn add(spec: &Map<String, Value>) -> Result<Map<String, Value>, String> {
 }
 
 pub fn remove(name: &str) -> bool {
+    if !name_re().is_match(name) {
+        return false;
+    }
     let path = agent_path(name);
     let existed = path.exists();
     let _ = fs::remove_file(&path);
@@ -429,11 +435,12 @@ pub fn spawn(
         return acp::run_acp(agent, prompt, Some(&vals), timeout_s);
     }
 
-    let command = agent
-        .get("command")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let command = expand(
+        agent.get("command").and_then(Value::as_str).unwrap_or(""),
+        &vals,
+    )
+    .trim()
+    .to_string();
     let mut argv = vec![command.clone()];
     if let Some(Value::Array(args)) = agent.get("args") {
         for a in args {
