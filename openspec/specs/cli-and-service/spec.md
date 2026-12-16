@@ -53,3 +53,12 @@ CLI MUST 提供 `okron gate init <template> [--name <gate>]`，将内置门控�
 - **WHEN** 本机存在 `hermes` / `opencode` 等可执行文件且执行 `okron doctor`
 - **THEN** `agents  : providers` 行包含对应版本字符串或 `ok`，不存在的标记 `missing`
 
+### Requirement: MCP OAuth 命令
+
+CLI MUST 提供 `okron mcp oauth <name> [--client-secret ...] [--refresh-token ...] [--no-browser]`；MCP server 定义 MUST 支持 `--oauth-token-url`、`--oauth-authorization-url`、`--oauth-issuer`、`--oauth-client-id`、`--oauth-scopes`、`--oauth-redirect-uri`。
+
+#### Scenario: 获取 OAuth 令牌
+
+- **WHEN** 用户为配置了 oauth 的 HTTP 上游执行 `okron mcp oauth remote --client-secret ...`
+- **THEN** CLI 调用 token endpoint 并写入 0600 的 `secrets/<name>.oauth.json`
+

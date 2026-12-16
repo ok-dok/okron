@@ -211,6 +211,19 @@ fn normalize_config_value(key: &str, raw: &str) -> Result<Value, String> {
             }
             Ok(Value::String(value.to_string()))
         }
+        "sampling_command" => {
+            let value = raw.trim();
+            if value.is_empty() {
+                return Err(
+                    "sampling_command cannot be empty (use `okron config unset sampling_command`)"
+                        .to_string(),
+                );
+            }
+            if value.len() > 4096 {
+                return Err("sampling_command is too long (max 4096 bytes)".to_string());
+            }
+            Ok(Value::String(value.to_string()))
+        }
         "runs_keep" => {
             let n: i64 = raw
                 .trim()
@@ -222,7 +235,7 @@ fn normalize_config_value(key: &str, raw: &str) -> Result<Value, String> {
             Ok(json!(n))
         }
         _ => Err(format!(
-            "unknown config key {key:?} (supported: alert_command, runs_keep)"
+            "unknown config key {key:?} (supported: alert_command, runs_keep, sampling_command)"
         )),
     }
 }
@@ -238,9 +251,9 @@ pub fn config_set(key: &str, raw: &str) -> Result<Map<String, Value>, String> {
 }
 
 pub fn config_unset(key: &str) -> Result<Map<String, Value>, String> {
-    if !matches!(key, "alert_command" | "runs_keep") {
+    if !matches!(key, "alert_command" | "runs_keep" | "sampling_command") {
         return Err(format!(
-            "unknown config key {key:?} (supported: alert_command, runs_keep)"
+            "unknown config key {key:?} (supported: alert_command, runs_keep, sampling_command)"
         ));
     }
     let mut map = config_load();
@@ -281,6 +294,21 @@ pub fn alert_command() -> Option<String> {
     }
     config_load()
         .get("alert_command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+pub fn sampling_command() -> Option<String> {
+    if let Some(raw) = env_value("OKRON_HUB_SAMPLING_COMMAND") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    config_load()
+        .get("sampling_command")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())

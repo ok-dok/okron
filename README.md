@@ -292,6 +292,10 @@ okron call inbox list_new --args '{"limit":10}'
 
 写调用会记进 run record 的 `writes` 字段，事后能查到哪一次运行真的动了数据。
 
+**MCP 能力**：除 `tools/list` / `tools/call` 外，Hub 还按上游能力代理 `resources/list`、`resources/templates/list`、`resources/read`（保留原始 URI，重复 URI 取首个上游）、`prompts/list`、`prompts/get`（prompt 名按 `<server>__<prompt>` 命名空间）；上游进程异常退出时 hub 会自动重连并重试一次。若上游发起 `sampling/createMessage`，Hub 会调用本地 `sampling_command`（`okron config set sampling_command ...` 或 `OKRON_HUB_SAMPLING_COMMAND`）以 JSON stdin/stdout 应答，未配置时返回明确错误。
+
+**OAuth 2.0**：HTTP 上游可用 `okron mcp add ... --oauth-token-url ... --oauth-client-id ... [--oauth-scopes ...] [--oauth-issuer ... --oauth-authorization-url ...]` 声明；再执行 `okron mcp oauth <name> [--client-secret ... | --refresh-token ... | --no-browser]` 获取令牌。支持 `client_credentials`、`refresh_token` 自动续期与 PKCE 授权码浏览器流程，令牌缓存保存为 `$OKRON_HOME/secrets/<name>.oauth.json`（0600），也支持 `--issuer` 元数据发现。
+
 **隔离边界**：门控是半可信代码，同一用户下它本来就能读到 `secrets/`。`okron call` 与 ACP 白名单保证的是凭据**不进入**门控的环境变量、命令行参数和日志，并让每次调用可审计——它们不是沙箱。要强隔离得用独立 UID、容器或常驻 broker，详见 [SECURITY.md](SECURITY.md)。
 
 ## 设计要点

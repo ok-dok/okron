@@ -88,9 +88,45 @@ TOOLS = [
 ]
 
 
+_EXTENDED = bool(os.environ.get("FAKE_EXTENDED"))
+_SAMPLE = bool(os.environ.get("FAKE_SAMPLE"))
+_CRASH_MARKER = os.environ.get("FAKE_CRASH_MARKER")
+
+if _SAMPLE:
+    TOOLS.append({
+        "name": "sample",
+        "description": "Ask the client to run sampling/createMessage.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"prompt": {"type": "string"}},
+        },
+        "annotations": {"readOnlyHint": True},
+    })
+if _CRASH_MARKER:
+    TOOLS.append({
+        "name": "crash_once",
+        "description": "Exit the server process on the first call, succeed on reconnect.",
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": True},
+    })
+
+
 def send(payload: dict) -> None:
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
     sys.stdout.flush()
+
+
+def _recv_response(req_id) -> dict:
+    while True:
+        raw = sys.stdin.readline()
+        if not raw:
+            raise RuntimeError("client closed stdin while waiting for sampling response")
+        try:
+            msg = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(msg, dict) and msg.get("id") == req_id:
+            return msg
 
 
 def call_tool(tool_name: str, args: dict) -> dict:
@@ -114,11 +150,38 @@ def call_tool(tool_name: str, args: dict) -> dict:
         return {"content": [{"type": "text", "text": "done"}], "isError": False}
     if tool_name == "big":
         return {"content": [{"type": "text", "text": "x" * 20000}], "isError": False}
+    if tool_name == "sample":
+        prompt = str(args.get("prompt", "hello"))
+        send({
+            "jsonrpc": "2.0",
+            "id": 9001,
+            "method": "sampling/createMessage",
+            "params": {
+                "messages": [{"role": "user", "content": {"type": "text", "text": prompt}}],
+                "maxTokens": 64,
+            },
+        })
+        msg = _recv_response(9001)
+        if "error" in msg:
+            return {"content": [{"type": "text", "text": f"SAMPLE_ERROR:{msg['error'].get('message')}"}], "isError": True}
+        result = msg.get("result") or {}
+        content = result.get("content") or {}
+        text = content.get("text", "") if isinstance(content, dict) else str(content)
+        return {"content": [{"type": "text", "text": f"SAMPLE:{text}"}], "isError": False}
+    if tool_name == "crash_once":
+        if _CRASH_MARKER:
+            if not os.path.exists(_CRASH_MARKER):
+                open(_CRASH_MARKER, "w").close()
+                os._exit(1)
+        return {"content": [{"type": "text", "text": f"{NAME}:recovered"}], "isError": False}
     return {"content": [{"type": "text", "text": f"unknown tool {tool_name}"}], "isError": True}
 
 
 def main() -> None:
-    for raw in sys.stdin:
+    while True:
+        raw = sys.stdin.readline()
+        if not raw:
+            break
         line = raw.strip()
         if not line:
             continue
@@ -135,12 +198,16 @@ def main() -> None:
             continue
         if method == "initialize":
             ver = params.get("protocolVersion") or "2025-03-26"
+            caps = {"tools": {"listChanged": False}}
+            if _EXTENDED:
+                caps["resources"] = {}
+                caps["prompts"] = {}
             send({
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
                     "protocolVersion": ver,
-                    "capabilities": {"tools": {"listChanged": False}},
+                    "capabilities": caps,
                     "serverInfo": {"name": NAME, "version": "1.0.0"},
                 },
             })
@@ -152,6 +219,50 @@ def main() -> None:
             tname = str(params.get("name") or "")
             targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
             send({"jsonrpc": "2.0", "id": req_id, "result": call_tool(tname, targs)})
+        elif method == "resources/list" and _EXTENDED:
+            uri = f"mem://{NAME}/notes"
+            send({"jsonrpc": "2.0", "id": req_id, "result": {
+                "resources": [{
+                    "uri": uri,
+                    "name": "Notes",
+                    "description": "In-memory notes",
+                    "mimeType": "text/plain",
+                }]
+            }})
+        elif method == "resources/templates/list" and _EXTENDED:
+            send({"jsonrpc": "2.0", "id": req_id, "result": {
+                "resourceTemplates": [{
+                    "uriTemplate": f"mem://{NAME}/notes/{{id}}",
+                    "name": "Note template",
+                    "description": "Template note",
+                }]
+            }})
+        elif method == "resources/read" and _EXTENDED:
+            uri = str(params.get("uri") or "")
+            send({"jsonrpc": "2.0", "id": req_id, "result": {
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "text/plain",
+                    "text": f"{NAME}:resource:{uri}",
+                }]
+            }})
+        elif method == "prompts/list" and _EXTENDED:
+            send({"jsonrpc": "2.0", "id": req_id, "result": {
+                "prompts": [{
+                    "name": "greet",
+                    "description": "Greeting prompt",
+                    "arguments": [{"name": "who", "required": True}],
+                }]
+            }})
+        elif method == "prompts/get" and _EXTENDED:
+            who = str((params.get("arguments") or {}).get("who") or "")
+            send({"jsonrpc": "2.0", "id": req_id, "result": {
+                "description": "Greeting prompt",
+                "messages": [{
+                    "role": "user",
+                    "content": {"type": "text", "text": f"{NAME}:prompt:{who}"},
+                }],
+            }})
         else:
             send({
                 "jsonrpc": "2.0",

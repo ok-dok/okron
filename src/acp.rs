@@ -1111,11 +1111,6 @@ fn build_env_for(
             env_map.insert(k.to_string(), run_id.clone());
         }
     }
-    if let Some(cfg) = fields.get("mcp_config").filter(|s| !s.is_empty()) {
-        for k in ["OKRON_MCP_CONFIG", "OKCRON_MCP_CONFIG", "OKDO_MCP_CONFIG"] {
-            env_map.insert(k.to_string(), cfg.clone());
-        }
-    }
     env_map
 }
 

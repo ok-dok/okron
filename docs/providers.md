@@ -18,8 +18,8 @@
 
 ## 接入自定义 Provider
 
-- **ACP**：`okron agent add <name> --protocol acp --command <cmd> --args ... --permission-policy read|write|auto|bypass [--permission-allow ...] [--mcp-hub gate|agent]`。启动参数、`cwd`、`env` 支持 `{{job}}` / `{{run_id}}` / `{{mcp_config}}` / `{{gate_context}}` 单遍模板展开。
-- **CLI**：`okron agent add <name> --command <cmd> --args ... [--prompt-mode argv|stdin]`。提示词放入 argv 或 stdin，不经过 shell 解释。
+- **ACP**：`okron agent add <name> --protocol acp --command <cmd> --args ... --permission-policy read|write|auto|bypass [--permission-allow ...] [--mcp-hub gate|agent]`。启动参数、`cwd`、`env` 支持 `{{job}}` / `{{run_id}}` / `{{gate_context}}` 单遍模板展开。
+- **CLI**：`okron agent add <name> --command <cmd> --args ... [--prompt-mode argv|stdin]`。提示词放入 argv 或 stdin，不经过 shell 解释。旧式 `mcp_target` / `generated/` 导出已移除，CLI Agent 需通过 MCP Hub 或自身配置接入工具。
 - **HTTP/stdio MCP**：`okron mcp add <name> --command ... --args ...` 或 `--url ...`，可选 `--connect-timeout` / `--call-timeout` 按上游覆盖 Hub 超时；默认只读，写工具需 `--read-write`。
 
 ## 已知兼容性边界

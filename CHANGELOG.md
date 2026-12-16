@@ -28,6 +28,14 @@
 - **路径过滤扩展与文档**：递归提取 `commits[].added/modified/removed`、`files`、`changes`、`path/filename/new_path/old_path` 等字段；明确不含文件列表的平台事件应使用 gate 兜底。
 - **观测只读与 doctor 增强**：`okron metrics` 使用只读任务加载不产生告警写入；`okron doctor` 显示 Provider 版本以及 systemd/launchd 用户级/系统级服务单元状态。
 
+### MCP Hub 生态补全与旧式导出清理
+
+- **Resources / Prompts**：MCP Hub 新增 `resources/list`、`resources/templates/list`、`resources/read`（原始 URI，重复 URI 取首个上游）与 `prompts/list`、`prompts/get`（`<server>__<prompt>` 命名空间），初始化能力声明同步暴露。
+- **Sampling**：上游发起 `sampling/createMessage` 时，Hub 调用配置的 `sampling_command`（或 `OKRON_HUB_SAMPLING_COMMAND`）以 JSON stdin/stdout 应答；未配置时返回明确 JSON-RPC 错误。stdio 上游支持，HTTP 上游暂不支持服务端主动请求。
+- **上游自动重连**：上游进程退出/连接错误时自动重新 `initialize`、`tools/list` 并刷新 resources/prompts，再重试当前工具/资源/prompt 请求一次。
+- **OAuth 2.0**：`okron mcp add` 支持 `--oauth-token-url`、`--oauth-authorization-url`、`--oauth-issuer`、`--oauth-client-id`、`--oauth-scopes`、`--oauth-redirect-uri`；新增 `okron mcp oauth <name> [--client-secret ...] [--refresh-token ...] [--no-browser]`，支持 client_credentials、refresh_token 自动续期、issuer 元数据发现与 PKCE 授权码登录，令牌缓存 `secrets/<name>.oauth.json`（0600）。
+- **移除旧式 `mcp_target`**：删除 CLI `--mcp-target`、Agent 定义字段、预设中的 `mcp_target`、`mcp export` 运行时导出函数、`generated/` 写入及 `OKRON_MCP_CONFIG` 注入；CLI Agent 统一通过 MCP Hub 或自身配置接入工具。
+
 ### 架构升级（Rust 单二进制重写）
 
 - **全量 Rust 原生单二进制（零外部运行时依赖）**：移除 Python 包与第三方 `mcp` SDK 运行时依赖，将门控引擎、任务调度、内嵌 ACP JSON-RPC 运行时、内置 MCP Hub（`stdio` + Streamable `http` SSE/JSON）、`okron call` 与 SQLite Webhook 服务统一编译为单个 `okron` 原生可执行文件。

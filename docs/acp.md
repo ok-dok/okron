@@ -71,8 +71,8 @@ okron agent test my-acp --exec --prompt "回复 OK"
 ```
 
 ACP 的提示词**不进入 argv**；`--args` 中出现 `{{prompt}}` 会在注册时被拒绝。
-启动参数、`cwd` 与 `env` 在启动前单遍展开 `{{job}}` / `{{run_id}}` / `{{mcp_config}}` / `{{gate_context}}`，并与 run record 中的 `argv` 完全一致。
-`--mcp-hub` 默认关闭（`null`），与 CLI 的 `--mcp-target` 互斥；启用时在 `session/new` 和 `session/load` 的 `mcpServers` 中仅注入本机 stdio 启动项 `okron --home <OKRON_HOME> mcp serve --profile <gate|agent>`，凭据仍留在 okron 侧。
+启动参数、`cwd` 与 `env` 在启动前单遍展开 `{{job}}` / `{{run_id}}` / `{{gate_context}}`，并与 run record 中的 `argv` 完全一致。
+`--mcp-hub` 默认关闭（`null`）；启用时在 `session/new` 和 `session/load` 的 `mcpServers` 中仅注入本机 stdio 启动项 `okron --home <OKRON_HOME> mcp serve --profile <gate|agent>`，凭据仍留在 okron 侧。旧的 `--mcp-target` 静态配置导出已移除。
 
 ## 权限
 

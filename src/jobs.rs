@@ -1,6 +1,6 @@
 //! 任务注册表与调度编排：`schedule`（何时）+ `gate`（该不该）+ `agent/prompt`（谁来做）。
 
-use crate::{agents, core, gate, mcp};
+use crate::{agents, core, gate};
 use chrono::{DateTime, Local};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -908,16 +908,6 @@ pub fn run_job(
         "gate_context".to_string(),
         gate::format_context(verdict_opt.as_ref().and_then(|v| v.get("context"))),
     );
-    if let Some(target) = agent
-        .get("mcp_target")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        let cfg_str = mcp::write_generated(target, true)
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
-        values.insert("mcp_config".to_string(), cfg_str);
-    }
 
     let timeout_s = job
         .get("timeout_s")

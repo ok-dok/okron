@@ -133,9 +133,9 @@ pub enum Commands {
         cmd: GateCommands,
     },
 
-    /// 管理本地运维配置（alert_command / runs_keep，存储于 $OKRON_HOME/config.json）
+    /// 管理本地运维配置（alert_command / runs_keep / sampling_command，存储于 $OKRON_HOME/config.json）
     #[command(
-        after_help = "示例:\n  okron config show\n  okron config set alert_command 'curl -fsS -X POST https://example.com/hook -d @-'\n  okron config set runs_keep 200\n  okron config unset alert_command"
+        after_help = "示例:\n  okron config show\n  okron config set alert_command 'curl -fsS -X POST https://example.com/hook -d @-'\n  okron config set runs_keep 200\n  okron config set sampling_command 'python3 sampler.py'\n  okron config unset alert_command"
     )]
     Config {
         #[command(subcommand)]
@@ -323,9 +323,6 @@ pub struct AgentAddArgs {
     /// 单次执行超时秒数（默认 1800）
     #[arg(long, allow_hyphen_values = true)]
     pub timeout: Option<i64>,
-    /// 为传统 CLI Agent 自动导出只读 MCP 配置文件的格式（填入 {{mcp_config}}）
-    #[arg(long = "mcp-target", value_parser = ["claude", "codex", "hermes", ""])]
-    pub mcp_target: Option<String>,
     /// 为 ACP 会话自动挂载本地 Okron MCP Hub：gate（仅只读工具）或 agent（全部工具）
     #[arg(long = "mcp-hub", value_parser = ["gate", "agent"])]
     pub mcp_hub: Option<String>,
@@ -371,6 +368,24 @@ pub enum McpCommands {
         /// 单次工具调用超时秒数（0.1..3600，默认沿用 Hub 全局 OKRON_HUB_CALL_TIMEOUT）
         #[arg(long = "call-timeout", allow_hyphen_values = true)]
         call_timeout: Option<f64>,
+        /// OAuth 2.0 令牌端点（HTTP 上游；配合 `okron mcp oauth <name>` 获取/刷新令牌）
+        #[arg(long = "oauth-token-url")]
+        oauth_token_url: Option<String>,
+        /// OAuth 2.0 授权端点（提供后 `mcp oauth` 使用 PKCE 浏览器登录流程）
+        #[arg(long = "oauth-authorization-url")]
+        oauth_authorization_url: Option<String>,
+        /// OAuth 2.0 Issuer URL（自动发现 authorization/token 端点）
+        #[arg(long = "oauth-issuer")]
+        oauth_issuer: Option<String>,
+        /// OAuth 2.0 客户端 ID
+        #[arg(long = "oauth-client-id")]
+        oauth_client_id: Option<String>,
+        /// OAuth 2.0 Scope（可多次传入）
+        #[arg(long = "oauth-scopes", action = clap::ArgAction::Append)]
+        oauth_scopes: Option<Vec<String>>,
+        /// OAuth 2.0 回调地址（默认自动绑定 127.0.0.1 随机端口）
+        #[arg(long = "oauth-redirect-uri")]
+        oauth_redirect_uri: Option<String>,
     },
     /// 列出已注册的所有 MCP 服务器
     List,
@@ -378,6 +393,24 @@ pub enum McpCommands {
     Remove {
         /// 服务器名称
         name: String,
+    },
+    /// 为 HTTP MCP 上游执行 OAuth 2.0 登录/令牌刷新（client_credentials / PKCE 授权码 / refresh_token）
+    #[command(
+        name = "oauth",
+        after_help = "示例:\n  okron mcp oauth remote --client-secret xxx\n  okron mcp oauth remote --refresh-token xxx\n  okron mcp oauth remote --no-browser"
+    )]
+    OAuth {
+        /// 已注册的服务器名称
+        name: String,
+        /// OAuth client_secret（保存到 0600 的 secrets/<name>.oauth.json）
+        #[arg(long = "client-secret")]
+        client_secret: Option<String>,
+        /// 使用 refresh_token 换取新 access_token（非交互）
+        #[arg(long = "refresh-token")]
+        refresh_token: Option<String>,
+        /// PKCE 授权流程不自动打开浏览器（仅打印 URL）
+        #[arg(long = "no-browser")]
+        no_browser: bool,
     },
     /// 在 stdio 上启动内置 MCP Hub 聚合服务器，统一代理所有已注册上游并以 `<server>__<tool>` 命名空间暴露
     Serve {
@@ -566,7 +599,7 @@ pub enum GateCommands {
 pub enum ConfigCommands {
     /// 显示当前配置文件内容（$OKRON_HOME/config.json）
     Show,
-    /// 设置配置项：alert_command | runs_keep
+    /// 设置配置项：alert_command | runs_keep | sampling_command
     Set {
         /// 配置键
         key: String,
@@ -1518,11 +1551,6 @@ where
                         .get("mcp_hub")
                         .and_then(Value::as_str)
                         .filter(|v| !v.is_empty())
-                        .or_else(|| {
-                            s.get("mcp_target")
-                                .and_then(Value::as_str)
-                                .filter(|v| !v.is_empty())
-                        })
                         .unwrap_or("-");
                     println!("{name:16} {proto:8} {line:56} {mcp_col}");
                 }
@@ -1633,11 +1661,6 @@ where
                 if let Some(t) = a.timeout {
                     spec.insert("timeout_s".to_string(), json!(t));
                 }
-                if let Some(mt) = a.mcp_target {
-                    spec.insert("mcp_target".to_string(), json!(mt));
-                } else if let Some(b_mt) = base.get("mcp_target") {
-                    spec.insert("mcp_target".to_string(), b_mt.clone());
-                }
                 if let Some(mh) = a.mcp_hub {
                     spec.insert("mcp_hub".to_string(), json!(mh));
                 } else if let Some(b_mh) = base.get("mcp_hub") {
@@ -1675,7 +1698,7 @@ where
                     }
                 };
                 let mut values = std::collections::HashMap::new();
-                for k in ["prompt", "job", "run_id", "mcp_config", "gate_context"] {
+                for k in ["prompt", "job", "run_id", "gate_context"] {
                     values.insert(k.to_string(), format!("<{k}>"));
                 }
                 let mut argv = vec![spec
@@ -1697,7 +1720,6 @@ where
                     "permission_allow": spec.get("permission_allow").cloned().unwrap_or_else(|| json!([])),
                     "mcp_hub": spec.get("mcp_hub"),
                     "timeout_s": spec.get("timeout_s"),
-                    "mcp_target": spec.get("mcp_target"),
                 });
                 println!(
                     "{}",
@@ -1788,6 +1810,12 @@ where
                 description,
                 connect_timeout,
                 call_timeout,
+                oauth_token_url,
+                oauth_authorization_url,
+                oauth_issuer,
+                oauth_client_id,
+                oauth_scopes,
+                oauth_redirect_uri,
             } => {
                 let mut spec = Map::new();
                 spec.insert("name".to_string(), json!(name));
@@ -1815,6 +1843,28 @@ where
                 if let Some(t) = call_timeout {
                     spec.insert("call_timeout".to_string(), json!(t));
                 }
+                let mut oauth = Map::new();
+                if let Some(v) = oauth_token_url {
+                    oauth.insert("token_url".to_string(), json!(v));
+                }
+                if let Some(v) = oauth_authorization_url {
+                    oauth.insert("authorization_url".to_string(), json!(v));
+                }
+                if let Some(v) = oauth_issuer {
+                    oauth.insert("issuer".to_string(), json!(v));
+                }
+                if let Some(v) = oauth_client_id {
+                    oauth.insert("client_id".to_string(), json!(v));
+                }
+                if let Some(v) = oauth_scopes {
+                    oauth.insert("scopes".to_string(), json!(v));
+                }
+                if let Some(v) = oauth_redirect_uri {
+                    oauth.insert("redirect_uri".to_string(), json!(v));
+                }
+                if !oauth.is_empty() {
+                    spec.insert("oauth".to_string(), Value::Object(oauth));
+                }
                 match mcp::add(&spec) {
                     Ok(saved) => {
                         println!(
@@ -1826,6 +1876,38 @@ where
                     }
                     Err(err) => {
                         eprintln!("{err}");
+                        1
+                    }
+                }
+            }
+            McpCommands::OAuth {
+                name,
+                client_secret,
+                refresh_token,
+                no_browser,
+            } => {
+                let spec = match mcp::load(&name) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        eprintln!("{err}");
+                        return 1;
+                    }
+                };
+                let opts = crate::oauth::LoginOptions {
+                    client_secret,
+                    refresh_token,
+                    no_browser,
+                };
+                match crate::oauth::login(&name, &spec, &opts) {
+                    Ok(summary) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&summary).unwrap_or_default()
+                        );
+                        0
+                    }
+                    Err(err) => {
+                        eprintln!("okron: {err}");
                         1
                     }
                 }

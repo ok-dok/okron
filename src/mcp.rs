@@ -193,6 +193,74 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
     };
     let connect_timeout = timeout_field("connect_timeout")?;
     let call_timeout = timeout_field("call_timeout")?;
+    let oauth = match spec.get("oauth") {
+        Some(v) if !v.is_null() => {
+            let obj = v
+                .as_object()
+                .ok_or_else(|| "okron: oauth must be an object".to_string())?;
+            const KEYS: [&str; 6] = [
+                "token_url",
+                "authorization_url",
+                "issuer",
+                "client_id",
+                "scopes",
+                "redirect_uri",
+            ];
+            for key in obj.keys() {
+                if !KEYS.contains(&key.as_str()) {
+                    return Err(format!(
+                        "okron: oauth has unknown key {key:?} (supported: {})",
+                        KEYS.join(", ")
+                    ));
+                }
+            }
+            for key in [
+                "token_url",
+                "authorization_url",
+                "issuer",
+                "client_id",
+                "redirect_uri",
+            ] {
+                if let Some(field) = obj.get(key) {
+                    if !field.is_string() || field.as_str().map(str::trim).unwrap_or("").is_empty()
+                    {
+                        return Err(format!("okron: oauth.{key} must be a non-empty string"));
+                    }
+                }
+            }
+            if obj.get("token_url").is_none() && obj.get("issuer").is_none() {
+                return Err("okron: oauth requires token_url (or issuer for discovery)".to_string());
+            }
+            if obj.get("client_id").is_none() {
+                return Err("okron: oauth requires client_id".to_string());
+            }
+            if let Some(scopes) = obj.get("scopes") {
+                match scopes {
+                    Value::String(s) if !s.trim().is_empty() => {}
+                    Value::Array(arr) => {
+                        if arr
+                            .iter()
+                            .any(|x| !x.is_string() || x.as_str().unwrap_or("").trim().is_empty())
+                        {
+                            return Err(
+                                "okron: oauth.scopes must contain non-empty strings".to_string()
+                            );
+                        }
+                    }
+                    _ => {
+                        return Err(
+                            "okron: oauth.scopes must be a string or array of strings".to_string()
+                        )
+                    }
+                }
+            }
+            if transport != "http" {
+                return Err("okron: oauth is only supported for http transport".to_string());
+            }
+            Some(Value::Object(obj.clone()))
+        }
+        _ => None,
+    };
 
     let raw_args: Vec<String> = match spec.get("args") {
         Some(Value::Array(arr)) => arr
@@ -277,6 +345,7 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
         "enabled": spec.get("enabled").and_then(Value::as_bool).unwrap_or(true),
         "connect_timeout": connect_timeout,
         "call_timeout": call_timeout,
+        "oauth": oauth,
         "description": spec.get("description").and_then(Value::as_str).unwrap_or(""),
     });
     Ok(val.as_object().cloned().unwrap())
@@ -306,220 +375,3 @@ pub fn remove(name: &str) -> bool {
 }
 
 // ------------------------------------------------------------------ 导出（保留以兼容旧配置）
-
-fn plain_entry(s: &Map<String, Value>) -> Value {
-    if s.get("transport").and_then(Value::as_str) == Some("stdio") {
-        let mut entry = Map::new();
-        entry.insert(
-            "command".to_string(),
-            s.get("command").cloned().unwrap_or(Value::Null),
-        );
-        entry.insert(
-            "args".to_string(),
-            s.get("args").cloned().unwrap_or_else(|| json!([])),
-        );
-        if let Some(Value::Object(env_obj)) = s.get("env") {
-            if !env_obj.is_empty() {
-                entry.insert("env".to_string(), Value::Object(env_obj.clone()));
-            }
-        }
-        Value::Object(entry)
-    } else {
-        let mut entry = Map::new();
-        entry.insert(
-            "type".to_string(),
-            s.get("transport").cloned().unwrap_or_else(|| json!("http")),
-        );
-        entry.insert(
-            "url".to_string(),
-            s.get("url").cloned().unwrap_or(Value::Null),
-        );
-        if let Some(Value::Object(hdrs)) = s.get("headers") {
-            if !hdrs.is_empty() {
-                entry.insert("headers".to_string(), Value::Object(hdrs.clone()));
-            }
-        }
-        Value::Object(entry)
-    }
-}
-
-fn toml_str(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 || (c as u32) == 0x7F => {
-                out.push_str(&format!("\\u{:04X}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn toml_key(name: &str) -> String {
-    static BARE_RE: OnceLock<Regex> = OnceLock::new();
-    let re = BARE_RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]+$").unwrap());
-    if re.is_match(name) {
-        name.to_string()
-    } else {
-        toml_str(name)
-    }
-}
-
-pub fn export(target: &str, only_readonly: bool) -> Result<String, String> {
-    if !["claude", "generic", "codex", "hermes"].contains(&target) {
-        return Err(format!(
-            "okron: unknown target {target:?} (claude|generic|codex|hermes)"
-        ));
-    }
-    let servers: Vec<Map<String, Value>> = load_all(true)
-        .into_iter()
-        .filter(|s| !only_readonly || s.get("read_only").and_then(Value::as_bool).unwrap_or(true))
-        .collect();
-    for s in &servers {
-        check_transport(s)?;
-    }
-
-    match target {
-        "claude" | "generic" => {
-            let mut map = Map::new();
-            for s in &servers {
-                let name = s.get("name").and_then(Value::as_str).unwrap_or("");
-                map.insert(name.to_string(), plain_entry(s));
-            }
-            serde_json::to_string_pretty(&json!({"mcpServers": map})).map_err(|e| e.to_string())
-        }
-        "codex" => {
-            let mut lines = Vec::new();
-            for s in &servers {
-                let name = s.get("name").and_then(Value::as_str).unwrap_or("");
-                lines.push(format!("[mcp_servers.{}]", toml_key(name)));
-                if s.get("transport").and_then(Value::as_str) == Some("stdio") {
-                    let cmd = s.get("command").and_then(Value::as_str).unwrap_or("");
-                    lines.push(format!("command = {}", toml_str(cmd)));
-                    if let Some(Value::Array(args)) = s.get("args") {
-                        if !args.is_empty() {
-                            let items: Vec<String> = args
-                                .iter()
-                                .map(|a| toml_str(a.as_str().unwrap_or("")))
-                                .collect();
-                            lines.push(format!("args = [{}]", items.join(", ")));
-                        }
-                    }
-                    if let Some(Value::Object(env_obj)) = s.get("env") {
-                        if !env_obj.is_empty() {
-                            let pairs: Vec<String> = env_obj
-                                .iter()
-                                .map(|(k, v)| {
-                                    format!(
-                                        "{} = {}",
-                                        toml_str(k),
-                                        toml_str(v.as_str().unwrap_or(""))
-                                    )
-                                })
-                                .collect();
-                            lines.push(format!("env = {{ {} }}", pairs.join(", ")));
-                        }
-                    }
-                } else {
-                    let url = s.get("url").and_then(Value::as_str).unwrap_or("");
-                    lines.push(format!("url = {}", toml_str(url)));
-                    if let Some(Value::Object(hdrs)) = s.get("headers") {
-                        if !hdrs.is_empty() {
-                            let pairs: Vec<String> = hdrs
-                                .iter()
-                                .map(|(k, v)| {
-                                    format!(
-                                        "{} = {}",
-                                        toml_key(k),
-                                        toml_str(v.as_str().unwrap_or(""))
-                                    )
-                                })
-                                .collect();
-                            lines.push(format!("http_headers = {{ {} }}", pairs.join(", ")));
-                        }
-                    }
-                }
-                lines.push(String::new());
-            }
-            Ok(format!("{}\n", lines.join("\n").trim_end()))
-        }
-        "hermes" => {
-            let mut lines = vec!["mcp_servers:".to_string()];
-            for s in &servers {
-                let name = s.get("name").and_then(Value::as_str).unwrap_or("");
-                let enabled = s.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-                lines.push(format!("  {name}:"));
-                lines.push(format!(
-                    "    enabled: {}",
-                    if enabled { "true" } else { "false" }
-                ));
-                if s.get("transport").and_then(Value::as_str) == Some("stdio") {
-                    let cmd = s.get("command").and_then(Value::as_str).unwrap_or("");
-                    lines.push(format!(
-                        "    command: {}",
-                        serde_json::to_string(cmd).unwrap_or_default()
-                    ));
-                    if let Some(Value::Array(args)) = s.get("args") {
-                        if !args.is_empty() {
-                            lines.push(format!(
-                                "    args: {}",
-                                serde_json::to_string(args).unwrap_or_default()
-                            ));
-                        }
-                    }
-                    if let Some(Value::Object(env_obj)) = s.get("env") {
-                        if !env_obj.is_empty() {
-                            lines.push(format!(
-                                "    env: {}",
-                                serde_json::to_string(env_obj).unwrap_or_default()
-                            ));
-                        }
-                    }
-                } else {
-                    let url = s.get("url").and_then(Value::as_str).unwrap_or("");
-                    lines.push(format!(
-                        "    url: {}",
-                        serde_json::to_string(url).unwrap_or_default()
-                    ));
-                    if let Some(Value::Object(hdrs)) = s.get("headers") {
-                        if !hdrs.is_empty() {
-                            lines.push(format!(
-                                "    headers: {}",
-                                serde_json::to_string(hdrs).unwrap_or_default()
-                            ));
-                        }
-                    }
-                }
-            }
-            Ok(format!("{}\n", lines.join("\n")))
-        }
-        _ => unreachable!(),
-    }
-}
-
-pub fn write_generated(target: &str, only_readonly: bool) -> Result<PathBuf, String> {
-    let _ = core::ensure_dirs();
-    let text = export(target, only_readonly)?;
-    let suffix = match target {
-        "claude" | "generic" => "json",
-        "codex" => "toml",
-        "hermes" => "yaml",
-        _ => "json",
-    };
-    let path = core::home()
-        .join("generated")
-        .join(format!("mcp.{target}.{suffix}"));
-    core::write_text_atomic(&path, &text, 0o600)
-        .map_err(|e| format!("okron: failed to write generated config: {e}"))?;
-    Ok(path)
-}

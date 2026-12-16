@@ -30,8 +30,8 @@ okron status
 
 - **零 Token 门控前置**：门控脚本本地判定 `run|skip`，跳过时不唤起任何 Agent；支持水位线、跳过预算、失败策略与指数退避断路器。
 - **ACP 与 CLI 执行器**：内嵌 ACP JSON-RPC 客户端，支持会话复用、取消替换、`session/load` 恢复、权限白名单与审计；内置 `opencode-acp`、`hermes-acp`、`qoder-acp`、`claude`、`codex`、`hermes` 等预设。
-- **MCP Hub**：单二进制聚合 stdio 与 Streamable HTTP MCP 上游，`gate`/`agent` 双视图、工具级只读保护、按上游配置超时、非阻塞 `initialize` 与后台发现。
-- **多源 Webhook**：仅监听 `127.0.0.1`，支持 `okron`/`github`/`gitlab`/`codeup` 验签、SQLite 持久去重、事件过滤、死信与人工重放、`/healthz` 与 `/metrics` 端点。
+- **MCP Hub**：单二进制聚合 stdio 与 Streamable HTTP MCP 上游，`gate`/`agent` 双视图、工具级只读保护、按上游配置超时、非阻塞 `initialize` 与后台发现；代理 tools / resources / prompts，支持本地 `sampling_command` 应答采样请求、上游断线自动重连，以及 HTTP 上游 OAuth 2.0（client_credentials / refresh_token / PKCE）。
+- **多源 Webhook**：仅监听 `127.0.0.1`，支持 `okron`/`github`/`gitlab`/`codeup` 验签、SQLite 持久去重（独立 dedupe 表）、事件过滤、自动退避重试与死信人工重放、`/healthz` 与 `/metrics` 端点。
 - **生产运维**：`config` 配置（`alert_command`/`runs_keep`）、统一告警钩子、`metrics` Prometheus 指标、`doctor` 体检、任务失败重试退避、runs 自动裁剪、`service` 生命周期管理与 Shell 补全。
 - **门控模板**：`okron gate init basic|git-changes|http-json`。
 

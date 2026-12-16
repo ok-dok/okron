@@ -123,7 +123,8 @@ ENTRYPOINT ["okron"]
 `$OKRON_HOME/config.json`（0600）保存运维配置，可用 `okron config show|set|unset` 管理：
 
 - `runs_keep`：每个任务自动保留的 run record 数量（默认 200，0 表示关闭；环境变量 `OKRON_RUNS_KEEP` 可覆盖）。
-- `alert_command`：统一告警钩子命令（环境变量 `OKRON_ALERT_COMMAND` 可覆盖），接收 `log.jsonl` 中 `kind=alert` 的 JSON 行与 `OKRON_ALERT_CODE`。
+- `alert_command`：统一告警钩子命令（环境变量 `OKRON_ALERT_COMMAND` 可覆盖），接收 `log.jsonl` 中 `kind=alert` 的 JSON 行与 `OKRON_ALERT_CODE`，由有界后台队列异步执行。
+- `sampling_command`：MCP Hub 应答上游 `sampling/createMessage` 请求的本地命令（环境变量 `OKRON_HUB_SAMPLING_COMMAND` 可覆盖），JSON 从 stdin 输入并从 stdout 返回结果。
 
 ```bash
 okron config set alert_command 'curl -fsS -X POST http://127.0.0.1:9000/hook --data-binary @-'
@@ -141,8 +142,7 @@ $OKRON_HOME/            # 默认 ~/.okron
 ├── state/             # 门控状态（水位线、跳过计数、断路器）与 state/webhook/<job>.json 会话检查点
 ├── runs/              # 每次执行的 run record 快照
 ├── locks/             # 任务级单飞锁与 webhook.serve 单实例锁
-├── generated/         # 仅旧式 CLI Agent `mcp_target` 按需生成的兼容配置
-├── secrets/           # MCP 凭据与 webhook[-<job>].key（严格 0600）
+├── secrets/           # MCP 凭据、<server>.oauth.json 令牌缓存与 webhook[-<job>].key（严格 0600）
 ├── gates/             # 本地门控脚本（可用 `okron gate init` 生成模板）
 ├── config.json        # 运维配置（alert_command / runs_keep，0600）
 ├── webhook.sqlite3    # Webhook 事件持久化去重队列（0600）

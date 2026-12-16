@@ -37,7 +37,6 @@ pub fn load_preset(name: &str) -> Option<Map<String, Value>> {
             "command": "claude",
             "args": ["-p", "{{prompt}}"],
             "prompt_mode": "argv",
-            "mcp_target": "claude",
             "description": "Claude Code headless (-p)"
         }),
         "codex" => json!({
@@ -45,7 +44,6 @@ pub fn load_preset(name: &str) -> Option<Map<String, Value>> {
             "command": "codex",
             "args": ["exec", "{{prompt}}"],
             "prompt_mode": "argv",
-            "mcp_target": "codex",
             "description": "Codex CLI exec"
         }),
         "hermes" => json!({
@@ -53,7 +51,6 @@ pub fn load_preset(name: &str) -> Option<Map<String, Value>> {
             "command": "hermes",
             "args": ["chat", "-q", "{{prompt}}"],
             "prompt_mode": "argv",
-            "mcp_target": "hermes",
             "description": "Hermes Agent one-shot"
         }),
         "hermes-acp" => json!({
@@ -85,7 +82,6 @@ pub fn load_preset(name: &str) -> Option<Map<String, Value>> {
             "command": "/bin/cat",
             "args": [],
             "prompt_mode": "stdin",
-            "mcp_target": null,
             "description": "测试用：把提示词原样输出"
         }),
         _ => return None,
@@ -124,13 +120,6 @@ fn check_hub(spec: &Map<String, Value>, protocol: &str) -> Result<(), String> {
     let hub_str = hub_val.as_str().unwrap_or("");
     if protocol != "acp" || (hub_str != "gate" && hub_str != "agent") {
         return Err("okron: --mcp-hub requires ACP and a gate or agent profile".to_string());
-    }
-    if spec
-        .get("mcp_target")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty())
-    {
-        return Err("okron: choose either --mcp-hub or --mcp-target".to_string());
     }
     Ok(())
 }
@@ -349,12 +338,6 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
         .filter(|s| !s.is_empty())
         .map(Value::from)
         .unwrap_or(Value::Null);
-    let mcp_target = spec
-        .get("mcp_target")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(Value::from)
-        .unwrap_or(Value::Null);
     let mcp_hub = spec
         .get("mcp_hub")
         .and_then(Value::as_str)
@@ -379,7 +362,6 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
         "env": env_map,
         "cwd": cwd,
         "timeout_s": timeout_s,
-        "mcp_target": mcp_target,
         "mcp_hub": mcp_hub,
         "enabled": enabled,
         "description": description,
@@ -477,11 +459,6 @@ pub fn spawn(
     }
     for k in ["OKRON_RUN_ID", "OKCRON_RUN_ID", "OKDO_RUN_ID"] {
         cmd.env(k, &run_id);
-    }
-    if let Some(mcp_cfg) = vals.get("mcp_config").filter(|s| !s.is_empty()) {
-        for k in ["OKRON_MCP_CONFIG", "OKCRON_MCP_CONFIG", "OKDO_MCP_CONFIG"] {
-            cmd.env(k, mcp_cfg);
-        }
     }
 
     cmd.stdin(if stdin_data.is_some() {

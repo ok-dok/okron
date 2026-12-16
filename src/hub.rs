@@ -7,7 +7,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -15,7 +15,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct ToolDef {
@@ -188,19 +188,108 @@ pub enum McpSession {
 }
 
 type PendingMap = HashMap<i64, mpsc::Sender<Result<Value, String>>>;
-type ConnectItem = (
-    usize,
-    String,
-    Result<(McpSession, Vec<ToolDef>), String>,
-    bool,
-    Duration,
-);
+fn write_stdin_message(stdin: &Arc<Mutex<Option<ChildStdin>>>, msg: &Value) -> Result<(), String> {
+    let mut bytes = serde_json::to_vec(msg).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    let mut guard = stdin.lock().map_err(|_| "stdin poisoned".to_string())?;
+    let Some(ref mut pipe) = *guard else {
+        return Err("MCP stdin closed".to_string());
+    };
+    pipe.write_all(&bytes)
+        .and_then(|_| pipe.flush())
+        .map_err(|e| format!("write to MCP failed: {e}"))
+}
+
+fn run_command_input(command: &str, input: &str, timeout: Duration) -> Result<String, String> {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", command])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn sampling command: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let data = format!("{input}\n");
+        thread::spawn(move || {
+            let _ = stdin.write_all(data.as_bytes());
+        });
+    }
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("sampling command timed out".to_string());
+            }
+        }
+    };
+    let out = String::from_utf8_lossy(&out_thread.join().unwrap_or_default()).into_owned();
+    let err = String::from_utf8_lossy(&err_thread.join().unwrap_or_default()).into_owned();
+    if !status.success() {
+        return Err(format!(
+            "sampling command exited with {}: {}",
+            status.code().unwrap_or(1),
+            err.trim()
+        ));
+    }
+    Ok(out)
+}
+
+fn handle_sampling_request(method: &str, params: &Value) -> Result<Value, String> {
+    if method != "sampling/createMessage" {
+        return Err(format!("unsupported client request method {method:?}"));
+    }
+    let Some(command) = core::sampling_command() else {
+        return Err(
+            "upstream requested sampling/createMessage but no sampling command is configured \
+             (set OKRON_HUB_SAMPLING_COMMAND or `okron config set sampling_command ...`)"
+                .to_string(),
+        );
+    };
+    let input = serde_json::to_string(&json!({"method": method, "params": params}))
+        .map_err(|e| e.to_string())?;
+    let out = run_command_input(&command, &input, Duration::from_secs(120))?;
+    let value: Value = serde_json::from_str(out.trim())
+        .map_err(|e| format!("sampling command returned invalid JSON: {e}"))?;
+    if let Some(err) = value.get("error").and_then(Value::as_object) {
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("sampling command returned error");
+        return Err(msg.to_string());
+    }
+    if let Some(result) = value.get("result") {
+        return Ok(result.clone());
+    }
+    Ok(value)
+}
 
 pub struct StdioMcpClient {
     child: Child,
-    stdin: Mutex<Option<ChildStdin>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     pending: Arc<Mutex<PendingMap>>,
     next_id: AtomicI64,
+    capabilities: Value,
 }
 
 impl StdioMcpClient {
@@ -209,6 +298,7 @@ impl StdioMcpClient {
         args: &[String],
         env_extra: &HashMap<String, String>,
         timeout: Duration,
+        client_capabilities: &Value,
     ) -> Result<Self, String> {
         let mut cmd = Command::new(command);
         cmd.args(args)
@@ -225,13 +315,14 @@ impl StdioMcpClient {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn MCP server {command:?}: {e}"))?;
-        let stdin = Mutex::new(child.stdin.take());
+        let stdin = Arc::new(Mutex::new(child.stdin.take()));
         let stdout = child
             .stdout
             .take()
             .ok_or_else(|| "MCP stdout unavailable".to_string())?;
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
         let pending_reader = pending.clone();
+        let stdin_reader = stdin.clone();
 
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
@@ -244,7 +335,22 @@ impl StdioMcpClient {
                 let Ok(Value::Object(msg)) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
                 };
-                if msg.contains_key("method") {
+                if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                    if let Some(req_id) = msg.get("id").cloned() {
+                        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                        let method = method.to_string();
+                        let reply_stdin = stdin_reader.clone();
+                        thread::spawn(move || {
+                            let reply = match handle_sampling_request(&method, &params) {
+                                Ok(result) => json!({"jsonrpc":"2.0","id":req_id,"result":result}),
+                                Err(err) => json!({
+                                    "jsonrpc":"2.0","id":req_id,
+                                    "error":{"code":-32601,"message":err}
+                                }),
+                            };
+                            let _ = write_stdin_message(&reply_stdin, &reply);
+                        });
+                    }
                     continue;
                 }
                 let Some(id) = msg.get("id").and_then(Value::as_i64) else {
@@ -270,38 +376,29 @@ impl StdioMcpClient {
             }
         });
 
-        let client = Self {
+        let mut client = Self {
             child,
             stdin,
             pending,
             next_id: AtomicI64::new(1),
+            capabilities: Value::Null,
         };
-        client.request(
+        let init = client.request(
             "initialize",
             json!({
                 "protocolVersion": "2025-03-26",
-                "capabilities": {},
+                "capabilities": client_capabilities,
                 "clientInfo": {"name": "okron", "version": env!("CARGO_PKG_VERSION")},
             }),
             timeout,
         )?;
+        client.capabilities = init.get("capabilities").cloned().unwrap_or(Value::Null);
         let _ = client.notify("notifications/initialized", json!({}));
         Ok(client)
     }
 
     fn write_msg(&self, msg: &Value) -> Result<(), String> {
-        let mut bytes = serde_json::to_vec(msg).map_err(|e| e.to_string())?;
-        bytes.push(b'\n');
-        let mut guard = self
-            .stdin
-            .lock()
-            .map_err(|_| "stdin poisoned".to_string())?;
-        let Some(ref mut pipe) = *guard else {
-            return Err("MCP stdin closed".to_string());
-        };
-        pipe.write_all(&bytes)
-            .and_then(|_| pipe.flush())
-            .map_err(|e| format!("write to MCP failed: {e}"))
+        write_stdin_message(&self.stdin, msg)
     }
 
     fn notify(&self, method: &str, params: Value) -> Result<(), String> {
@@ -371,6 +468,7 @@ pub struct HttpMcpClient {
     headers: HeaderMap,
     session_id: Mutex<Option<String>>,
     next_id: AtomicI64,
+    capabilities: Value,
 }
 
 impl HttpMcpClient {
@@ -378,6 +476,7 @@ impl HttpMcpClient {
         url: &str,
         raw_headers: &HashMap<String, String>,
         timeout: Duration,
+        client_capabilities: &Value,
     ) -> Result<Self, String> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -396,22 +495,24 @@ impl HttpMcpClient {
         let client = HttpClient::builder()
             .build()
             .map_err(|e| format!("http client build failed: {e}"))?;
-        let http = Self {
+        let mut http = Self {
             url: url.to_string(),
             client,
             headers,
             session_id: Mutex::new(None),
             next_id: AtomicI64::new(1),
+            capabilities: Value::Null,
         };
-        http.request(
+        let init = http.request(
             "initialize",
             json!({
                 "protocolVersion": "2025-03-26",
-                "capabilities": {},
+                "capabilities": client_capabilities,
                 "clientInfo": {"name": "okron", "version": env!("CARGO_PKG_VERSION")},
             }),
             timeout,
         )?;
+        http.capabilities = init.get("capabilities").cloned().unwrap_or(Value::Null);
         let _ = http.notify("notifications/initialized", timeout);
         Ok(http)
     }
@@ -546,6 +647,11 @@ impl McpSession {
             ));
         }
         let merged = merge_secrets(spec);
+        let client_capabilities = if core::sampling_command().is_some() {
+            json!({"sampling": {}})
+        } else {
+            json!({})
+        };
         if transport == "stdio" {
             let cmd = spec.get("command").and_then(Value::as_str).unwrap_or("");
             let args: Vec<String> = spec
@@ -563,15 +669,104 @@ impl McpSession {
                 &args,
                 &merged.env,
                 timeout,
+                &client_capabilities,
             )?))
         } else {
             let url = spec.get("url").and_then(Value::as_str).unwrap_or("");
+            let mut headers = merged.headers;
+            let has_auth = headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("authorization"));
+            if !has_auth && spec.get("oauth").is_some_and(|v| !v.is_null()) {
+                let token = crate::oauth::bearer_token(sname, spec)?;
+                headers.insert("Authorization".to_string(), format!("Bearer {token}"));
+            }
             Ok(Self::Http(HttpMcpClient::connect(
                 url,
-                &merged.headers,
+                &headers,
                 timeout,
+                &client_capabilities,
             )?))
         }
+    }
+
+    pub fn capabilities(&self) -> Value {
+        match self {
+            Self::Stdio(s) => s.capabilities.clone(),
+            Self::Http(h) => h.capabilities.clone(),
+        }
+    }
+
+    pub fn request_raw(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        match self {
+            Self::Stdio(s) => s.request(method, params, timeout),
+            Self::Http(h) => h.request(method, params, timeout),
+        }
+    }
+
+    fn list_paginated(
+        &self,
+        method: &str,
+        field: &str,
+        timeout: Duration,
+    ) -> Result<Vec<Value>, String> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..32 {
+            let params = match cursor {
+                Some(ref c) => json!({"cursor": c}),
+                None => json!({}),
+            };
+            let res = self.request_raw(method, params, timeout)?;
+            if let Some(arr) = res.get(field).and_then(Value::as_array) {
+                out.extend(arr.iter().cloned());
+            }
+            cursor = res
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_resources(&self, timeout: Duration) -> Result<Vec<Value>, String> {
+        self.list_paginated("resources/list", "resources", timeout)
+    }
+
+    pub fn list_resource_templates(&self, timeout: Duration) -> Result<Vec<Value>, String> {
+        self.list_paginated("resources/templates/list", "resourceTemplates", timeout)
+    }
+
+    pub fn read_resource(&self, uri: &str, timeout: Duration) -> Result<Value, String> {
+        self.request_raw("resources/read", json!({"uri": uri}), timeout)
+    }
+
+    pub fn list_prompts(&self, timeout: Duration) -> Result<Vec<Value>, String> {
+        self.list_paginated("prompts/list", "prompts", timeout)
+    }
+
+    pub fn get_prompt(
+        &self,
+        name: &str,
+        arguments: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let mut params = json!({"name": name});
+        if let Some(args) = arguments.filter(|v| !v.is_null()) {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("arguments".to_string(), args);
+            }
+        }
+        self.request_raw("prompts/get", params, timeout)
     }
 
     pub fn list_tools(&self, timeout: Duration) -> Result<Vec<ToolDef>, String> {
@@ -639,11 +834,36 @@ impl McpSession {
 
 // ------------------------------------------------------------------ MCP Hub (stdio Server)
 
-struct Upstream {
-    name: String,
+struct UpstreamInit {
     session: McpSession,
     tools: Vec<ToolDef>,
+    resources: Vec<Value>,
+    resource_templates: Vec<Value>,
+    prompts: Vec<Value>,
+    capabilities: Value,
+}
+
+struct ConnectItem {
+    idx: usize,
+    name: String,
+    spec: Map<String, Value>,
     read_only: bool,
+    connect_timeout: Duration,
+    call_timeout: Duration,
+    result: Result<UpstreamInit, String>,
+}
+
+struct Upstream {
+    name: String,
+    spec: Map<String, Value>,
+    session: McpSession,
+    tools: Vec<ToolDef>,
+    resources: Vec<Value>,
+    resource_templates: Vec<Value>,
+    prompts: Vec<Value>,
+    capabilities: Value,
+    read_only: bool,
+    connect_timeout: Duration,
     call_timeout: Duration,
 }
 
@@ -653,6 +873,57 @@ struct HubCatalog {
     index: HashMap<String, (usize, String)>,
     blocked: HashMap<String, String>,
     exposed_tools: Vec<Value>,
+    resources: Vec<Value>,
+    resource_index: HashMap<String, (usize, String)>,
+    resource_templates: Vec<Value>,
+    prompts: Vec<Value>,
+    prompt_index: HashMap<String, (usize, String)>,
+}
+
+fn load_upstream_capabilities(
+    sess: &McpSession,
+    caps: &Value,
+    timeout: Duration,
+    sname: &str,
+) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    let mut resources = Vec::new();
+    let mut templates = Vec::new();
+    let mut prompts = Vec::new();
+    if caps.get("resources").is_some() {
+        match sess.list_resources(timeout) {
+            Ok(v) => resources = v,
+            Err(err) => core::append_log(json!({
+                "kind": "hub",
+                "action": "upstream_capability_failed",
+                "server": sname,
+                "capability": "resources/list",
+                "error": core::truncate_head_chars(&err, 200),
+            })),
+        }
+        match sess.list_resource_templates(timeout) {
+            Ok(v) => templates = v,
+            Err(err) => core::append_log(json!({
+                "kind": "hub",
+                "action": "upstream_capability_failed",
+                "server": sname,
+                "capability": "resources/templates/list",
+                "error": core::truncate_head_chars(&err, 200),
+            })),
+        }
+    }
+    if caps.get("prompts").is_some() {
+        match sess.list_prompts(timeout) {
+            Ok(v) => prompts = v,
+            Err(err) => core::append_log(json!({
+                "kind": "hub",
+                "action": "upstream_capability_failed",
+                "server": sname,
+                "capability": "prompts/list",
+                "error": core::truncate_head_chars(&err, 200),
+            })),
+        }
+    }
+    (resources, templates, prompts)
 }
 
 fn build_catalog(
@@ -709,12 +980,31 @@ fn build_catalog(
                 };
                 let connect_timeout = server_timeout("connect_timeout", default_connect_timeout);
                 let call_timeout = server_timeout("call_timeout", default_call_timeout);
-                let connected = McpSession::connect(&spec, connect_timeout).and_then(|sess| {
+                let connected = (|| -> Result<UpstreamInit, String> {
+                    let sess = McpSession::connect(&spec, connect_timeout)?;
+                    let capabilities = sess.capabilities();
                     let tools = sess.list_tools(connect_timeout)?;
-                    Ok((sess, tools))
-                });
+                    let (resources, resource_templates, prompts) =
+                        load_upstream_capabilities(&sess, &capabilities, connect_timeout, &sname);
+                    Ok(UpstreamInit {
+                        session: sess,
+                        tools,
+                        resources,
+                        resource_templates,
+                        prompts,
+                        capabilities,
+                    })
+                })();
                 if let Ok(mut out) = res_vec.lock() {
-                    out.push((idx, sname, connected, ro, call_timeout));
+                    out.push(ConnectItem {
+                        idx,
+                        name: sname,
+                        spec,
+                        read_only: ro,
+                        connect_timeout,
+                        call_timeout,
+                        result: connected,
+                    });
                 }
             }));
         }
@@ -722,26 +1012,32 @@ fn build_catalog(
             let _ = h.join();
         }
         if let Ok(mut collected) = results.lock() {
-            collected.sort_by_key(|x| x.0);
-            for (_, sname, res, ro, call_timeout) in collected.drain(..) {
-                match res {
-                    Ok((session, tools)) => {
+            collected.sort_by_key(|x| x.idx);
+            for item in collected.drain(..) {
+                match item.result {
+                    Ok(init) => {
                         upstreams.push(Upstream {
-                            name: sname,
-                            session,
-                            tools,
-                            read_only: ro,
-                            call_timeout,
+                            name: item.name,
+                            spec: item.spec,
+                            session: init.session,
+                            tools: init.tools,
+                            resources: init.resources,
+                            resource_templates: init.resource_templates,
+                            prompts: init.prompts,
+                            capabilities: init.capabilities,
+                            read_only: item.read_only,
+                            connect_timeout: item.connect_timeout,
+                            call_timeout: item.call_timeout,
                         });
                     }
                     Err(err) => {
                         core::append_log(json!({
                             "kind": "hub",
                             "action": "upstream_failed",
-                            "server": sname,
+                            "server": item.name,
                             "error": core::truncate_head_chars(&err, 200),
                         }));
-                        failed_names.push(sname);
+                        failed_names.push(item.name);
                     }
                 }
             }
@@ -751,6 +1047,11 @@ fn build_catalog(
     let mut index: HashMap<String, (usize, String)> = HashMap::new();
     let mut blocked: HashMap<String, String> = HashMap::new();
     let mut exposed_tools: Vec<Value> = Vec::new();
+    let mut resources: Vec<Value> = Vec::new();
+    let mut resource_index: HashMap<String, (usize, String)> = HashMap::new();
+    let mut resource_templates: Vec<Value> = Vec::new();
+    let mut prompts: Vec<Value> = Vec::new();
+    let mut prompt_index: HashMap<String, (usize, String)> = HashMap::new();
     let mut total_upstream_tools = 0usize;
 
     for (up_idx, up) in upstreams.iter().enumerate() {
@@ -806,6 +1107,44 @@ fn build_catalog(
                 "tools": write_tools_on_ro,
             }));
         }
+        for res in &up.resources {
+            let Some(uri) = res
+                .get("uri")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if resource_index.contains_key(uri) {
+                core::append_log(json!({
+                    "kind": "hub",
+                    "action": "duplicate_resource_uri",
+                    "server": up.name,
+                    "uri": uri,
+                }));
+                continue;
+            }
+            resource_index.insert(uri.to_string(), (up_idx, uri.to_string()));
+            resources.push(res.clone());
+        }
+        resource_templates.extend(up.resource_templates.iter().cloned());
+        for prompt in &up.prompts {
+            let Some(pname) = prompt
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let qualified = format!("{}__{}", up.name, pname);
+            if prompt_index.contains_key(&qualified) {
+                continue;
+            }
+            let mut obj = prompt.as_object().cloned().unwrap_or_default();
+            obj.insert("name".to_string(), json!(qualified));
+            prompt_index.insert(qualified, (up_idx, pname.to_string()));
+            prompts.push(Value::Object(obj));
+        }
     }
 
     let upstream_names: Vec<&str> = upstreams.iter().map(|u| u.name.as_str()).collect();
@@ -815,6 +1154,8 @@ fn build_catalog(
         "profile": profile,
         "upstreams": upstream_names,
         "tools": total_upstream_tools,
+        "resources": resources.len(),
+        "prompts": prompts.len(),
         "failed": failed_names,
     }));
 
@@ -823,18 +1164,62 @@ fn build_catalog(
         index,
         blocked,
         exposed_tools,
+        resources,
+        resource_index,
+        resource_templates,
+        prompts,
+        prompt_index,
+    }
+}
+
+fn is_connection_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    lower.contains("process exited")
+        || lower.contains("stdin closed")
+        || lower.contains("stdin poisoned")
+        || lower.contains("write to mcp failed")
+        || lower.contains("http mcp request failed")
+        || lower.contains("connection")
+}
+
+fn reconnect_upstream(up: &mut Upstream) -> Result<(), String> {
+    let sess = McpSession::connect(&up.spec, up.connect_timeout)?;
+    let capabilities = sess.capabilities();
+    let tools = sess.list_tools(up.connect_timeout)?;
+    let (resources, resource_templates, prompts) =
+        load_upstream_capabilities(&sess, &capabilities, up.connect_timeout, &up.name);
+    up.session = sess;
+    up.capabilities = capabilities;
+    up.tools = tools;
+    up.resources = resources;
+    up.resource_templates = resource_templates;
+    up.prompts = prompts;
+    Ok(())
+}
+
+fn call_with_reconnect<F>(up: &mut Upstream, timeout: Duration, call: F) -> Result<Value, String>
+where
+    F: Fn(&McpSession, Duration) -> Result<Value, String>,
+{
+    match call(&up.session, timeout) {
+        Ok(v) => Ok(v),
+        Err(err) if is_connection_error(&err) => {
+            reconnect_upstream(up)?;
+            call(&up.session, timeout)
+        }
+        Err(err) => Err(err),
     }
 }
 
 fn ensure_catalog<'a>(
     slot: &'a mut Option<HubCatalog>,
     rx: &mpsc::Receiver<HubCatalog>,
-) -> &'a HubCatalog {
+) -> &'a mut HubCatalog {
     if slot.is_none() {
         let catalog = rx.recv().unwrap_or_default();
         *slot = Some(catalog);
     }
-    slot.as_ref().expect("catalog initialized")
+    slot.as_mut().expect("catalog initialized")
 }
 
 pub fn serve(profile: &str) -> i32 {
@@ -891,7 +1276,11 @@ pub fn serve(profile: &str) -> i32 {
                     "id": req_id,
                     "result": {
                         "protocolVersion": requested_ver,
-                        "capabilities": {"tools": {"listChanged": false}},
+                        "capabilities": {
+                            "tools": {"listChanged": false},
+                            "resources": {"subscribe": false, "listChanged": false},
+                            "prompts": {"listChanged": false},
+                        },
                         "serverInfo": {"name": "okron-hub", "version": env!("CARGO_PKG_VERSION")},
                     }
                 })
@@ -922,12 +1311,16 @@ pub fn serve(profile: &str) -> i32 {
                         "content": [{"type": "text", "text": format!("refused: {reason}")}],
                         "isError": true,
                     })
-                } else if let Some((up_idx, real_name)) = cat.index.get(tool_name) {
-                    let up = &cat.upstreams[*up_idx];
-                    match up.session.call_tool(real_name, args, up.call_timeout) {
+                } else if let Some((up_idx, real_name)) = cat.index.get(tool_name).cloned() {
+                    let up = &mut cat.upstreams[up_idx];
+                    let up_name = up.name.clone();
+                    let timeout = up.call_timeout;
+                    match call_with_reconnect(up, timeout, |sess, timeout| {
+                        sess.call_tool(&real_name, args, timeout)
+                    }) {
                         Ok(res) => res,
                         Err(err) if err == "timeout" => json!({
-                            "content": [{"type": "text", "text": format!("upstream {} timed out", up.name)}],
+                            "content": [{"type": "text", "text": format!("upstream {up_name} timed out")}],
                             "isError": true,
                         }),
                         Err(err) => json!({
@@ -952,6 +1345,123 @@ pub fn serve(profile: &str) -> i32 {
                     "id": req_id,
                     "result": call_result,
                 })
+            }
+            "resources/list" => {
+                let cat = ensure_catalog(&mut catalog, &catalog_rx);
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"resources": cat.resources.clone()},
+                })
+            }
+            "resources/templates/list" => {
+                let cat = ensure_catalog(&mut catalog, &catalog_rx);
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"resourceTemplates": cat.resource_templates.clone()},
+                })
+            }
+            "resources/read" => {
+                let uri = params
+                    .and_then(|p| p.get("uri"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if uri.is_empty() {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32602, "message": "resources/read requires params.uri"},
+                    })
+                } else {
+                    let cat = ensure_catalog(&mut catalog, &catalog_rx);
+                    let mut outcome: Option<Result<Value, String>> = None;
+                    if let Some((idx, original)) = cat.resource_index.get(uri).cloned() {
+                        let up = &mut cat.upstreams[idx];
+                        let timeout = up.call_timeout;
+                        outcome = Some(call_with_reconnect(up, timeout, |sess, timeout| {
+                            sess.read_resource(&original, timeout)
+                        }));
+                    } else {
+                        for up in cat.upstreams.iter_mut() {
+                            if up.capabilities.get("resources").is_none() {
+                                continue;
+                            }
+                            let timeout = up.call_timeout;
+                            if let Ok(value) = call_with_reconnect(up, timeout, |sess, timeout| {
+                                sess.read_resource(uri, timeout)
+                            }) {
+                                outcome = Some(Ok(value));
+                                break;
+                            }
+                        }
+                    }
+                    match outcome {
+                        Some(Ok(value)) => json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": value,
+                        }),
+                        Some(Err(err)) => json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32000, "message": err},
+                        }),
+                        None => json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32002, "message": format!("unknown resource uri {uri:?}")},
+                        }),
+                    }
+                }
+            }
+            "prompts/list" => {
+                let cat = ensure_catalog(&mut catalog, &catalog_rx);
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"prompts": cat.prompts.clone()},
+                })
+            }
+            "prompts/get" => {
+                let pname = params
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if pname.is_empty() {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32602, "message": "prompts/get requires params.name"},
+                    })
+                } else {
+                    let cat = ensure_catalog(&mut catalog, &catalog_rx);
+                    if let Some((idx, original)) = cat.prompt_index.get(pname).cloned() {
+                        let arguments = params.and_then(|p| p.get("arguments")).cloned();
+                        let up = &mut cat.upstreams[idx];
+                        let timeout = up.call_timeout;
+                        match call_with_reconnect(up, timeout, |sess, timeout| {
+                            sess.get_prompt(&original, arguments.clone(), timeout)
+                        }) {
+                            Ok(value) => json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": value,
+                            }),
+                            Err(err) => json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {"code": -32000, "message": err},
+                            }),
+                        }
+                    } else {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32602, "message": format!("unknown prompt {pname:?}")},
+                        })
+                    }
+                }
             }
             _ => json!({
                 "jsonrpc": "2.0",
