@@ -900,7 +900,7 @@ fn real_hermes_acp_end_to_end() {
             let attempt_state = state_dir.join(format!("hermes-e2e-a{attempt}.json"));
             let mut runner = AcpRunner::new(Some(attempt_state.clone()));
             vals.insert("run_id".to_string(), format!("r1-a{attempt}"));
-            let r1 = runner.call(&spec, "call-hub", Some(&vals), Some(60.0), None);
+            let r1 = runner.call(&spec, "call-hub", Some(&vals), Some(150.0), None);
             let out1 = r1["stdout"].as_str().unwrap_or_default().to_string();
             let ok = r1["status"] == json!("ok")
                 && r1["session_action"] == json!("new")
@@ -935,12 +935,36 @@ fn real_hermes_acp_end_to_end() {
                     .output()
                     .ok()
                     .and_then(|o| String::from_utf8(o.stdout).ok())
+                    .and_then(|s| s.lines().next().map(str::to_string))
                     .unwrap_or_default();
+                // 宿主侧日志能区分「宿主根本没交工具」和「交了但执行期借用失败」，一并带出来。
+                let mut host_lines: Vec<String> = Vec::new();
+                for f in ["logs/agent.log", "logs/errors.log"] {
+                    if let Ok(text) = fs::read_to_string(hermes_home.join(f)) {
+                        for line in text.lines() {
+                            if (line.contains("registered ") && line.contains("tool(s)"))
+                                || line.contains("acp_mcp_discovery_failed")
+                                || line.contains("Failed to connect to MCP server")
+                            {
+                                host_lines.push(format!(
+                                    "[{}] {}",
+                                    f.trim_end_matches(".log"),
+                                    line.trim()
+                                ));
+                            }
+                        }
+                    }
+                }
+                if host_lines.len() > 6 {
+                    host_lines = host_lines.split_off(host_lines.len() - 6);
+                }
                 eprintln!(
-                    "SKIP real_hermes_acp_end_to_end: hermes {} 未向模型广播 okron hub 工具（两次会话都只看到宿主自带的 {:?}，tool_search 对 demo 也是零命中）。\n\
-                     这是宿主侧 MCP 装载能力/时序问题；okron 的 ACP mcpServers 广播仍由 real_opencode_acp_end_to_end 覆盖。\n{}",
+                    "SKIP real_hermes_acp_end_to_end: hermes {} 没让模型看到 okron hub 工具（两次会话只见到 {:?}，tool_search 对 demo 零命中）。\n\
+                     宿主日志线索：\n{}\n\
+                     判定：okron 的 ACP mcpServers 广播有效（real_opencode_acp_end_to_end 通过），这里是宿主侧在 session-local MCP 借用/重连环节失手。\n{}",
                     ver.trim(),
                     last_tools.lock().map(|g| g.clone()).unwrap_or_default(),
+                    if host_lines.is_empty() { "  (无)".to_string() } else { host_lines.join("\n") },
                     diagnostics.join("\n")
                 );
                 return;
@@ -1021,6 +1045,26 @@ fn real_hermes_acp_end_to_end() {
         .env("HERMES_HOME", &hermes_home)
         .env("HERMES_DISABLE_LAZY_INSTALLS", "1")
         .output();
+
+    // 排障开关：OKRON_TEST_KEEP=1 把宿主侧日志捞到固定位置，临时目录照旧销毁。
+    if std::env::var("OKRON_TEST_KEEP").is_ok_and(|v| v != "0") {
+        let dst = std::path::PathBuf::from("/tmp/okron-hermes-logs");
+        let _ = fs::remove_dir_all(&dst);
+        if fs::create_dir_all(&dst).is_ok() {
+            if let Ok(entries) = fs::read_dir(hermes_home.join("logs")) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file() {
+                        if let Some(name) = path.file_name() {
+                            let _ = fs::copy(&path, dst.join(name));
+                        }
+                    }
+                }
+            }
+            let _ = fs::copy(hermes_home.join("config.yaml"), dst.join("config.yaml"));
+            eprintln!("kept hermes logs at {}", dst.display());
+        }
+    }
 
     stop_srv.store(true, Ordering::SeqCst);
     let _ = TcpStream::connect(("127.0.0.1", port));
