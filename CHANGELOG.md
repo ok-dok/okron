@@ -19,6 +19,7 @@
 - **调度解析校验**：`every 0m` 等零间隔不再被写入；间隔换算使用溢出检查，超大间隔返回明确错误而非 panic。
 - **单任务锁改 `flock`**：替换基于 mtime 的 stale 删除逻辑，避免并发抢占双持有；stale 超时计算同步考虑任务与 Agent 的 `timeout_s`。
 - **Webhook 与平台细节**：请求头大小限制不再被单次读缓冲绕过；单轮 accept 设有上限避免本地连接洪峰饿死队列调度；`launchd` `restart` 在服务未加载时先 `bootstrap`；CLI 模式 Agent `command` 支持模板变量展开；Hermes 实机用例仅在宿主日志确认收到 okron MCP 注册后才 SKIP，不再掩盖 okron 侧回归。
+- **MCP Hub 非阻塞初始化**：`okron mcp serve` 现在立即响应 `initialize` / `ping`，上游 MCP 发现放到后台线程；`tools/list` / `tools/call` 首次按需等待目录就绪，避免慢启动上游（npx、容器、网络或繁忙机器）把 MCP 握手拖过客户端连接超时（如 Hermes ACP 的 5s `connect_timeout`）。
 
 ### 验收与工程化
 

@@ -645,13 +645,15 @@ struct Upstream {
     read_only: bool,
 }
 
-pub fn serve(profile: &str) -> i32 {
-    let connect_timeout =
-        Duration::from_secs_f64(core::env_float("OKRON_HUB_CONNECT_TIMEOUT", 10.0).max(0.2));
-    let call_timeout =
-        Duration::from_secs_f64(core::env_float("OKRON_HUB_CALL_TIMEOUT", 120.0).max(0.5));
-    let max_parallel = core::env_int("OKRON_HUB_PARALLEL", 8).max(1) as usize;
+#[derive(Default)]
+struct HubCatalog {
+    upstreams: Vec<Upstream>,
+    index: HashMap<String, (usize, String)>,
+    blocked: HashMap<String, String>,
+    exposed_tools: Vec<Value>,
+}
 
+fn build_catalog(profile: &str, connect_timeout: Duration, max_parallel: usize) -> HubCatalog {
     let specs: Vec<Map<String, Value>> = mcp::load_all(true)
         .into_iter()
         .filter(|s| {
@@ -799,6 +801,45 @@ pub fn serve(profile: &str) -> i32 {
         "failed": failed_names,
     }));
 
+    HubCatalog {
+        upstreams,
+        index,
+        blocked,
+        exposed_tools,
+    }
+}
+
+fn ensure_catalog<'a>(
+    slot: &'a mut Option<HubCatalog>,
+    rx: &mpsc::Receiver<HubCatalog>,
+) -> &'a HubCatalog {
+    if slot.is_none() {
+        let catalog = rx.recv().unwrap_or_default();
+        *slot = Some(catalog);
+    }
+    slot.as_ref().expect("catalog initialized")
+}
+
+pub fn serve(profile: &str) -> i32 {
+    let connect_timeout =
+        Duration::from_secs_f64(core::env_float("OKRON_HUB_CONNECT_TIMEOUT", 10.0).max(0.2));
+    let call_timeout =
+        Duration::from_secs_f64(core::env_float("OKRON_HUB_CALL_TIMEOUT", 120.0).max(0.5));
+    let max_parallel = core::env_int("OKRON_HUB_PARALLEL", 8).max(1) as usize;
+
+    // 上游发现放到后台线程：MCP initialize / ping 立即响应，不再被慢启动的
+    // stdio/HTTP 上游阻塞；tools/list 与 tools/call 在首次需要时等待目录就绪。
+    let (catalog_tx, catalog_rx) = mpsc::channel::<HubCatalog>();
+    let init_profile = profile.to_string();
+    thread::Builder::new()
+        .name("okron-hub-init".to_string())
+        .spawn(move || {
+            let catalog = build_catalog(&init_profile, connect_timeout, max_parallel);
+            let _ = catalog_tx.send(catalog);
+        })
+        .ok();
+    let mut catalog: Option<HubCatalog> = None;
+
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out_lock = stdout.lock();
@@ -839,12 +880,16 @@ pub fn serve(profile: &str) -> i32 {
                 })
             }
             "ping" => json!({"jsonrpc": "2.0", "id": req_id, "result": {}}),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {"tools": exposed_tools},
-            }),
+            "tools/list" => {
+                let cat = ensure_catalog(&mut catalog, &catalog_rx);
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"tools": cat.exposed_tools.clone()},
+                })
+            }
             "tools/call" => {
+                let cat = ensure_catalog(&mut catalog, &catalog_rx);
                 let tool_name = params
                     .and_then(|p| p.get("name"))
                     .and_then(Value::as_str)
@@ -855,13 +900,13 @@ pub fn serve(profile: &str) -> i32 {
                     .and_then(Value::as_object)
                     .unwrap_or(&empty_args);
 
-                let call_result = if let Some(reason) = blocked.get(tool_name) {
+                let call_result = if let Some(reason) = cat.blocked.get(tool_name) {
                     json!({
                         "content": [{"type": "text", "text": format!("refused: {reason}")}],
                         "isError": true,
                     })
-                } else if let Some((up_idx, real_name)) = index.get(tool_name) {
-                    let up = &upstreams[*up_idx];
+                } else if let Some((up_idx, real_name)) = cat.index.get(tool_name) {
+                    let up = &cat.upstreams[*up_idx];
                     match up.session.call_tool(real_name, args, call_timeout) {
                         Ok(res) => res,
                         Err(err) if err == "timeout" => json!({
@@ -874,7 +919,7 @@ pub fn serve(profile: &str) -> i32 {
                         }),
                     }
                 } else {
-                    let mut avail: Vec<&str> = index.keys().map(String::as_str).collect();
+                    let mut avail: Vec<&str> = cat.index.keys().map(String::as_str).collect();
                     avail.sort_unstable();
                     avail.truncate(5);
                     json!({
@@ -905,6 +950,6 @@ pub fn serve(profile: &str) -> i32 {
         }
     }
 
-    drop(upstreams);
+    drop(catalog);
     0
 }
