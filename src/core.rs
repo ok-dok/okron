@@ -269,6 +269,10 @@ pub fn runs_keep() -> usize {
 }
 
 pub fn alert_command() -> Option<String> {
+    if std::env::var_os("OKRON_IN_ALERT_HOOK").is_some() {
+        // 防止告警钩子内部再次触发 okron 告警形成递归调用。
+        return None;
+    }
     if let Some(raw) = env_value("OKRON_ALERT_COMMAND") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
@@ -293,7 +297,8 @@ pub fn run_hook_command(
     cmd.args(["-c", command])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .env("OKRON_IN_ALERT_HOOK", "1");
     if let Some((k, v)) = extra_env {
         cmd.env(k, v);
     }

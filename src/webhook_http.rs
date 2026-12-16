@@ -50,6 +50,10 @@ fn collect_string_field(v: &Value, out: &mut Vec<String>) {
                 "target",
                 "source_branch",
                 "target_branch",
+                "body",
+                "note",
+                "text",
+                "description",
             ] {
                 if let Some(v) = obj.get(key) {
                     collect_string_field(v, out);

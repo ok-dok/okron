@@ -143,6 +143,65 @@ fn signed_post(port: u16, job: &str, event_id: &str, key: &[u8], body: &[u8]) ->
 }
 
 #[test]
+fn webhook_filter_extracts_platform_payload_fields() {
+    use okron::webhook_http::event_matches_filter;
+    let payload: serde_json::Map<String, Value> = serde_json::from_value(serde_json::json!({
+        "action": "created",
+        "comment": {"body": "/okron please review"},
+        "pull_request": {
+            "base": {"ref": "main"},
+            "labels": [{"name": "needs-review"}]
+        },
+        "commits": [{"modified": ["src/lib.rs"]}]
+    }))
+    .unwrap();
+    let filter = serde_json::json!({
+        "actions": ["created"],
+        "branches": ["main"],
+        "paths": ["src/*.rs"],
+        "labels": ["needs-*"],
+        "comment_contains": ["/okron"]
+    });
+    assert!(event_matches_filter(
+        Some(&filter),
+        Some("issue_comment"),
+        &payload
+    ));
+
+    let no_comment: serde_json::Map<String, Value> = serde_json::from_value(serde_json::json!({
+        "action": "created",
+        "comment": {"body": "thanks"},
+        "pull_request": {
+            "base": {"ref": "main"},
+            "labels": [{"name": "needs-review"}]
+        },
+        "commits": [{"modified": ["src/lib.rs"]}]
+    }))
+    .unwrap();
+    assert!(!event_matches_filter(
+        Some(&filter),
+        Some("issue_comment"),
+        &no_comment
+    ));
+
+    let wrong_branch: serde_json::Map<String, Value> = serde_json::from_value(serde_json::json!({
+        "action": "created",
+        "comment": {"body": "/okron please review"},
+        "pull_request": {
+            "base": {"ref": "develop"},
+            "labels": [{"name": "needs-review"}]
+        },
+        "commits": [{"modified": ["src/lib.rs"]}]
+    }))
+    .unwrap();
+    assert!(!event_matches_filter(
+        Some(&filter),
+        Some("issue_comment"),
+        &wrong_branch
+    ));
+}
+
+#[test]
 fn webhook_filter_dead_retry_health_and_metrics() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
