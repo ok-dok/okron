@@ -193,6 +193,7 @@ type ConnectItem = (
     String,
     Result<(McpSession, Vec<ToolDef>), String>,
     bool,
+    Duration,
 );
 
 pub struct StdioMcpClient {
@@ -643,6 +644,7 @@ struct Upstream {
     session: McpSession,
     tools: Vec<ToolDef>,
     read_only: bool,
+    call_timeout: Duration,
 }
 
 #[derive(Default)]
@@ -653,7 +655,12 @@ struct HubCatalog {
     exposed_tools: Vec<Value>,
 }
 
-fn build_catalog(profile: &str, connect_timeout: Duration, max_parallel: usize) -> HubCatalog {
+fn build_catalog(
+    profile: &str,
+    default_connect_timeout: Duration,
+    default_call_timeout: Duration,
+    max_parallel: usize,
+) -> HubCatalog {
     let specs: Vec<Map<String, Value>> = mcp::load_all(true)
         .into_iter()
         .filter(|s| {
@@ -693,12 +700,21 @@ fn build_catalog(profile: &str, connect_timeout: Duration, max_parallel: usize) 
                     .get("read_only")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
+                let server_timeout = |key: &str, fallback: Duration| -> Duration {
+                    spec.get(key)
+                        .and_then(Value::as_f64)
+                        .filter(|n| n.is_finite() && *n >= 0.1)
+                        .map(Duration::from_secs_f64)
+                        .unwrap_or(fallback)
+                };
+                let connect_timeout = server_timeout("connect_timeout", default_connect_timeout);
+                let call_timeout = server_timeout("call_timeout", default_call_timeout);
                 let connected = McpSession::connect(&spec, connect_timeout).and_then(|sess| {
                     let tools = sess.list_tools(connect_timeout)?;
                     Ok((sess, tools))
                 });
                 if let Ok(mut out) = res_vec.lock() {
-                    out.push((idx, sname, connected, ro));
+                    out.push((idx, sname, connected, ro, call_timeout));
                 }
             }));
         }
@@ -707,7 +723,7 @@ fn build_catalog(profile: &str, connect_timeout: Duration, max_parallel: usize) 
         }
         if let Ok(mut collected) = results.lock() {
             collected.sort_by_key(|x| x.0);
-            for (_, sname, res, ro) in collected.drain(..) {
+            for (_, sname, res, ro, call_timeout) in collected.drain(..) {
                 match res {
                     Ok((session, tools)) => {
                         upstreams.push(Upstream {
@@ -715,6 +731,7 @@ fn build_catalog(profile: &str, connect_timeout: Duration, max_parallel: usize) 
                             session,
                             tools,
                             read_only: ro,
+                            call_timeout,
                         });
                     }
                     Err(err) => {
@@ -834,7 +851,7 @@ pub fn serve(profile: &str) -> i32 {
     thread::Builder::new()
         .name("okron-hub-init".to_string())
         .spawn(move || {
-            let catalog = build_catalog(&init_profile, connect_timeout, max_parallel);
+            let catalog = build_catalog(&init_profile, connect_timeout, call_timeout, max_parallel);
             let _ = catalog_tx.send(catalog);
         })
         .ok();
@@ -907,7 +924,7 @@ pub fn serve(profile: &str) -> i32 {
                     })
                 } else if let Some((up_idx, real_name)) = cat.index.get(tool_name) {
                     let up = &cat.upstreams[*up_idx];
-                    match up.session.call_tool(real_name, args, call_timeout) {
+                    match up.session.call_tool(real_name, args, up.call_timeout) {
                         Ok(res) => res,
                         Err(err) if err == "timeout" => json!({
                             "content": [{"type": "text", "text": format!("upstream {} timed out", up.name)}],

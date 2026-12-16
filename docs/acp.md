@@ -72,7 +72,7 @@ okron agent test my-acp --exec --prompt "回复 OK"
 
 ACP 的提示词**不进入 argv**；`--args` 中出现 `{{prompt}}` 会在注册时被拒绝。
 启动参数、`cwd` 与 `env` 在启动前单遍展开 `{{job}}` / `{{run_id}}` / `{{mcp_config}}` / `{{gate_context}}`，并与 run record 中的 `argv` 完全一致。
-`--mcp-hub` 默认关闭（`null`），与 CLI 的 `--mcp-target` 互斥；启用时在 `session/new` 和 `session/load` 的 `mcpServers` 中仅注入本机 stdio 启动项 `python -m okron.cli --home <OKRON_HOME> mcp serve --profile <gate|agent>`，凭据仍留在 okron 侧。
+`--mcp-hub` 默认关闭（`null`），与 CLI 的 `--mcp-target` 互斥；启用时在 `session/new` 和 `session/load` 的 `mcpServers` 中仅注入本机 stdio 启动项 `okron --home <OKRON_HOME> mcp serve --profile <gate|agent>`，凭据仍留在 okron 侧。
 
 ## 权限
 
@@ -147,14 +147,15 @@ Provider 侧审批（`permission_mode`，例如 `default` / `acceptEdits`），�
 
 ## 真实 Provider 验收与边界
 
+完整兼容矩阵与验证状态见 [providers.md](providers.md)；安全模型见 [SECURITY.md](../SECURITY.md)。
+
 - **OpenCode v2.5.1（`opencode acp`）实测通过**：
   - 原生发起 `session/request_permission`（含 `shell`、`write`、`edit`），`--permission-policy auto` 与命令/工具白名单可直接拦截未授权命令与写文件请求；支持 `--permission-mode build|plan`；
   - `--mcp-hub gate` 注入的只读工具通过 OpenCode 的 Code Mode `execute`（`tools.okron["<server>__<tool>"]`）可正常调用，写工具在 Hub 边界被拦截；
   - 运行中 `session/cancel` 约 110ms 返回 `stopReason=cancelled`；跨进程重启后 `session/load` 约 780ms 恢复原 `sessionId`、历史上下文及 MCP Hub 绑定。
-- **Hermes Agent v0.23.6（`hermes acp`）实测通过**：
-  - 冷启动需拉起本地网关与 `okron mcp serve`，握手耗时约 13s（客户端握手/建会话超时 `STARTUP_TIMEOUT_S` 设为 60s）；
+- **Hermes Agent v1.0.5（`hermes acp`，commit `e84079c`）实测通过**：
+  - 冷启动网关并挂载 `okron mcp serve`；okron Hub 现在立即响应 `initialize` 并把上游发现放后台，避免 Hermes 宿主编辑期 MCP 连接超时（上游仍有 5s `connect_timeout` 硬限制，详见 `docs/upstream/hermes-acp-editor-mcp-connect-timeout.md`）；
   - `--mcp-hub gate` 注入的只读工具通过 Hermes 的 `tool_search` / `tool_call` 桥接层可正常检索和调用，写工具按预期被隐藏；
-  - 同进程会话热复用单轮开销约 155ms；运行中 `session/cancel` 约 570ms 返回 `stopReason=cancelled`；
-  - 跨进程重启后通过 `session/load` 约 2.7s 恢复原 `sessionId`、历史上下文及 MCP Hub 绑定。
+  - 同进程会话热复用、运行中 `session/cancel`、跨进程 `session/load` 恢复原 `sessionId`、历史上下文及 MCP Hub 绑定均通过真实进程测试。
 - **文件系统能力**：不向 Provider 暴露客户端文件读写或终端代理（`clientCapabilities.fs` 与 `terminal` 均为 `false`）。
 - **权限边界**：客户端策略只拦截 `session/request_permission`；对不发权限请求的内置工具（如 Hermes `terminal`）需结合 Provider 配置或系统级隔离。

@@ -6,11 +6,14 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      # 测试里用 python3 跑 tests/fixtures/fake_mcp.py（假 MCP upstream），
-      # ubuntu-latest 自带，不需要额外装。
+      # 测试里用 python3 跑 tests/fixtures/fake_mcp.py（假 MCP upstream）。
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

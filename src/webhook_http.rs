@@ -1,10 +1,11 @@
 //! 本机回环 Webhook HTTP 接收器：支持 Okron / GitHub / GitLab / Codeup 验签，常量时间比较，严格连接与体积限流。
 
 use crate::agents;
+use crate::permissions::fnmatchcase;
 use crate::webhook_queue::{event_id_re, WebhookQueue, WebhookQueueError, MAX_EVENT_BYTES};
 use hmac::{Hmac, Mac};
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sha2::Sha256;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -23,6 +24,213 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 /// `(webhook_source, secret_bytes, job_enabled)`
 pub type TargetAuth = (String, Option<Vec<u8>>, bool);
 pub type ResolveAuthFn = Arc<dyn Fn(&str) -> TargetAuth + Send + Sync>;
+pub type ResolveFilterFn = Arc<dyn Fn(&str) -> Option<Value> + Send + Sync>;
+
+fn collect_string_field(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) if !s.trim().is_empty() => out.push(s.trim().to_string()),
+        Value::Array(arr) => {
+            for item in arr {
+                collect_string_field(item, out);
+            }
+        }
+        Value::Object(obj) => {
+            for key in [
+                "name",
+                "title",
+                "label",
+                "labels",
+                "path",
+                "filename",
+                "ref",
+                "branch",
+                "base",
+                "head",
+                "source",
+                "target",
+                "source_branch",
+                "target_branch",
+            ] {
+                if let Some(v) = obj.get(key) {
+                    collect_string_field(v, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn event_matches_filter(
+    filter: Option<&Value>,
+    event_type: Option<&str>,
+    payload: &Map<String, Value>,
+) -> bool {
+    let Some(Value::Object(filter)) = filter else {
+        return true;
+    };
+    let patterns = |key: &str| -> Vec<String> {
+        filter
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let any_glob = |candidates: &[String], pats: &[String]| -> bool {
+        if pats.is_empty() {
+            return true;
+        }
+        candidates.iter().any(|cand| {
+            let lower = cand.to_lowercase();
+            pats.iter().any(|p| fnmatchcase(&lower, p))
+        })
+    };
+
+    let events = patterns("events");
+    if !events.is_empty() {
+        let candidates: Vec<String> = event_type
+            .into_iter()
+            .chain(payload.get("event").and_then(Value::as_str))
+            .map(|s| s.to_string())
+            .collect();
+        if !any_glob(&candidates, &events) {
+            return false;
+        }
+    }
+
+    let actions = patterns("actions");
+    if !actions.is_empty() {
+        let mut candidates = Vec::new();
+        for v in [
+            payload.get("action"),
+            payload
+                .get("object_attributes")
+                .and_then(|o| o.get("action")),
+            payload
+                .get("object_attributes")
+                .and_then(|o| o.get("state")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            collect_string_field(v, &mut candidates);
+        }
+        if !any_glob(&candidates, &actions) {
+            return false;
+        }
+    }
+
+    let branches = patterns("branches");
+    if !branches.is_empty() {
+        let mut candidates = Vec::new();
+        for v in [
+            payload.get("ref"),
+            payload.get("branch"),
+            payload.get("object_attributes").and_then(|o| o.get("ref")),
+            payload
+                .get("object_attributes")
+                .and_then(|o| o.get("source_branch")),
+            payload
+                .get("object_attributes")
+                .and_then(|o| o.get("target_branch")),
+            payload.get("merge_request"),
+            payload.get("pull_request"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            collect_string_field(v, &mut candidates);
+        }
+        let stripped: Vec<String> = candidates
+            .iter()
+            .map(|s| s.strip_prefix("refs/heads/").unwrap_or(s).to_string())
+            .collect();
+        let mut all = candidates.clone();
+        all.extend(stripped);
+        if !any_glob(&all, &branches) {
+            return false;
+        }
+    }
+
+    let paths = patterns("paths");
+    if !paths.is_empty() {
+        let mut candidates = Vec::new();
+        if let Some(commits) = payload.get("commits").and_then(Value::as_array) {
+            for c in commits {
+                for key in ["added", "modified", "removed"] {
+                    if let Some(v) = c.get(key) {
+                        collect_string_field(v, &mut candidates);
+                    }
+                }
+            }
+        }
+        for key in ["files", "changed_files", "changes"] {
+            if let Some(v) = payload.get(key) {
+                collect_string_field(v, &mut candidates);
+            }
+        }
+        if !any_glob(&candidates, &paths) {
+            return false;
+        }
+    }
+
+    let labels = patterns("labels");
+    if !labels.is_empty() {
+        let mut candidates = Vec::new();
+        for v in [
+            payload.get("label"),
+            payload.get("labels"),
+            payload.get("pull_request").and_then(|p| p.get("labels")),
+            payload.get("issue").and_then(|p| p.get("labels")),
+            payload
+                .get("object_attributes")
+                .and_then(|o| o.get("labels")),
+            payload.get("merge_request").and_then(|p| p.get("labels")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            collect_string_field(v, &mut candidates);
+        }
+        if !any_glob(&candidates, &labels) {
+            return false;
+        }
+    }
+
+    let comments = patterns("comment_contains");
+    if !comments.is_empty() {
+        let mut candidates = Vec::new();
+        for v in [
+            payload.get("comment"),
+            payload.get("note"),
+            payload.get("comment_body"),
+            payload.get("object_attributes").and_then(|o| o.get("note")),
+            payload
+                .get("object_attributes")
+                .and_then(|o| o.get("description")),
+            payload.get("pull_request").and_then(|p| p.get("body")),
+            payload.get("issue").and_then(|p| p.get("body")),
+            payload.get("issue").and_then(|p| p.get("title")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            collect_string_field(v, &mut candidates);
+        }
+        if !candidates.iter().any(|cand| {
+            let lower = cand.to_lowercase();
+            comments.iter().any(|needle| lower.contains(needle))
+        }) {
+            return false;
+        }
+    }
+    true
+}
 
 fn digits_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -125,10 +333,9 @@ fn status_phrase(code: u16) -> &'static str {
     }
 }
 
-fn write_json_response(stream: &mut TcpStream, code: u16, status: &str) {
-    let body = format!("{{\"status\":\"{status}\"}}");
+fn write_raw_response(stream: &mut TcpStream, code: u16, content_type: &str, body: &str) {
     let resp = format!(
-        "HTTP/1.1 {code} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {code} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         status_phrase(code),
         body.len()
     );
@@ -136,6 +343,11 @@ fn write_json_response(stream: &mut TcpStream, code: u16, status: &str) {
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
     let _ = stream.shutdown(Shutdown::Both);
+}
+
+fn write_json_response(stream: &mut TcpStream, code: u16, status: &str) {
+    let body = format!("{{\"status\":\"{status}\"}}");
+    write_raw_response(stream, code, "application/json", &body);
 }
 
 type PrecheckOk = (String, Option<String>, String, String);
@@ -266,7 +478,12 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
         .map(|idx| idx + 4)
 }
 
-fn handle_connection(mut stream: TcpStream, queue: &WebhookQueue, resolve_auth: &ResolveAuthFn) {
+fn handle_connection(
+    mut stream: TcpStream,
+    queue: &WebhookQueue,
+    resolve_auth: &ResolveAuthFn,
+    resolve_filter: &ResolveFilterFn,
+) {
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     let mut raw = Vec::with_capacity(2048);
     let mut scratch = [0u8; 4096];
@@ -336,6 +553,42 @@ fn handle_connection(mut stream: TcpStream, queue: &WebhookQueue, resolve_auth: 
             }
         }
     };
+
+    if method == "GET" {
+        match path.as_str() {
+            "/healthz" => {
+                let (queued, running, terminal) = queue.counts().unwrap_or((0, 0, 0));
+                let body = serde_json::to_string(&serde_json::json!({
+                    "ok": true,
+                    "service": "okron-webhook",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "queued": queued,
+                    "running": running,
+                    "terminal": terminal,
+                }))
+                .unwrap_or_else(|_| "{}".to_string());
+                write_raw_response(&mut stream, 200, "application/json", &body);
+            }
+            "/metrics" => {
+                let (queued, running, terminal) = queue.counts().unwrap_or((0, 0, 0));
+                let body = format!(
+                    "# HELP okron_webhook_queue_events Current webhook event counts by state.\n\
+                     # TYPE okron_webhook_queue_events gauge\n\
+                     okron_webhook_queue_events{{status=\"queued\"}} {queued}\n\
+                     okron_webhook_queue_events{{status=\"running\"}} {running}\n\
+                     okron_webhook_queue_events{{status=\"terminal\"}} {terminal}\n\
+                     # TYPE okron_webhook_service_up gauge\n\
+                     okron_webhook_service_up 1\n\
+                     # TYPE okron_build_info gauge\n\
+                     okron_build_info{{version=\"{}\"}} 1\n",
+                    env!("CARGO_PKG_VERSION")
+                );
+                write_raw_response(&mut stream, 200, "text/plain; version=0.0.4", &body);
+            }
+            _ => write_json_response(&mut stream, 404, "not_found"),
+        }
+        return;
+    }
 
     if method != "POST" {
         write_json_response(&mut stream, 405, "invalid_request");
@@ -436,6 +689,12 @@ fn handle_connection(mut stream: TcpStream, queue: &WebhookQueue, resolve_auth: 
         return;
     };
 
+    let job_filter = resolve_filter(job);
+    if !event_matches_filter(job_filter.as_ref(), event_type.as_deref(), &payload_obj) {
+        write_json_response(&mut stream, 202, "filtered");
+        return;
+    }
+
     match queue.enqueue(job, &event_id, &payload_obj, event_type.as_deref()) {
         Ok(true) => write_json_response(&mut stream, 202, "queued"),
         Ok(false) => write_json_response(&mut stream, 200, "duplicate"),
@@ -453,6 +712,7 @@ pub struct WebhookHttpServer {
     port: u16,
     queue: WebhookQueue,
     resolve_auth: ResolveAuthFn,
+    resolve_filter: ResolveFilterFn,
     active_conns: Arc<AtomicUsize>,
 }
 
@@ -461,6 +721,7 @@ impl WebhookHttpServer {
         addr: (&str, u16),
         queue: WebhookQueue,
         resolve_auth: ResolveAuthFn,
+        resolve_filter: ResolveFilterFn,
     ) -> Result<Self, String> {
         let listener = TcpListener::bind(addr)
             .map_err(|e| format!("cannot bind webhook server on {}:{}: {e}", addr.0, addr.1))?;
@@ -476,6 +737,7 @@ impl WebhookHttpServer {
             port,
             queue,
             resolve_auth,
+            resolve_filter,
             active_conns: Arc::new(AtomicUsize::new(0)),
         })
     }
@@ -516,9 +778,10 @@ impl WebhookHttpServer {
                     }
                     let queue = self.queue.clone();
                     let resolver = self.resolve_auth.clone();
+                    let filter_resolver = self.resolve_filter.clone();
                     let counter = self.active_conns.clone();
                     thread::spawn(move || {
-                        handle_connection(stream, &queue, &resolver);
+                        handle_connection(stream, &queue, &resolver, &filter_resolver);
                         counter.fetch_sub(1, Ordering::SeqCst);
                     });
                     if accepted >= 32 {

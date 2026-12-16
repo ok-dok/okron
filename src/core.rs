@@ -11,8 +11,9 @@ use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ALIASES: [&str; 3] = ["OKRON_", "OKCRON_", "OKDO_"];
 
@@ -168,15 +169,7 @@ pub fn on_error_policy() -> String {
 pub fn ensure_dirs() -> std::io::Result<()> {
     let root = home();
     for sub in [
-        "agents",
-        "mcp",
-        "jobs",
-        "state",
-        "runs",
-        "locks",
-        "generated",
-        "gates",
-        "secrets",
+        "agents", "mcp", "jobs", "state", "runs", "locks", "gates", "secrets",
     ] {
         fs::create_dir_all(root.join(sub))?;
     }
@@ -188,6 +181,154 @@ pub fn now_epoch_f64() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+// ------------------------------------------------------------------ 运维配置与统一告警
+
+pub fn config_path() -> PathBuf {
+    home().join("config.json")
+}
+
+pub fn config_load() -> Map<String, Value> {
+    match read_json(&config_path()) {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    }
+}
+
+fn normalize_config_value(key: &str, raw: &str) -> Result<Value, String> {
+    match key {
+        "alert_command" => {
+            let value = raw.trim();
+            if value.is_empty() {
+                return Err(
+                    "alert_command cannot be empty (use `okron config unset alert_command`)"
+                        .to_string(),
+                );
+            }
+            if value.len() > 4096 {
+                return Err("alert_command is too long (max 4096 bytes)".to_string());
+            }
+            Ok(Value::String(value.to_string()))
+        }
+        "runs_keep" => {
+            let n: i64 = raw
+                .trim()
+                .parse()
+                .map_err(|_| "runs_keep must be a non-negative integer".to_string())?;
+            if !(0..=1_000_000).contains(&n) {
+                return Err("runs_keep must be between 0 and 1000000".to_string());
+            }
+            Ok(json!(n))
+        }
+        _ => Err(format!(
+            "unknown config key {key:?} (supported: alert_command, runs_keep)"
+        )),
+    }
+}
+
+pub fn config_set(key: &str, raw: &str) -> Result<Map<String, Value>, String> {
+    let _ = ensure_dirs();
+    let value = normalize_config_value(key, raw)?;
+    let mut map = config_load();
+    map.insert(key.to_string(), value);
+    write_json(&config_path(), &map)
+        .map_err(|e| format!("cannot write {}: {e}", config_path().display()))?;
+    Ok(map)
+}
+
+pub fn config_unset(key: &str) -> Result<Map<String, Value>, String> {
+    if !matches!(key, "alert_command" | "runs_keep") {
+        return Err(format!(
+            "unknown config key {key:?} (supported: alert_command, runs_keep)"
+        ));
+    }
+    let mut map = config_load();
+    map.remove(key);
+    if config_path().exists() {
+        write_json(&config_path(), &map)
+            .map_err(|e| format!("cannot write {}: {e}", config_path().display()))?;
+    }
+    Ok(map)
+}
+
+pub fn runs_keep() -> usize {
+    if let Some(raw) = env_value("OKRON_RUNS_KEEP") {
+        if let Ok(n) = raw.trim().parse::<i64>() {
+            if n >= 0 {
+                return n as usize;
+            }
+        }
+    }
+    config_load()
+        .get("runs_keep")
+        .and_then(Value::as_i64)
+        .filter(|n| *n >= 0)
+        .map(|n| n as usize)
+        .unwrap_or(200)
+}
+
+pub fn alert_command() -> Option<String> {
+    if let Some(raw) = env_value("OKRON_ALERT_COMMAND") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    config_load()
+        .get("alert_command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+pub fn run_hook_command(
+    command: &str,
+    payload: &str,
+    extra_env: Option<(&str, &str)>,
+    timeout_s: f64,
+) {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", command])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some((k, v)) = extra_env {
+        cmd.env(k, v);
+    }
+    let Ok(mut child) = cmd.spawn() else { return };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(payload.as_bytes());
+        let _ = stdin.write_all(b"\n");
+    }
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.max(0.1));
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+}
+
+/// 统一告警入口：写入 `log.jsonl`（kind=alert），并在配置了 `alert_command` 时调用本地钩子。
+pub fn emit_alert(code: &str, fields: Value) {
+    let mut row = fields.as_object().cloned().unwrap_or_default();
+    row.insert("kind".to_string(), json!("alert"));
+    row.insert("code".to_string(), json!(code));
+    let payload = Value::Object(row);
+    append_log(payload.clone());
+    if let Some(command) = alert_command() {
+        let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+        run_hook_command(&command, &text, Some(("OKRON_ALERT_CODE", code)), 10.0);
+    }
 }
 
 pub fn iso(ts: Option<f64>) -> String {
@@ -253,12 +394,13 @@ pub fn note_problem(kind: &str, key: &str, problem: &str) {
             return;
         }
     }
-    append_log(json!({
-        "kind": "alert",
-        "code": format!("{kind}_invalid"),
-        "name": key,
-        "error": problem,
-    }));
+    emit_alert(
+        &format!("{kind}_invalid"),
+        json!({
+            "name": key,
+            "error": problem,
+        }),
+    );
     let _ = write_json(
         &path,
         &json!({

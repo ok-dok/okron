@@ -9,6 +9,7 @@ pub mod gate;
 pub mod hub;
 pub mod jobs;
 pub mod mcp;
+pub mod metrics;
 pub mod permissions;
 pub mod service;
 pub mod webhook;

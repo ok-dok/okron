@@ -1,7 +1,7 @@
 //! Okron 命令行解析、详尽帮助手册、Shell 命令补全安装与各子命令入口。
 
 use crate::service::{ServiceBackend, ServiceOptions, ServiceTarget};
-use crate::{agents, call, core, gate, hub, jobs, mcp, service, webhook};
+use crate::{agents, call, core, gate, hub, jobs, mcp, metrics, service, webhook};
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
@@ -116,12 +116,36 @@ pub enum Commands {
 
     /// 管理定时（Cron / Interval）与事件触发（Webhook）任务，手动触发或查看执行日志
     #[command(
-        after_help = "示例:\n  okron job add digest --schedule '0 9 * * 1-5' --gate news --agent claude --prompt '汇总今日要闻'\n  okron job add review --schedule webhook --webhook-source codeup --after-agent merge --agent oc --prompt '审查变更'\n  okron job list\n  okron job run digest --force\n  okron job logs digest --limit 20"
+        after_help = "示例:\n  okron job add digest --schedule '0 9 * * 1-5' --gate news --agent claude --prompt '汇总今日要闻'\n  okron job add review --schedule webhook --webhook-source codeup --after-agent merge --agent oc --prompt '审查变更'\n  okron job add pr --schedule webhook --webhook-source github --filter-event pull_request --filter-action opened,synchronize --filter-branch main --agent oc --prompt '评审 PR'\n  okron job add digest --schedule '*/10 * * * *' --gate inbox --agent coder --prompt '处理工单' --max-retries 2 --retry-backoff 30\n  okron job list\n  okron job run digest --force\n  okron job logs digest --limit 20"
     )]
     Job {
         #[command(subcommand)]
         cmd: JobCommands,
     },
+
+    /// 初始化内置门控模板或管理门控
+    #[command(
+        after_help = "示例:\n  okron gate init basic --name my-check\n  okron gate init git-changes --name repo-watch\n  okron gate init http-json --name site-watch\n  okron check repo-watch"
+    )]
+    Gate {
+        #[command(subcommand)]
+        cmd: GateCommands,
+    },
+
+    /// 管理本地运维配置（alert_command / runs_keep，存储于 $OKRON_HOME/config.json）
+    #[command(
+        after_help = "示例:\n  okron config show\n  okron config set alert_command 'curl -fsS -X POST https://example.com/hook -d @-'\n  okron config set runs_keep 200\n  okron config unset alert_command"
+    )]
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCommands,
+    },
+
+    /// 以 Prometheus 文本格式输出本地指标（gates / jobs / webhook 队列与服务状态）
+    #[command(
+        after_help = "示例:\n  okron metrics\n  okron metrics | curl --data-binary @- http://prometheus:9091/metrics/job/okron"
+    )]
+    Metrics,
 
     /// 单次调用已注册的 MCP 工具（专为门控脚本设计：默认强制只读、自动截断超大输出并审计）
     #[command(
@@ -310,6 +334,7 @@ pub struct AgentAddArgs {
 }
 
 #[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum McpCommands {
     /// 注册一个 stdio 或 Streamable HTTP 上游 MCP 服务器（默认标记为只读）
     Add {
@@ -339,6 +364,12 @@ pub enum McpCommands {
         /// 备注说明
         #[arg(long)]
         description: Option<String>,
+        /// 连接/握手超时秒数（0.1..3600，默认沿用 Hub 全局 OKRON_HUB_CONNECT_TIMEOUT）
+        #[arg(long = "connect-timeout", allow_hyphen_values = true)]
+        connect_timeout: Option<f64>,
+        /// 单次工具调用超时秒数（0.1..3600，默认沿用 Hub 全局 OKRON_HUB_CALL_TIMEOUT）
+        #[arg(long = "call-timeout", allow_hyphen_values = true)]
+        call_timeout: Option<f64>,
     },
     /// 列出已注册的所有 MCP 服务器
     List,
@@ -346,18 +377,6 @@ pub enum McpCommands {
     Remove {
         /// 服务器名称
         name: String,
-    },
-    /// [兼容保留] 导出静态客户端 MCP 配置片段（推荐改用 `okron mcp serve` 聚合网关）
-    Export {
-        /// 目标客户端配置格式
-        #[arg(long, value_parser = ["claude", "codex", "generic", "hermes"])]
-        target: String,
-        /// 同时写入 ~/.okron/generated/mcp.<target>.<ext>
-        #[arg(long)]
-        write: bool,
-        /// 仅导出标记为只读的 MCP 服务器
-        #[arg(long = "read-only")]
-        read_only: bool,
     },
     /// 在 stdio 上启动内置 MCP Hub 聚合服务器，统一代理所有已注册上游并以 `<server>__<tool>` 命名空间暴露
     Serve {
@@ -368,6 +387,7 @@ pub enum McpCommands {
 }
 
 #[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum JobCommands {
     /// 注册或更新一个任务（绑定触发计划 + 可选门控 + 目标 Agent + 提示词）
     Add {
@@ -400,6 +420,34 @@ pub enum JobCommands {
         /// 授权该任务的门控脚本在显式加 `--allow-write` 时调用写工具
         #[arg(long = "allow-write")]
         allow_write: bool,
+        /// 失败后最大重试次数（0..10，默认 0）
+        #[arg(long = "max-retries", allow_hyphen_values = true, default_value_t = 0)]
+        max_retries: i64,
+        /// 重试间隔秒数（0..3600，默认 30）
+        #[arg(
+            long = "retry-backoff",
+            allow_hyphen_values = true,
+            default_value_t = 30
+        )]
+        retry_backoff: i64,
+        /// Webhook 事件名过滤（可多次传入，支持 glob）
+        #[arg(long = "filter-event", action = clap::ArgAction::Append)]
+        filter_event: Option<Vec<String>>,
+        /// Webhook 动作过滤（如 opened / synchronize / push，可多次传入）
+        #[arg(long = "filter-action", action = clap::ArgAction::Append)]
+        filter_action: Option<Vec<String>>,
+        /// Webhook 分支过滤（如 main / release/*，可多次传入）
+        #[arg(long = "filter-branch", action = clap::ArgAction::Append)]
+        filter_branch: Option<Vec<String>>,
+        /// Webhook 变更路径过滤（如 src/*.rs，可多次传入）
+        #[arg(long = "filter-path", action = clap::ArgAction::Append)]
+        filter_path: Option<Vec<String>>,
+        /// Webhook 标签过滤（可多次传入，支持 glob）
+        #[arg(long = "filter-label", action = clap::ArgAction::Append)]
+        filter_label: Option<Vec<String>>,
+        /// Webhook 评论/描述/正文包含指定关键字（可多次传入，任一命中）
+        #[arg(long = "filter-comment", action = clap::ArgAction::Append)]
+        filter_comment: Option<Vec<String>>,
     },
     /// 列出所有有效任务及其上次执行状态
     List,
@@ -481,6 +529,48 @@ pub enum WebhookCommands {
         /// 仅统计将清理的条数，不实际删除
         #[arg(long = "dry-run")]
         dry_run: bool,
+    },
+    /// 将 dead 状态的失败事件重新入队等待执行（保留原 payload）
+    Retry {
+        /// 事件 ID（投递头 X-Okron-Id / X-GitHub-Delivery 等）
+        event_id: String,
+        /// 仅在指定任务中查找
+        #[arg(long)]
+        job: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum GateCommands {
+    /// 将内置门控模板写入 $OKRON_HOME/gates/<name>.py
+    Init {
+        /// 模板名称：basic | git-changes | http-json
+        template: String,
+        /// 生成的门控名称（默认与模板同名）
+        #[arg(long)]
+        name: Option<String>,
+        /// 覆盖已存在的同名门控文件
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ConfigCommands {
+    /// 显示当前配置文件内容（$OKRON_HOME/config.json）
+    Show,
+    /// 设置配置项：alert_command | runs_keep
+    Set {
+        /// 配置键
+        key: String,
+        /// 配置值
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+    },
+    /// 删除配置项
+    Unset {
+        /// 配置键
+        key: String,
     },
 }
 
@@ -1010,6 +1100,66 @@ fn cmd_status(as_json: bool) -> i32 {
     0
 }
 
+fn binary_available(name: &str) -> bool {
+    let Some(paths) = env::var_os("PATH") else {
+        return false;
+    };
+    env::split_paths(&paths).any(|dir| {
+        let p = dir.join(name);
+        fs::metadata(&p)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    })
+}
+
+fn runs_footprint(home: &Path) -> (usize, u64) {
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    if let Ok(jobs) = fs::read_dir(home.join("runs")) {
+        for job in jobs.flatten() {
+            if let Ok(entries) = fs::read_dir(job.path()) {
+                for item in entries.flatten() {
+                    if item.path().extension().and_then(|s| s.to_str()) == Some("json") {
+                        if let Ok(meta) = item.metadata() {
+                            count += 1;
+                            bytes += meta.len();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (count, bytes)
+}
+
+fn service_units_status() -> String {
+    let user_home = core::user_home_dir();
+    if cfg!(target_os = "macos") {
+        let dir = user_home.join("Library/LaunchAgents");
+        let tick = dir.join("com.okron.tick.plist").is_file();
+        let webhook = dir.join("com.okron.webhook.plist").is_file();
+        format!(
+            "launchd tick={} webhook={}",
+            if tick { "installed" } else { "missing" },
+            if webhook { "installed" } else { "missing" }
+        )
+    } else {
+        let dir = env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| user_home.join(".config"))
+            .join("systemd/user");
+        let tick = dir.join("okron-tick.timer").is_file();
+        let webhook = dir.join("okron-webhook.service").is_file();
+        format!(
+            "systemd tick={} webhook={}",
+            if tick { "installed" } else { "missing" },
+            if webhook { "installed" } else { "missing" }
+        )
+    }
+}
+
 fn cmd_doctor() -> i32 {
     let _ = core::ensure_dirs();
     let home = core::home();
@@ -1093,6 +1243,44 @@ fn cmd_doctor() -> i32 {
     }
 
     println!("webhook : {}", webhook::doctor_summary());
+    let alert_cmd = core::alert_command();
+    let alert_source = if env::var("OKRON_ALERT_COMMAND")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        " (from env)"
+    } else {
+        ""
+    };
+    println!(
+        "alerts  : {}",
+        if alert_cmd.is_some() {
+            format!("configured{alert_source}")
+        } else {
+            "not configured (okron config set alert_command ...)".to_string()
+        }
+    );
+    let (run_count, run_bytes) = runs_footprint(&home);
+    println!(
+        "runs    : {run_count} record(s), {} KB (runs_keep={})",
+        run_bytes / 1024,
+        core::runs_keep()
+    );
+    println!("services: {}", service_units_status());
+    let providers: Vec<String> = ["hermes", "opencode", "claude", "codex", "qodercli"]
+        .iter()
+        .map(|name| {
+            format!(
+                "{name}={}",
+                if binary_available(name) {
+                    "ok"
+                } else {
+                    "missing"
+                }
+            )
+        })
+        .collect();
+    println!("agents  : providers {}", providers.join(" "));
 
     let mut defect_count = 0usize;
     if let Ok(kinds) = fs::read_dir(home.join("state").join("defects")) {
@@ -1547,6 +1735,8 @@ where
                 header,
                 read_write,
                 description,
+                connect_timeout,
+                call_timeout,
             } => {
                 let mut spec = Map::new();
                 spec.insert("name".to_string(), json!(name));
@@ -1568,6 +1758,12 @@ where
                 if let Some(d) = description {
                     spec.insert("description".to_string(), json!(d));
                 }
+                if let Some(t) = connect_timeout {
+                    spec.insert("connect_timeout".to_string(), json!(t));
+                }
+                if let Some(t) = call_timeout {
+                    spec.insert("call_timeout".to_string(), json!(t));
+                }
                 match mcp::add(&spec) {
                     Ok(saved) => {
                         println!(
@@ -1582,37 +1778,6 @@ where
                         1
                     }
                 }
-            }
-            McpCommands::Export {
-                target,
-                write,
-                read_only,
-            } => {
-                eprintln!(
-                    "okron: `mcp export` is deprecated and will be removed after v1; point clients at `okron mcp serve` instead."
-                );
-                let text = match mcp::export(&target, read_only) {
-                    Ok(t) => t,
-                    Err(err) => {
-                        eprintln!("{err}");
-                        return 1;
-                    }
-                };
-                if write {
-                    match mcp::write_generated(&target, read_only) {
-                        Ok(path) => println!("# written to {}", path.display()),
-                        Err(err) => {
-                            eprintln!("{err}");
-                            return 1;
-                        }
-                    }
-                }
-                if text.ends_with('\n') {
-                    print!("{text}");
-                } else {
-                    println!("{text}");
-                }
-                0
             }
             McpCommands::Serve { profile } => hub::serve(&profile),
         },
@@ -1686,6 +1851,14 @@ where
                 timeout,
                 notify_cmd,
                 allow_write,
+                max_retries,
+                retry_backoff,
+                filter_event,
+                filter_action,
+                filter_branch,
+                filter_path,
+                filter_label,
+                filter_comment,
             } => {
                 let mut spec = Map::new();
                 spec.insert("name".to_string(), json!(name));
@@ -1695,6 +1868,24 @@ where
                 }
                 if let Some(ws) = webhook_source {
                     spec.insert("webhook_source".to_string(), json!(ws));
+                }
+                let mut filter = Map::new();
+                for (key, values) in [
+                    ("events", filter_event),
+                    ("actions", filter_action),
+                    ("branches", filter_branch),
+                    ("paths", filter_path),
+                    ("labels", filter_label),
+                    ("comment_contains", filter_comment),
+                ] {
+                    if let Some(vals) = values {
+                        if !vals.is_empty() {
+                            filter.insert(key.to_string(), json!(vals));
+                        }
+                    }
+                }
+                if !filter.is_empty() {
+                    spec.insert("webhook_filter".to_string(), Value::Object(filter));
                 }
                 if let Some(g) = gate_name {
                     spec.insert("gate".to_string(), json!(g));
@@ -1710,6 +1901,8 @@ where
                     spec.insert("notify_command".to_string(), json!(nc));
                 }
                 spec.insert("allow_write".to_string(), json!(allow_write));
+                spec.insert("max_retries".to_string(), json!(max_retries));
+                spec.insert("retry_backoff_s".to_string(), json!(retry_backoff));
 
                 match jobs::add(&spec) {
                     Ok(saved) => {
@@ -1865,6 +2058,34 @@ where
                     );
                     Ok(())
                 }
+                WebhookCommands::Retry { event_id, job } => {
+                    if let Some(ref j) = job {
+                        if !agents::name_re().is_match(j) {
+                            return Err(format!("bad job name {j:?}"));
+                        }
+                    }
+                    let n = webhook::open_queue()?
+                        .retry(job.as_deref(), &event_id)
+                        .map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        return Err(format!(
+                            "no dead event {event_id:?} found{}",
+                            job.as_deref()
+                                .map(|j| format!(" for job {j:?}"))
+                                .unwrap_or_default()
+                        ));
+                    }
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "retried": n,
+                            "event_id": event_id,
+                            "job": job,
+                        }))
+                        .unwrap_or_default()
+                    );
+                    Ok(())
+                }
                 WebhookCommands::Serve {
                     port,
                     workers,
@@ -1975,6 +2196,63 @@ where
                     println!("  {sub}/");
                 }
             }
+            0
+        }
+        Commands::Gate { cmd } => match cmd {
+            GateCommands::Init {
+                template,
+                name,
+                force,
+            } => {
+                let gate_name = name.unwrap_or_else(|| template.clone());
+                match gate::write_template(&template, &gate_name, force) {
+                    Ok(path) => {
+                        println!("gate template written: {}", path.display());
+                        println!(
+                            "next: edit {} and run `okron check {gate_name}`",
+                            path.display()
+                        );
+                        0
+                    }
+                    Err(err) => {
+                        eprintln!("{err}");
+                        1
+                    }
+                }
+            }
+        },
+        Commands::Config { cmd } => match cmd {
+            ConfigCommands::Show => {
+                let cfg = core::config_load();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&Value::Object(cfg)).unwrap_or_default()
+                );
+                0
+            }
+            ConfigCommands::Set { key, value } => match core::config_set(&key, &value) {
+                Ok(_) => {
+                    println!("config {key} updated");
+                    0
+                }
+                Err(err) => {
+                    eprintln!("okron: {err}");
+                    2
+                }
+            },
+            ConfigCommands::Unset { key } => match core::config_unset(&key) {
+                Ok(_) => {
+                    println!("config {key} removed");
+                    0
+                }
+                Err(err) => {
+                    eprintln!("okron: {err}");
+                    2
+                }
+            },
+        },
+        Commands::Metrics => {
+            print!("{}", metrics::render_prometheus());
             0
         }
         Commands::Doctor => cmd_doctor(),

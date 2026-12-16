@@ -157,3 +157,12 @@ Webhook 任务 MUST 按任务隔离 ACP 会话。配置启用 Hub 时，新建�
 - **WHEN** 配置 `--mcp-hub gate` 的 ACP 任务创建或恢复会话
 - **THEN** `mcpServers` 中的 `command` 为当前 `okron` 可执行文件路径，参数包含 `--home <OKRON_HOME> mcp serve --profile gate`
 
+### Requirement: 兼容矩阵与安全边界文档化
+
+项目 MUST 明确列出已验证的 ACP/CLI Provider 兼容矩阵，并 MUST 在文档中声明当前权限白名单与审计为同 UID 策略边界而非系统级沙箱；不合作 Provider 或门控脚本可绕过该边界，需要额外沙箱/凭据 Broker 时应作为独立能力建设。
+
+#### Scenario: 文档边界声明
+
+- **WHEN** 用户阅读 `docs/acp.md` 或 README
+- **THEN** 可看到 Provider 验证矩阵与同 UID 安全边界说明
+

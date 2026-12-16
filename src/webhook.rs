@@ -426,13 +426,15 @@ fn deliver_job(
         }
         Ok(Some(record)) => {
             if failed_policy.load(Ordering::SeqCst) {
-                let _ = queue.finish(name, &ids, "error", None);
-                core::append_log(json!({
-                    "kind": "alert",
-                    "code": "webhook_failed",
-                    "job": name,
-                    "error": "ValueError",
-                }));
+                let _ = queue.fail_dead(name, &ids, "error", None, "replace requires an ACP agent");
+                core::emit_alert(
+                    "webhook_failed",
+                    json!({
+                        "job": name,
+                        "error": "ValueError",
+                    }),
+                );
+                jobs::auto_prune_runs(Some(name));
                 return;
             }
             let st = record
@@ -440,16 +442,28 @@ fn deliver_job(
                 .and_then(Value::as_str)
                 .unwrap_or("error");
             let rid = record.get("run_id").and_then(Value::as_str);
-            let _ = queue.finish(name, &ids, st, rid);
+            if matches!(st, "error" | "timeout") {
+                let detail = record
+                    .get("stderr_tail")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(st);
+                let _ = queue.fail_dead(name, &ids, st, rid, detail);
+            } else {
+                let _ = queue.finish(name, &ids, st, rid);
+            }
+            jobs::auto_prune_runs(Some(name));
         }
         Err(_) => {
-            let _ = queue.finish(name, &ids, "error", None);
-            core::append_log(json!({
-                "kind": "alert",
-                "code": "webhook_failed",
-                "job": name,
-                "error": "RuntimeError",
-            }));
+            let _ = queue.fail_dead(name, &ids, "error", None, "RuntimeError");
+            core::emit_alert(
+                "webhook_failed",
+                json!({
+                    "job": name,
+                    "error": "RuntimeError",
+                }),
+            );
+            jobs::auto_prune_runs(Some(name));
         }
     }
 }
@@ -572,7 +586,16 @@ pub fn serve(port: i64, workers: i64, secret_file: Option<&str>) -> Result<(), S
         (source, (*default_secret_arc).clone(), enabled)
     });
 
-    let server = WebhookHttpServer::bind(("127.0.0.1", port as u16), queue.clone(), resolve_auth)?;
+    let resolve_filter = Arc::new(move |name: &str| -> Option<Value> {
+        load_webhook_job(name).and_then(|job| job.get("webhook_filter").cloned())
+    });
+
+    let server = WebhookHttpServer::bind(
+        ("127.0.0.1", port as u16),
+        queue.clone(),
+        resolve_auth,
+        resolve_filter,
+    )?;
     let stopping = Arc::new(AtomicBool::new(false));
     let mut dispatcher = Dispatcher::new(queue, workers as usize, stopping.clone());
     let _sig_guard = SignalGuard::install();

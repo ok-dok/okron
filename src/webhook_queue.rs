@@ -108,7 +108,7 @@ impl WebhookQueue {
         )
         .map_err(|e| format!("cannot initialize webhook queue schema: {e}"))?;
 
-        let mut has_event_type = false;
+        let mut columns = std::collections::HashSet::new();
         {
             let mut stmt = conn
                 .prepare("PRAGMA table_info(events)")
@@ -117,15 +117,27 @@ impl WebhookQueue {
                 .query_map([], |row| row.get::<_, String>(1))
                 .map_err(|e| e.to_string())?;
             for col in names.flatten() {
-                if col == "event_type" {
-                    has_event_type = true;
-                    break;
-                }
+                columns.insert(col);
             }
         }
-        if !has_event_type {
-            conn.execute("ALTER TABLE events ADD COLUMN event_type TEXT", [])
-                .map_err(|e| format!("cannot migrate webhook queue schema: {e}"))?;
+        for (col, ddl) in [
+            (
+                "event_type",
+                "ALTER TABLE events ADD COLUMN event_type TEXT",
+            ),
+            (
+                "attempts",
+                "ALTER TABLE events ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "last_error",
+                "ALTER TABLE events ADD COLUMN last_error TEXT",
+            ),
+        ] {
+            if !columns.contains(col) {
+                conn.execute(ddl, [])
+                    .map_err(|e| format!("cannot migrate webhook queue schema: {e}"))?;
+            }
         }
         Ok(q)
     }
@@ -294,7 +306,7 @@ impl WebhookQueue {
             let now = core::now_epoch_f64();
             for seq in sequences {
                 conn.execute(
-                    "UPDATE events SET status = 'running', updated_at = ?1 WHERE seq = ?2",
+                    "UPDATE events SET status = 'running', attempts = attempts + 1, updated_at = ?1 WHERE seq = ?2",
                     params![now, seq],
                 )?;
             }
@@ -348,16 +360,7 @@ impl WebhookQueue {
                 )?;
             }
             if let Some(cap) = max_terminal_per_job {
-                conn.execute(
-                    "DELETE FROM events
-                     WHERE job = ?1 AND status NOT IN ('queued', 'running')
-                       AND seq NOT IN (
-                           SELECT seq FROM events
-                           WHERE job = ?2 AND status NOT IN ('queued', 'running')
-                           ORDER BY seq DESC LIMIT ?3
-                       )",
-                    params![job, job, cap as i64],
-                )?;
+                Self::prune_terminal_in_tx(&conn, job, cap)?;
             }
             Ok(())
         })();
@@ -365,6 +368,96 @@ impl WebhookQueue {
             Ok(()) => {
                 conn.execute_batch("COMMIT")?;
                 Ok(())
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    fn prune_terminal_in_tx(
+        conn: &Connection,
+        job: &str,
+        cap: usize,
+    ) -> Result<(), WebhookQueueError> {
+        conn.execute(
+            "DELETE FROM events
+             WHERE job = ?1 AND status NOT IN ('queued', 'running')
+               AND seq NOT IN (
+                   SELECT seq FROM events
+                   WHERE job = ?2 AND status NOT IN ('queued', 'running')
+                   ORDER BY seq DESC LIMIT ?3
+               )",
+            params![job, job, cap as i64],
+        )?;
+        Ok(())
+    }
+
+    /// 将失败事件标记为死信：保留 payload 与 attempts/last_error，供 `webhook retry` 重放。
+    pub fn fail_dead(
+        &self,
+        job: &str,
+        ids: &[String],
+        status: &str,
+        run_id: Option<&str>,
+        error: &str,
+    ) -> Result<(), WebhookQueueError> {
+        let now = core::now_epoch_f64();
+        let err_text = core::truncate_head_chars(&format!("{status}: {error}"), 500);
+        let conn = self.connect()?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res: Result<(), WebhookQueueError> = (|| {
+            for event_id in ids {
+                conn.execute(
+                    "UPDATE events SET status = 'dead', run_id = ?1, updated_at = ?2, last_error = ?3
+                     WHERE job = ?4 AND id = ?5 AND status = 'running'",
+                    params![run_id, now, err_text, job, event_id],
+                )?;
+            }
+            Self::prune_terminal_in_tx(&conn, job, MAX_TERMINAL_PER_JOB)?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    /// 将 dead 事件重新入队等待执行（保留原 payload，attempts 在下次 claim 时累加）。
+    pub fn retry(&self, job: Option<&str>, event_id: &str) -> Result<usize, WebhookQueueError> {
+        if !event_id_re().is_match(event_id) {
+            return Err(WebhookQueueError::Invalid("invalid event id".to_string()));
+        }
+        let now = core::now_epoch_f64();
+        let conn = self.connect()?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res: Result<usize, WebhookQueueError> = (|| {
+            let changed = if let Some(j) = job {
+                conn.execute(
+                    "UPDATE events SET status = 'queued', last_error = NULL, updated_at = ?1
+                     WHERE job = ?2 AND id = ?3 AND status = 'dead'",
+                    params![now, j, event_id],
+                )?
+            } else {
+                conn.execute(
+                    "UPDATE events SET status = 'queued', last_error = NULL, updated_at = ?1
+                     WHERE id = ?2 AND status = 'dead'",
+                    params![now, event_id],
+                )?
+            };
+            Ok(changed)
+        })();
+        match res {
+            Ok(n) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(n)
             }
             Err(err) => {
                 let _ = conn.execute_batch("ROLLBACK");
@@ -507,6 +600,8 @@ impl WebhookQueue {
             let run_id: Option<String> = row.get(4)?;
             let received_at: f64 = row.get(5)?;
             let updated_at: f64 = row.get(6)?;
+            let attempts: i64 = row.get(7)?;
+            let last_error: Option<String> = row.get(8)?;
 
             let mut obj = Map::new();
             obj.insert("job".to_string(), json!(job_s));
@@ -519,6 +614,10 @@ impl WebhookQueue {
                 "run_id".to_string(),
                 run_id.map(Value::String).unwrap_or(Value::Null),
             );
+            obj.insert("attempts".to_string(), json!(attempts));
+            if let Some(err) = last_error {
+                obj.insert("last_error".to_string(), json!(err));
+            }
             obj.insert("received_at".to_string(), json!(received_at));
             obj.insert("updated_at".to_string(), json!(updated_at));
             Ok(Value::Object(obj))
@@ -526,7 +625,7 @@ impl WebhookQueue {
 
         if let Some(j) = job {
             let mut stmt = conn.prepare(
-                "SELECT job, id, event_type, status, run_id, received_at, updated_at
+                "SELECT job, id, event_type, status, run_id, received_at, updated_at, attempts, last_error
                  FROM events WHERE job = ?1 ORDER BY seq DESC LIMIT ?2",
             )?;
             let iter = stmt.query_map(params![j, lim], map_row)?;
@@ -535,7 +634,7 @@ impl WebhookQueue {
             }
         } else {
             let mut stmt = conn.prepare(
-                "SELECT job, id, event_type, status, run_id, received_at, updated_at
+                "SELECT job, id, event_type, status, run_id, received_at, updated_at, attempts, last_error
                  FROM events ORDER BY seq DESC LIMIT ?1",
             )?;
             let iter = stmt.query_map(params![lim], map_row)?;

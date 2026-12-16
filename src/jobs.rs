@@ -140,6 +140,40 @@ fn after_agent_problem(
     None
 }
 
+fn validate_webhook_filter(value: &Value) -> Option<String> {
+    let Some(obj) = value.as_object() else {
+        return Some("webhook_filter must be an object".to_string());
+    };
+    const KEYS: [&str; 6] = [
+        "events",
+        "actions",
+        "branches",
+        "paths",
+        "labels",
+        "comment_contains",
+    ];
+    for (key, val) in obj {
+        if !KEYS.contains(&key.as_str()) {
+            return Some(format!(
+                "webhook_filter has unknown key {key:?} (supported: {})",
+                KEYS.join(", ")
+            ));
+        }
+        let Some(arr) = val.as_array() else {
+            return Some(format!("webhook_filter.{key} must be an array of strings"));
+        };
+        if arr
+            .iter()
+            .any(|item| !item.is_string() || item.as_str().unwrap_or("").trim().is_empty())
+        {
+            return Some(format!(
+                "webhook_filter.{key} must contain non-empty strings"
+            ));
+        }
+    }
+    None
+}
+
 pub fn definition_problem(job: &Map<String, Value>) -> Option<String> {
     let Some(name) = job.get("name").and_then(Value::as_str) else {
         return Some("name missing or invalid".to_string());
@@ -175,6 +209,14 @@ pub fn definition_problem(job: &Map<String, Value>) -> Option<String> {
     ) {
         return Some(problem);
     }
+    if let Some(filter) = job.get("webhook_filter").filter(|v| !v.is_null()) {
+        if kind != "webhook" {
+            return Some("webhook_filter only applies to webhook jobs".to_string());
+        }
+        if let Some(problem) = validate_webhook_filter(filter) {
+            return Some(problem);
+        }
+    }
 
     if kind == "webhook" && job.get("after_agent").and_then(Value::as_str) == Some("replace") {
         let agent_name = job.get("agent").and_then(Value::as_str).unwrap_or("");
@@ -207,6 +249,17 @@ pub fn definition_problem(job: &Map<String, Value>) -> Option<String> {
     if let Some(ts) = job.get("timeout_s") {
         if !ts.is_null() && (ts.is_boolean() || ts.as_i64().is_none()) {
             return Some("timeout_s must be an integer".to_string());
+        }
+    }
+    if let Some(v) = job.get("max_retries") {
+        if !v.is_null() && (v.is_boolean() || !v.as_i64().is_some_and(|n| (0..=10).contains(&n))) {
+            return Some("max_retries must be an integer between 0 and 10".to_string());
+        }
+    }
+    if let Some(v) = job.get("retry_backoff_s") {
+        if !v.is_null() && (v.is_boolean() || !v.as_i64().is_some_and(|n| (0..=3600).contains(&n)))
+        {
+            return Some("retry_backoff_s must be an integer between 0 and 3600".to_string());
         }
     }
     None
@@ -249,9 +302,18 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
         .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()) || (!v.is_null() && !v.is_string()));
     let after_agent = spec.get("after_agent");
     let webhook_source = spec.get("webhook_source");
+    let webhook_filter = spec.get("webhook_filter");
 
     if let Some(problem) = after_agent_problem(sched_kind, after_agent, agent_val, webhook_source) {
         return Err(format!("okron: {problem}"));
+    }
+    if let Some(filter) = webhook_filter.filter(|v| !v.is_null()) {
+        if sched_kind != "webhook" {
+            return Err("okron: webhook_filter only applies to webhook jobs".to_string());
+        }
+        if let Some(problem) = validate_webhook_filter(filter) {
+            return Err(format!("okron: {problem}"));
+        }
     }
 
     let agent_name = agent_val.and_then(Value::as_str);
@@ -276,6 +338,30 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
         }
         _ => None,
     };
+    let max_retries = match spec.get("max_retries") {
+        Some(v) if !v.is_null() => {
+            let n = v
+                .as_i64()
+                .ok_or_else(|| "okron: max_retries must be an integer".to_string())?;
+            if !(0..=10).contains(&n) {
+                return Err("okron: max_retries must be between 0 and 10".to_string());
+            }
+            n
+        }
+        _ => 0,
+    };
+    let retry_backoff_s = match spec.get("retry_backoff_s") {
+        Some(v) if !v.is_null() => {
+            let n = v
+                .as_i64()
+                .ok_or_else(|| "okron: retry_backoff_s must be an integer".to_string())?;
+            if !(0..=3600).contains(&n) {
+                return Err("okron: retry_backoff_s must be between 0 and 3600".to_string());
+            }
+            n
+        }
+        _ => 30,
+    };
 
     let mut out = json!({
         "name": name,
@@ -286,6 +372,8 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
         "enabled": spec.get("enabled").and_then(Value::as_bool).unwrap_or(true),
         "allow_write": spec.get("allow_write").and_then(Value::as_bool).unwrap_or(false),
         "timeout_s": timeout_s,
+        "max_retries": max_retries,
+        "retry_backoff_s": retry_backoff_s,
         "notify_command": spec.get("notify_command").and_then(Value::as_str).filter(|s| !s.is_empty()),
         "created_at": spec.get("created_at").and_then(Value::as_f64).unwrap_or_else(core::now_epoch_f64),
         "last_run_at": spec.get("last_run_at").cloned().unwrap_or(Value::Null),
@@ -311,6 +399,9 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
                 .filter(|s| !s.is_empty())
                 .unwrap_or("okron")),
         );
+        if let Some(filter) = webhook_filter.filter(|v| !v.is_null()) {
+            out.insert("webhook_filter".to_string(), filter.clone());
+        }
     }
     if let Some(problem) = definition_problem(&out) {
         return Err(format!("okron: {problem}"));
@@ -391,15 +482,28 @@ fn notify(job: &Map<String, Value>, record: &Map<String, Value>) {
         return;
     };
     let payload = serde_json::to_string(record).unwrap_or_default();
-    if let Ok(mut child) = Command::new("/bin/sh")
-        .args(["-c", cmd_str])
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", cmd_str])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+        .stderr(Stdio::null());
+    let job_name = job.get("name").and_then(Value::as_str).unwrap_or("");
+    let run_id = record.get("run_id").and_then(Value::as_str).unwrap_or("");
+    let status = record.get("status").and_then(Value::as_str).unwrap_or("");
+    let exit = record
+        .get("exit")
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    for prefix in ["OKRON", "OKCRON", "OKDO"] {
+        cmd.env(format!("{prefix}_JOB"), job_name);
+        cmd.env(format!("{prefix}_RUN_ID"), run_id);
+        cmd.env(format!("{prefix}_STATUS"), status);
+        cmd.env(format!("{prefix}_EXIT"), &exit);
+    }
+    if let Ok(mut child) = cmd.spawn() {
         if let Some(mut stdin_pipe) = child.stdin.take() {
             let _ = stdin_pipe.write_all(payload.as_bytes());
+            let _ = stdin_pipe.write_all(b"\n");
         }
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -753,11 +857,46 @@ pub fn run_job(
         .and_then(Value::as_f64)
         .or_else(|| agent.get("timeout_s").and_then(Value::as_f64));
 
-    let result = if let Some(custom) = runner {
-        custom(&agent, &prompt, &values, timeout_s)
-    } else {
-        agents::spawn(&agent, &prompt, Some(&values), timeout_s)
+    let max_retries = job
+        .get("max_retries")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .clamp(0, 10) as u32;
+    let retry_backoff_s = job
+        .get("retry_backoff_s")
+        .and_then(Value::as_f64)
+        .unwrap_or(30.0)
+        .clamp(0.0, 3600.0);
+    let mut attempts: u32 = 0;
+    let result = loop {
+        attempts += 1;
+        let result = if let Some(custom) = runner {
+            custom(&agent, &prompt, &values, timeout_s)
+        } else {
+            agents::spawn(&agent, &prompt, Some(&values), timeout_s)
+        };
+        let status = result
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("error");
+        let retryable = status == "error" || status == "timeout";
+        if retryable && attempts <= max_retries {
+            core::append_log(json!({
+                "kind": "job",
+                "action": "retry",
+                "job": job_name,
+                "attempt": attempts,
+                "max_retries": max_retries,
+                "status": status,
+            }));
+            if retry_backoff_s > 0.0 {
+                thread::sleep(Duration::from_secs_f64(retry_backoff_s));
+            }
+            continue;
+        }
+        break result;
     };
+    record.insert("attempts".to_string(), json!(attempts));
 
     record.insert(
         "status".to_string(),
@@ -796,6 +935,26 @@ pub fn run_job(
             }
         }
     }
+    let final_status = record
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("error")
+        .to_string();
+    if matches!(final_status.as_str(), "error" | "timeout") {
+        core::emit_alert(
+            "job_failed",
+            json!({
+                "job": job_name,
+                "run_id": record.get("run_id").cloned().unwrap_or(Value::Null),
+                "status": final_status,
+                "attempts": attempts,
+                "error": core::truncate_head_chars(
+                    record.get("stderr_tail").and_then(Value::as_str).unwrap_or(""),
+                    200
+                ),
+            }),
+        );
+    }
 
     Ok(finish_run(&mut job, record, &now))
 }
@@ -829,6 +988,14 @@ pub fn lock_stale_seconds(job: &Map<String, Value>) -> f64 {
     job_timeout.or(agent_timeout).unwrap_or(1800.0).max(1.0) + 300.0
 }
 
+pub fn auto_prune_runs(job: Option<&str>) {
+    let keep = core::runs_keep();
+    if keep == 0 {
+        return;
+    }
+    let _ = prune_runs(keep, job, false);
+}
+
 pub fn tick(
     now_opt: Option<DateTime<Local>>,
     max_parallel: Option<usize>,
@@ -859,6 +1026,7 @@ pub fn tick(
         }
     }
     if due.is_empty() {
+        auto_prune_runs(None);
         return Vec::new();
     }
 
@@ -909,6 +1077,7 @@ pub fn tick(
             }
         }
     }
+    auto_prune_runs(None);
     out
 }
 

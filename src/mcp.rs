@@ -179,6 +179,20 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
     if transport == "http" && url.is_none() {
         return Err("okron: http server needs --url".to_string());
     }
+    let timeout_field = |key: &str| -> Result<Option<f64>, String> {
+        match spec.get(key) {
+            Some(v) if !v.is_null() => {
+                let n = v
+                    .as_f64()
+                    .filter(|n| n.is_finite() && *n >= 0.1 && *n <= 3600.0)
+                    .ok_or_else(|| format!("okron: {key} must be between 0.1 and 3600 seconds"))?;
+                Ok(Some(n))
+            }
+            _ => Ok(None),
+        }
+    };
+    let connect_timeout = timeout_field("connect_timeout")?;
+    let call_timeout = timeout_field("call_timeout")?;
 
     let raw_args: Vec<String> = match spec.get("args") {
         Some(Value::Array(arr)) => arr
@@ -261,6 +275,8 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
         "headers": headers_map,
         "read_only": spec.get("read_only").and_then(Value::as_bool).unwrap_or(true),
         "enabled": spec.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        "connect_timeout": connect_timeout,
+        "call_timeout": call_timeout,
         "description": spec.get("description").and_then(Value::as_str).unwrap_or(""),
     });
     Ok(val.as_object().cloned().unwrap())

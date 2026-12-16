@@ -6,10 +6,10 @@
 
 ## 源码编译与全局安装（推荐）
 
-需要 Rust 工具链（`rustc >= 1.80`）：
+v1.0.0 支持 **macOS 与 Linux（systemd）**，需要 Rust 工具链（`rustc >= 1.88`；尚未支持 Windows）：
 
 ```bash
-git clone git@codeup.aliyun.com:65f3c291694f425d2772acd1/okron.git
+git clone https://github.com/ok-dok/okron.git
 cd okron
 
 # 编译 Release 单二进制、安装 okron（及 okcron 兼容软链）到 ~/.local/bin，并自动安装 Shell 补全
@@ -18,6 +18,8 @@ make install
 okron --version
 okron doctor
 ```
+
+也可以从 GitHub Releases 下载对应平台的预编译压缩包（macOS arm64/x86_64、Linux x86_64），解压后把 `okron` 放入 `PATH`，再执行 `okron completions --install`。
 
 如需自定义安装目录（例如 `/usr/local/bin`）：
 
@@ -88,7 +90,7 @@ okron service disable --remove
 多阶段构建后镜像内仅需单个静态/原生二进制：
 
 ```dockerfile
-FROM rust:1.85-bookworm AS builder
+FROM rust:1.88-bookworm AS builder
 WORKDIR /src
 COPY . .
 RUN cargo build --release
@@ -112,8 +114,22 @@ ENTRYPOINT ["okron"]
 }
 ```
 
-- 凭据仅由 `okron` 进程读取，不注入门控脚本的 `env`/`argv`，也不会被 `mcp export` 或 `tools/list` 暴露。
-- `notify_command` 由 `/bin/sh -c` 执行（run record 从 stdin 传入），只应填写受信任的本地命令，切勿拼接外部不受控输入。
+- 凭据仅由 `okron` 进程读取，不注入门控脚本的 `env`/`argv`，也不会被 `tools/list` 暴露。
+- `notify_command` 与 `config alert_command` 由 `/bin/sh -c` 执行（JSON 从 stdin 传入），只应填写受信任的本地命令，切勿拼接外部不受控输入。
+- 完整安全模型（同 UID 策略边界、Webhook 回环部署建议）见 [SECURITY.md](../SECURITY.md)。
+
+## 运维配置与观测
+
+`$OKRON_HOME/config.json`（0600）保存运维配置，可用 `okron config show|set|unset` 管理：
+
+- `runs_keep`：每个任务自动保留的 run record 数量（默认 200，0 表示关闭；环境变量 `OKRON_RUNS_KEEP` 可覆盖）。
+- `alert_command`：统一告警钩子命令（环境变量 `OKRON_ALERT_COMMAND` 可覆盖），接收 `log.jsonl` 中 `kind=alert` 的 JSON 行与 `OKRON_ALERT_CODE`。
+
+```bash
+okron config set alert_command 'curl -fsS -X POST http://127.0.0.1:9000/hook --data-binary @-'
+okron metrics    # Prometheus 文本指标
+okron doctor     # 配置、告警、runs、服务单元与 Provider 体检
+```
 
 ## 状态目录结构
 
@@ -125,9 +141,10 @@ $OKRON_HOME/            # 默认 ~/.okron
 ├── state/             # 门控状态（水位线、跳过计数、断路器）与 state/webhook/<job>.json 会话检查点
 ├── runs/              # 每次执行的 run record 快照
 ├── locks/             # 任务级单飞锁与 webhook.serve 单实例锁
-├── generated/         # mcp export 产物（兼容保留）
+├── generated/         # 仅旧式 CLI Agent `mcp_target` 按需生成的兼容配置
 ├── secrets/           # MCP 凭据与 webhook[-<job>].key（严格 0600）
-├── gates/             # 本地门控脚本
+├── gates/             # 本地门控脚本（可用 `okron gate init` 生成模板）
+├── config.json        # 运维配置（alert_command / runs_keep，0600）
 ├── webhook.sqlite3    # Webhook 事件持久化去重队列（0600）
 └── log.jsonl          # 结构化审计日志（满 5 MiB 自动轮转）
 ```

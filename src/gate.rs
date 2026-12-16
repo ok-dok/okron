@@ -551,19 +551,195 @@ pub fn evaluate_gate(
                 .unwrap_or(""),
             200,
         );
-        core::append_log(json!({
-            "kind": "alert",
-            "code": "circuit_open",
-            "gate": name,
-            "message": verdict.get("reason").and_then(Value::as_str).unwrap_or(""),
-            "errors": updated.get("consecutive_errors").and_then(Value::as_i64).unwrap_or(0),
-            "retry_at": core::iso(verdict.get("not_before").and_then(Value::as_f64)),
-            "last_error": last_err,
-        }));
+        core::emit_alert(
+            "circuit_open",
+            json!({
+                "gate": name,
+                "message": verdict.get("reason").and_then(Value::as_str).unwrap_or(""),
+                "errors": updated.get("consecutive_errors").and_then(Value::as_i64).unwrap_or(0),
+                "retry_at": core::iso(verdict.get("not_before").and_then(Value::as_f64)),
+                "last_error": last_err,
+            }),
+        );
     }
 
     verdict.insert("gate".to_string(), json!(name));
     Ok(verdict)
+}
+
+pub fn template_names() -> &'static [&'static str] {
+    &["basic", "git-changes", "http-json"]
+}
+
+fn template_body(template: &str, gate_name: &str) -> Option<String> {
+    let body = match template {
+        "basic" => {
+            r#"#!/usr/bin/env python3
+"""GATE/1 模板：运行 CHECK_CMD，仅当其输出与上次不同时返回 run。
+
+配置示例：
+  export CHECK_CMD='curl -fsS https://example.com/status'
+  export CHECK_REASON='状态接口发生变化'
+"""
+import hashlib
+import json
+import os
+import subprocess
+from pathlib import Path
+
+
+def emit(**kw):
+    print(json.dumps({"v": 1, **kw}))
+
+
+cmd = os.environ.get("CHECK_CMD", "").strip()
+if not cmd:
+    emit(decision="skip", reason="CHECK_CMD is not set")
+    raise SystemExit(0)
+
+result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=15)
+if result.returncode != 0:
+    emit(decision="run", reason=f"CHECK_CMD failed (exit {result.returncode})",
+         context={"stderr": result.stderr[-2000:]})
+    raise SystemExit(0)
+
+output = result.stdout
+digest = hashlib.sha256(output.encode()).hexdigest()
+state_dir = Path(os.environ.get("GATE_STATE", "/tmp")) / "gate-templates"
+state_dir.mkdir(parents=True, exist_ok=True)
+state_file = state_dir / f"{os.environ.get('GATE_NAME', 'gate')}.basic.json"
+previous = state_file.read_text() if state_file.is_file() else ""
+if previous == digest:
+    emit(decision="skip", reason="command output unchanged")
+else:
+    state_file.write_text(digest)
+    emit(decision="run", reason=os.environ.get("CHECK_REASON", "command output changed"),
+         context={"output": output[:4000]})
+"#
+        }
+        "git-changes" => {
+            r#"#!/usr/bin/env python3
+"""GATE/1 模板：检查 REPO_DIR 在上次准入之后是否有新提交。"""
+import json
+import os
+import subprocess
+from pathlib import Path
+
+
+def emit(**kw):
+    print(json.dumps({"v": 1, **kw}))
+
+
+repo = Path(os.environ.get("REPO_DIR", ".")).expanduser()
+if not repo.is_dir():
+    emit(decision="skip", reason=f"REPO_DIR not found: {repo}")
+    raise SystemExit(0)
+
+try:
+    since = int(float(os.environ.get("GATE_LAST_ADMIT_TS") or 0))
+    if since <= 0:
+        head = subprocess.check_output(
+            ["git", "-C", str(repo), "log", "-1", "--format=%H %s"],
+            text=True, stderr=subprocess.DEVNULL).strip()
+        if not head:
+            emit(decision="skip", reason="no commits yet")
+        else:
+            emit(decision="run", reason="initial git snapshot", context={"head": head})
+        raise SystemExit(0)
+    out = subprocess.check_output(
+        ["git", "-C", str(repo), "log", f"--since=@{since}", "--format=%H %s"],
+        text=True, stderr=subprocess.DEVNULL).strip()
+except Exception as exc:
+    emit(decision="run", reason=f"git check failed: {exc}")
+    raise SystemExit(0)
+
+if out:
+    commits = out.splitlines()[:20]
+    emit(decision="run", reason=f"{len(commits)} new commit(s)",
+         context={"commits": commits})
+else:
+    emit(decision="skip", reason="no new commits since last admit")
+"#
+        }
+        "http-json" => {
+            r#"#!/usr/bin/env python3
+"""GATE/1 模板：请求 CHECK_URL（JSON），响应内容变化时返回 run。"""
+import hashlib
+import json
+import os
+import urllib.request
+from pathlib import Path
+
+
+def emit(**kw):
+    print(json.dumps({"v": 1, **kw}))
+
+
+url = os.environ.get("CHECK_URL", "").strip()
+if not url:
+    emit(decision="skip", reason="CHECK_URL is not set")
+    raise SystemExit(0)
+
+try:
+    req = urllib.request.Request(url, headers={"User-Agent": "okron-gate/1.0"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        raw = resp.read(2 * 1024 * 1024)
+except Exception as exc:
+    emit(decision="run", reason=f"request failed: {exc}")
+    raise SystemExit(0)
+
+try:
+    parsed = json.loads(raw)
+    canonical = json.dumps(parsed, sort_keys=True, ensure_ascii=False)
+except Exception:
+    canonical = raw.decode("utf-8", errors="replace")
+
+digest = hashlib.sha256(canonical.encode()).hexdigest()
+state_dir = Path(os.environ.get("GATE_STATE", "/tmp")) / "gate-templates"
+state_dir.mkdir(parents=True, exist_ok=True)
+state_file = state_dir / f"{os.environ.get('GATE_NAME', 'gate')}.http-json.txt"
+previous = state_file.read_text() if state_file.is_file() else ""
+if previous == digest:
+    emit(decision="skip", reason="response unchanged")
+else:
+    state_file.write_text(digest)
+    emit(decision="run", reason="HTTP JSON response changed",
+         context={"url": url, "body": canonical[:4000]})
+"#
+        }
+        _ => return None,
+    };
+    Some(body.replacen(
+        "#!/usr/bin/env python3\n",
+        &format!("#!/usr/bin/env python3\n# gate: {gate_name}\n"),
+        1,
+    ))
+}
+
+pub fn write_template(template: &str, gate_name: &str, force: bool) -> Result<PathBuf, String> {
+    let Some(body) = template_body(template, gate_name) else {
+        return Err(format!(
+            "unknown gate template {template:?} (available: {})",
+            template_names().join(", ")
+        ));
+    };
+    if !crate::agents::name_re().is_match(gate_name) {
+        return Err(format!(
+            "okron: bad gate name {gate_name:?} (use lowercase letters, digits, - or _)"
+        ));
+    }
+    let _ = core::ensure_dirs();
+    let dir = core::home().join("gates");
+    let path = dir.join(format!("{gate_name}.py"));
+    if path.exists() && !force {
+        return Err(format!(
+            "gate already exists: {} (use --force to overwrite)",
+            path.display()
+        ));
+    }
+    core::write_text_atomic(&path, &body, 0o755)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(path)
 }
 
 pub fn emit(verdict: &Map<String, Value>, protocol: &str) -> i32 {

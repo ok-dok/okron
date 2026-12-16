@@ -1,6 +1,24 @@
 # Changelog
 
-## 1.0.0 — 2026-12-14
+## 1.0.0 — 2026-12-17
+
+### 生产运维与可观测性
+
+- **配置与统一告警**：新增 `okron config show|set|unset`（`$OKRON_HOME/config.json`，0600，支持 `alert_command`、`runs_keep`，环境变量 `OKRON_ALERT_COMMAND` / `OKRON_RUNS_KEEP` 可覆盖）；断路器打开、任务失败、Webhook 失败与配置缺陷统一写 `kind=alert` 日志，并在配置 `alert_command` 时以 JSON 行调用本地钩子（10s 超时，失败不影响主流程）。
+- **指标与健康**：新增 `okron metrics`（Prometheus 文本，覆盖 gate 计数/断路器、job 状态、Webhook 队列与服务状态）；Webhook 服务新增回环 `GET /healthz` 与 `GET /metrics`；`doctor` 新增告警配置、runs 占用、服务单元与 Provider 可用性检查。
+- **调度运维**：任务新增 `max_retries` / `retry_backoff_s`（`--max-retries` / `--retry-backoff`）对 `error`/`timeout` 重试并在 run record 记录 `attempts`；`tick` 与 Webhook 分发后按 `runs_keep` 自动裁剪运行记录；`notify_command` 现在真正传入 `OKRON_JOB` / `OKRON_RUN_ID` / `OKRON_STATUS` / `OKRON_EXIT` 环境变量。
+- **门控模板**：新增 `okron gate init basic|git-changes|http-json [--name <gate>] [--force]` 内置模板库。
+
+### Webhook 生产化
+
+- **入队前事件过滤**：`job add` 支持 `--filter-event` / `--filter-action` / `--filter-branch` / `--filter-path` / `--filter-label` / `--filter-comment`（支持 glob）；未命中返回 `202 {"status":"filtered"}` 且不落库、不唤醒 Agent。
+- **死信与重放**：失败事件（`error`/`timeout`）进入 `dead` 终态，SQLite 自动迁移新增 `attempts` / `last_error` 列并保留 payload；新增 `okron webhook retry <event_id> [--job <name>]` 重新入队。
+
+### MCP Hub / Agent 生态与 v1 收口
+
+- **MCP 按上游超时**：`okron mcp add` 新增 `--connect-timeout` / `--call-timeout`，Hub 优先使用 server 级配置并回退全局环境变量；`okron mcp serve` 的 `initialize` 非阻塞与后台发现作为正式行为写入规格。
+- **Provider 兼容矩阵与安全边界文档**：新增 [docs/providers.md](docs/providers.md) 与 [SECURITY.md](SECURITY.md)，明确已实机验证的 OpenCode / Hermes ACP 与预设矩阵、同 UID 策略边界、Webhook 公网反代建议。
+- **v1 清理与发布**：移除已弃用的 `okron mcp export` 子命令与初始 `generated/` 目录创建；新增 GitHub Actions Linux/macOS CI 与 Release 构建工作流、发布说明 [docs/release-v1.0.0.md](docs/release-v1.0.0.md)，发布 `v1.0.0`（仅支持 macOS/Linux，Windows 留待后续）。
 
 ### 架构升级（Rust 单二进制重写）
 

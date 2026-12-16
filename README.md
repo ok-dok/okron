@@ -26,7 +26,9 @@ cron + Agent 的常见形态是"到点就起一整轮会话"：system prompt、�
 ## 状态
 
 - **架构**：Rust 单二进制（`v1.0.0`，零 Python / Node 运行时依赖，内置 MCP Hub、ACP JSON-RPC 运行时与 SQLite Webhook 队列）。
+- **平台**：当前正式支持 **macOS 与 Linux（systemd）**；Windows 不在 v1.0 支持范围，后续版本另行评估。
 - **规格与验证**：规格见 `openspec/specs/`（`openspec validate --all --strict`）；自动化测试见 `tests/*.rs`（`cargo test`，含本机真实 OpenCode ACP 与 Hermes ACP 端到端验收）。
+- **开源仓库**：GitHub `https://github.com/ok-dok/okron`（Apache-2.0）；安全边界与漏洞报告见 [SECURITY.md](SECURITY.md)，Provider 兼容矩阵见 [docs/providers.md](docs/providers.md)，v1.0.0 发布说明见 [docs/release-v1.0.0.md](docs/release-v1.0.0.md)。
 
 ## 快速开始
 
@@ -72,6 +74,29 @@ okron service stop               # 停止后台服务
 okron service status             # 查看服务单元安装路径与当前运行态
 okron service disable --remove   # 取消自启并移除 unit/timer/plist 文件
 okron completions --install      # 自动识别 zsh/bash/fish 并安装 Tab 命令补全
+```
+
+### 运维配置、告警与可观测性
+
+```bash
+okron config show                                    # 查看 $OKRON_HOME/config.json（0600）
+okron config set runs_keep 200                       # 每个任务自动保留最近 200 条 run record（0=关闭）
+okron config set alert_command 'cat >> ~/okron-alerts.jsonl'  # 统一告警钩子（JSON 行写入 stdin）
+okron metrics                                        # Prometheus 文本指标（gates/jobs/webhook/服务状态）
+okron doctor                                         # 体检：告警配置、runs 占用、服务单元与 Provider 可用性
+```
+
+- 告警钩子接收 `kind=alert` 的 JSON 行（stdin）与 `OKRON_ALERT_CODE` 环境变量；断路器打开、任务失败、Webhook 失败、配置缺陷都会触发（钩子超时 10s，失败不影响主流程）。
+- 任务支持失败重试：`okron job add ... --max-retries 2 --retry-backoff 30`（仅对 `error`/`timeout` 重试，run record 记录 `attempts`）。
+- `notify_command` 会通过 stdin 接收 run record JSON，并设置 `OKRON_JOB` / `OKRON_RUN_ID` / `OKRON_STATUS` / `OKRON_EXIT` 环境变量。
+
+### 门控模板
+
+```bash
+okron gate init basic --name my-check        # 运行 CHECK_CMD，输出变化才放行
+okron gate init git-changes --name repo-watch # REPO_DIR 在上次准入后有新提交才放行
+okron gate init http-json --name site-watch   # CHECK_URL 的 JSON 响应变化才放行
+okron check my-check
 ```
 
 内置 harness preset，等价的原始命令如下：
@@ -173,15 +198,24 @@ okron job add pr-review \
   --agent opencode-acp \
   --prompt "审查最新变更事件"
 
+# 入队前按事件/动作/分支/路径/标签/评论过滤（均支持 glob；未命中返回 202 filtered 且不落库）
+okron job add pr-review \
+  --schedule webhook --webhook-source github --agent opencode-acp --prompt "审查 PR" \
+  --filter-event pull_request --filter-action 'opened,synchronize' \
+  --filter-branch main --filter-label 'needs-review'
+
 # 3. 启动本机监听与调度器（默认 127.0.0.1:8787，4 workers）
 okron webhook serve --port 8787 --workers 4
 
-# 4. 查看最近投递状态与手工裁剪历史终态记录
+# 4. 查看最近投递状态（含 attempts / last_error / dead）、死信重放与手工裁剪
 okron webhook events --job pr-review --limit 20
+okron webhook retry <event_id> --job pr-review
 okron webhook prune --keep 500
 ```
 
-请求契约：`POST /webhook/<job>`，JSON 对象不超 32 KiB。默认 `okron` 源校验 `X-Okron-Id`、`X-Okron-Timestamp`（±300s）与 `X-Okron-Signature: sha256=<hex>`（对 `<timestamp>.<job>.<event_id>.<raw_body>` 计算 HMAC-SHA256）；`github` 源原生校验 `X-GitHub-Delivery` 与 `X-Hub-Signature-256`；`gitlab` / `codeup` 源原生校验 `X-Codeup-Token` / `X-Gitlab-Token` 与投递 ID 头，并自动透传 `X-*-Event` 事件类型。首次入队返回 `202`，同 `(job, id)` 重试返回 `200`。门控可通过 `OKRON_EVENT_FILE` 读取当前批次事件并决定 `run` 或 `skip`。
+请求契约：`POST /webhook/<job>`，JSON 对象不超 32 KiB。默认 `okron` 源校验 `X-Okron-Id`、`X-Okron-Timestamp`（±300s）与 `X-Okron-Signature: sha256=<hex>`（对 `<timestamp>.<job>.<event_id>.<raw_body>` 计算 HMAC-SHA256）；`github` 源原生校验 `X-GitHub-Delivery` 与 `X-Hub-Signature-256`；`gitlab` / `codeup` 源原生校验 `X-Codeup-Token` / `X-Gitlab-Token` 与投递 ID 头，并自动透传 `X-*-Event` 事件类型。首次入队返回 `202 queued`，同 `(job, id)` 重投返回 `200 duplicate`，被过滤事件返回 `202 filtered`；执行失败（`error`/`timeout`）进入 `dead` 死信状态并保留 payload、`attempts` 与 `last_error`，可用 `okron webhook retry` 重放。门控可通过 `OKRON_EVENT_FILE` 读取当前批次事件并决定 `run` 或 `skip`。
+
+Webhook 服务同时提供回环观测端点：`GET /healthz`（JSON：`ok`/`queued`/`running`/`terminal`）与 `GET /metrics`（Prometheus 文本指标）。服务仅绑定 `127.0.0.1`；公网接入请置于 TLS 反向代理之后。
 
 门控脚本只做一件事：把判定写到 stdout 最后一行。
 
@@ -240,7 +274,7 @@ Agent 只需要一个条目，就能用上所有已登记的上游：
 {"mcpServers": {"okron": {"command": "okron", "args": ["mcp", "serve"]}}}
 ```
 
-工具名是 `server__tool`（双下划线命名空间）。`--profile gate` 只暴露**只读工具**：优先看工具自带的 `annotations.readOnlyHint`，没标注就按名字里的动词判断（`write_*` / `delete_*` / `send_*` …），拿不准一律当写工具藏起来。
+工具名是 `server__tool`（双下划线命名空间）。`--profile gate` 只暴露**只读工具**：优先看工具自带的 `annotations.readOnlyHint`，没标注就按名字里的动词判断（`write_*` / `delete_*` / `send_*` …），拿不准一律当写工具藏起来。`okron mcp add` 支持 `--connect-timeout` / `--call-timeout` 按上游覆盖超时；Hub 启动时立即响应 `initialize`，上游连接与发现放到后台，`tools/list` / `tools/call` 首次按需等待，避免慢启动上游拖垮客户端握手。
 
 门控取数走 CLI，不需要 MCP 客户端，也不需要自己管 token：
 
@@ -253,25 +287,28 @@ okron call inbox list_new --args '{"limit":10}'
 
 写调用会记进 run record 的 `writes` 字段，事后能查到哪一次运行真的动了数据。
 
-**隔离边界**：门控是半可信代码，同一用户下它本来就能读到 `secrets/`。`okron call` 保证的是凭据**不进入**门控的环境变量、命令行参数和日志，并且每次调用可审计——它不是沙箱。要强隔离得用独立 UID 或常驻 broker，那是另一个能力。
+**隔离边界**：门控是半可信代码，同一用户下它本来就能读到 `secrets/`。`okron call` 与 ACP 白名单保证的是凭据**不进入**门控的环境变量、命令行参数和日志，并让每次调用可审计——它们不是沙箱。要强隔离得用独立 UID、容器或常驻 broker，详见 [SECURITY.md](SECURITY.md)。
 
 ## 设计要点
 
 - **判定先于会话**：门控在 Agent 会话创建前执行，跳过的成本是一次本地进程。
 - **协议不绑宿主**：同一门控可输出 `hermes` / `exit` / `json` 三种协议。
 - **无常驻调度器**：`okron tick` 由系统 cron 驱动，跑完即退，崩了不留幽灵进程。
-- **传输只用 stdio**：MCP hub 不监听端口，凭据不出本机，见 `openspec` 中的决策记录。
+- **本地优先**：MCP Hub 默认通过 stdio 与客户端交互（也支持连接 Streamable HTTP 上游）；Webhook 服务只监听本机回环；告警与指标均可本地消费。
 - **失败策略语义化**：问"有活吗"默认 fail-open；问"能不能安全执行"显式用 fail-closed。
 - **断路器**：门控连续失败 `OKRON_MAX_ERRORS`（默认 3）次后自动暂停并退避，`okron status` 会列出打开的断路器——坏掉的门控不会永远每 tick 唤醒 Agent。
-- **调度并发**：到期任务并发执行（`OKRON_TICK_PARALLEL`，默认 4），一个跑十分钟的 worker 不会把其他任务推迟到下一分钟。
-- **凭据与日志**：`secrets/<server>.json` 支持 `{"env":…,"headers":…}`，扁平写法按传输类型解释；`log.jsonl` 满 5 MiB 轮转，保留 3 份。
+- **调度并发与重试**：到期任务并发执行（`OKRON_TICK_PARALLEL`，默认 4）；任务支持 `--max-retries` 与 `--retry-backoff` 瞬时失败重试；`runs_keep` 自动裁剪历史记录。
+- **凭据与日志**：`secrets/<server>.json` 支持 `{"env":…,"headers":…}`，扁平写法按传输类型解释；`log.jsonl` 满 5 MiB 轮转，保留 3 份；`okron metrics` / `doctor` 提供本地可观测性。
 
 ## 文档
 
 - 规格与决策：`openspec/`
 - ACP 接入与权限：`docs/acp.md`
+- Provider 兼容矩阵：`docs/providers.md`
+- 安全边界：`SECURITY.md`
 - 门控编写指南：`docs/gate-authoring.md`
 - 安装与目录结构：`docs/install.md`
+- v1.0.0 发布说明：`docs/release-v1.0.0.md`
 - 评审记录：`docs/reviews/`
 
 ## License

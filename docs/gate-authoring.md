@@ -29,7 +29,17 @@
 - `not_before`：epoch 秒。在这之前不再执行脚本，直接跳过（省一次进程）
 - `max_consecutive_skips`：本次覆盖跳过预算
 
-### 门控拿到的环境变量
+### 内置模板
+
+`okron gate init <template> [--name <gate>] [--force]` 可生成可直接运行的门控脚本到 `$OKRON_HOME/gates/<name>.py`：
+
+| 模板 | 所需环境变量 | 行为 |
+|---|---|---|
+| `basic` | `CHECK_CMD`（可选 `CHECK_REASON`） | 运行命令，stdout 摘要变化时 `run`，否则 `skip` |
+| `git-changes` | `REPO_DIR` | 仓库在上次准入后有新提交时 `run` |
+| `http-json` | `CHECK_URL` | HTTP JSON 响应内容变化时 `run` |
+
+## 门控拿到的环境变量
 
 | 变量 | 含义 |
 |---|---|
@@ -38,6 +48,7 @@
 | `GATE_NOW` | 当前 epoch |
 | `GATE_LAST_ADMIT_TS` | 上次准入时间，**已扣除重叠窗口**（默认 300 秒） |
 | `GATE_LAST_ADMIT` | 同上，ISO 格式 |
+| `GATE_CURSOR` / `OKRON_CURSOR` | 当前门控水位游标（可通过 `okron commit <gate> --cursor ...` 推进） |
 | `OKRON_JOB` | 当前触发门控的任务名（单独 `okron run` 时为空） |
 | `OKRON_RUN_ID` | 本次运行 ID，供 `okron call` 审计关联 |
 | `OKRON_EVENT_FILE` | Webhook 触发时的 `0600` 临时 JSON 文件路径，内容为本次领取的 `[{"id": "...", "payload": {...}}]` 数组 |
