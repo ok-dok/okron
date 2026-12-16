@@ -83,6 +83,29 @@ pub fn load_entries(only_enabled: bool) -> Vec<(String, Map<String, Value>)> {
     out
 }
 
+/// 只读加载任务定义（供 metrics 等观测路径使用，不写缺陷告警或日志）。
+pub fn load_for_readonly() -> Vec<Map<String, Value>> {
+    let mut out = Vec::new();
+    let dir = core::home().join("jobs");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return out;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .collect();
+    paths.sort();
+    for path in paths {
+        if let Ok(data) = core::load_definition(&path) {
+            if !data.is_empty() {
+                out.push(data);
+            }
+        }
+    }
+    out
+}
+
 pub fn load_all(only_enabled: bool) -> Vec<Map<String, Value>> {
     let mut out = Vec::new();
     for (stem, data) in load_entries(only_enabled) {
@@ -217,6 +240,19 @@ pub fn definition_problem(job: &Map<String, Value>) -> Option<String> {
             return Some(problem);
         }
     }
+    for (key, max) in [
+        ("webhook_max_retries", 10i64),
+        ("webhook_retry_backoff_s", 3600i64),
+    ] {
+        if let Some(v) = job.get(key).filter(|v| !v.is_null()) {
+            if kind != "webhook" {
+                return Some(format!("{key} only applies to webhook jobs"));
+            }
+            if v.is_boolean() || !v.as_i64().is_some_and(|n| (0..=max).contains(&n)) {
+                return Some(format!("{key} must be an integer between 0 and {max}"));
+            }
+        }
+    }
 
     if kind == "webhook" && job.get("after_agent").and_then(Value::as_str) == Some("replace") {
         let agent_name = job.get("agent").and_then(Value::as_str).unwrap_or("");
@@ -303,6 +339,8 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
     let after_agent = spec.get("after_agent");
     let webhook_source = spec.get("webhook_source");
     let webhook_filter = spec.get("webhook_filter");
+    let webhook_max_retries = spec.get("webhook_max_retries");
+    let webhook_retry_backoff_s = spec.get("webhook_retry_backoff_s");
 
     if let Some(problem) = after_agent_problem(sched_kind, after_agent, agent_val, webhook_source) {
         return Err(format!("okron: {problem}"));
@@ -315,6 +353,27 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
             return Err(format!("okron: {problem}"));
         }
     }
+    let parse_bounded =
+        |v: Option<&Value>, key: &str, max: i64, default: i64| -> Result<i64, String> {
+            match v {
+                Some(v) if !v.is_null() => {
+                    if sched_kind != "webhook" {
+                        return Err(format!("okron: {key} only applies to webhook jobs"));
+                    }
+                    let n = v
+                        .as_i64()
+                        .ok_or_else(|| format!("okron: {key} must be an integer"))?;
+                    if !(0..=max).contains(&n) {
+                        return Err(format!("okron: {key} must be between 0 and {max}"));
+                    }
+                    Ok(n)
+                }
+                _ => Ok(default),
+            }
+        };
+    let webhook_max_retries_val = parse_bounded(webhook_max_retries, "webhook_max_retries", 10, 2)?;
+    let webhook_retry_backoff_val =
+        parse_bounded(webhook_retry_backoff_s, "webhook_retry_backoff_s", 3600, 30)?;
 
     let agent_name = agent_val.and_then(Value::as_str);
     if let Some(ag_name) = agent_name {
@@ -402,6 +461,14 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
         if let Some(filter) = webhook_filter.filter(|v| !v.is_null()) {
             out.insert("webhook_filter".to_string(), filter.clone());
         }
+        out.insert(
+            "webhook_max_retries".to_string(),
+            json!(webhook_max_retries_val),
+        );
+        out.insert(
+            "webhook_retry_backoff_s".to_string(),
+            json!(webhook_retry_backoff_val),
+        );
     }
     if let Some(problem) = definition_problem(&out) {
         return Err(format!("okron: {problem}"));

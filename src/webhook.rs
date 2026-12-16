@@ -376,6 +376,16 @@ fn deliver_job(
         return;
     };
 
+    let webhook_max_retries = job
+        .get("webhook_max_retries")
+        .and_then(Value::as_i64)
+        .unwrap_or(2)
+        .clamp(0, 10) as u32;
+    let webhook_retry_backoff_s = job
+        .get("webhook_retry_backoff_s")
+        .and_then(Value::as_f64)
+        .unwrap_or(30.0)
+        .clamp(0.0, 3600.0);
     let failed_policy = Arc::new(AtomicBool::new(false));
     let failed_policy_inner = failed_policy.clone();
 
@@ -426,7 +436,15 @@ fn deliver_job(
         }
         Ok(Some(record)) => {
             if failed_policy.load(Ordering::SeqCst) {
-                let _ = queue.fail_dead(name, &ids, "error", None, "replace requires an ACP agent");
+                let _ = queue.fail_event(
+                    name,
+                    &ids,
+                    "error",
+                    None,
+                    "replace requires an ACP agent",
+                    webhook_max_retries,
+                    webhook_retry_backoff_s,
+                );
                 core::emit_alert(
                     "webhook_failed",
                     json!({
@@ -448,14 +466,30 @@ fn deliver_job(
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(st);
-                let _ = queue.fail_dead(name, &ids, st, rid, detail);
+                let _ = queue.fail_event(
+                    name,
+                    &ids,
+                    st,
+                    rid,
+                    detail,
+                    webhook_max_retries,
+                    webhook_retry_backoff_s,
+                );
             } else {
                 let _ = queue.finish(name, &ids, st, rid);
             }
             jobs::auto_prune_runs(Some(name));
         }
         Err(_) => {
-            let _ = queue.fail_dead(name, &ids, "error", None, "RuntimeError");
+            let _ = queue.fail_event(
+                name,
+                &ids,
+                "error",
+                None,
+                "RuntimeError",
+                webhook_max_retries,
+                webhook_retry_backoff_s,
+            );
             core::emit_alert(
                 "webhook_failed",
                 json!({

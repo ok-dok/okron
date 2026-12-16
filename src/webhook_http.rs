@@ -64,6 +64,77 @@ fn collect_string_field(v: &Value, out: &mut Vec<String>) {
     }
 }
 
+fn collect_file_entries(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Array(arr) => {
+            for item in arr {
+                match item {
+                    Value::String(s) if !s.trim().is_empty() => out.push(s.trim().to_string()),
+                    Value::Object(_) => collect_file_entries(item, out),
+                    _ => {}
+                }
+            }
+        }
+        Value::Object(obj) => {
+            if let Some(s) = obj
+                .get("path")
+                .or_else(|| obj.get("filename"))
+                .or_else(|| obj.get("file_path"))
+                .or_else(|| obj.get("new_path"))
+                .or_else(|| obj.get("old_path"))
+                .and_then(Value::as_str)
+            {
+                if !s.trim().is_empty() {
+                    out.push(s.trim().to_string());
+                }
+            }
+            for key in ["changes", "files"] {
+                if let Some(child) = obj.get(key) {
+                    collect_file_entries(child, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_paths_rec(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Array(arr) => {
+            for item in arr {
+                collect_paths_rec(item, out);
+            }
+        }
+        Value::Object(obj) => {
+            for key in ["path", "filename", "file_path", "new_path", "old_path"] {
+                if let Some(Value::String(s)) = obj.get(key) {
+                    if !s.trim().is_empty() {
+                        out.push(s.trim().to_string());
+                    }
+                }
+            }
+            for key in ["added", "modified", "removed", "files", "changes"] {
+                if let Some(child) = obj.get(key) {
+                    collect_file_entries(child, out);
+                }
+            }
+            for key in [
+                "pull_request",
+                "merge_request",
+                "object_attributes",
+                "commits",
+                "commit",
+                "data",
+            ] {
+                if let Some(child) = obj.get(key) {
+                    collect_paths_rec(child, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn event_matches_filter(
     filter: Option<&Value>,
     event_type: Option<&str>,
@@ -164,19 +235,8 @@ pub fn event_matches_filter(
     let paths = patterns("paths");
     if !paths.is_empty() {
         let mut candidates = Vec::new();
-        if let Some(commits) = payload.get("commits").and_then(Value::as_array) {
-            for c in commits {
-                for key in ["added", "modified", "removed"] {
-                    if let Some(v) = c.get(key) {
-                        collect_string_field(v, &mut candidates);
-                    }
-                }
-            }
-        }
-        for key in ["files", "changed_files", "changes"] {
-            if let Some(v) = payload.get(key) {
-                collect_string_field(v, &mut candidates);
-            }
+        for value in payload.values() {
+            collect_paths_rec(value, &mut candidates);
         }
         if !any_glob(&candidates, &paths) {
             return false;

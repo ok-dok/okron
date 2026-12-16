@@ -104,9 +104,21 @@ impl WebhookQueue {
                 updated_at REAL NOT NULL,
                 UNIQUE(job, id)
             );
-            CREATE INDEX IF NOT EXISTS events_active ON events(status, job, seq);",
+            CREATE INDEX IF NOT EXISTS events_active ON events(status, job, seq);
+            CREATE TABLE IF NOT EXISTS webhook_dedupe (
+                job TEXT NOT NULL,
+                id TEXT NOT NULL,
+                first_seen REAL NOT NULL,
+                PRIMARY KEY(job, id)
+            );",
         )
         .map_err(|e| format!("cannot initialize webhook queue schema: {e}"))?;
+        conn.execute(
+            "INSERT OR IGNORE INTO webhook_dedupe(job, id, first_seen)
+             SELECT job, id, received_at FROM events",
+            [],
+        )
+        .map_err(|e| format!("cannot migrate webhook dedupe table: {e}"))?;
 
         let mut columns = std::collections::HashSet::new();
         {
@@ -132,6 +144,10 @@ impl WebhookQueue {
             (
                 "last_error",
                 "ALTER TABLE events ADD COLUMN last_error TEXT",
+            ),
+            (
+                "next_retry_at",
+                "ALTER TABLE events ADD COLUMN next_retry_at REAL",
             ),
         ] {
             if !columns.contains(col) {
@@ -175,7 +191,7 @@ impl WebhookQueue {
         let res: Result<bool, WebhookQueueError> = (|| {
             let exists: Option<i64> = conn
                 .query_row(
-                    "SELECT 1 FROM events WHERE job = ?1 AND id = ?2",
+                    "SELECT 1 FROM webhook_dedupe WHERE job = ?1 AND id = ?2",
                     params![job, event_id],
                     |row| row.get(0),
                 )
@@ -193,6 +209,10 @@ impl WebhookQueue {
             }
             let now = core::now_epoch_f64();
             let ev_type = event_type.filter(|s| !s.is_empty());
+            conn.execute(
+                "INSERT INTO webhook_dedupe(job, id, first_seen) VALUES (?1, ?2, ?3)",
+                params![job, event_id, now],
+            )?;
             conn.execute(
                 "INSERT INTO events(job, id, event_type, payload, status, received_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6)",
@@ -214,11 +234,14 @@ impl WebhookQueue {
     }
 
     pub fn pending_jobs(&self) -> Result<Vec<String>, WebhookQueueError> {
+        let now = core::now_epoch_f64();
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
-            "SELECT job FROM events WHERE status = 'queued' GROUP BY job ORDER BY MIN(seq)",
+            "SELECT job FROM events
+             WHERE status = 'queued' AND (next_retry_at IS NULL OR next_retry_at <= ?1)
+             GROUP BY job ORDER BY MIN(seq)",
         )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let rows = stmt.query_map(params![now], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -227,11 +250,14 @@ impl WebhookQueue {
     }
 
     pub fn has_pending(&self, job: &str) -> Result<bool, WebhookQueueError> {
+        let now = core::now_epoch_f64();
         let conn = self.connect()?;
         let found: Option<i64> = conn
             .query_row(
-                "SELECT 1 FROM events WHERE job = ?1 AND status = 'queued' LIMIT 1",
-                params![job],
+                "SELECT 1 FROM events
+                 WHERE job = ?1 AND status = 'queued' AND (next_retry_at IS NULL OR next_retry_at <= ?2)
+                 LIMIT 1",
+                params![job, now],
                 |row| row.get(0),
             )
             .optional()?;
@@ -239,10 +265,12 @@ impl WebhookQueue {
     }
 
     pub fn latest_pending(&self, job: &str) -> Result<i64, WebhookQueueError> {
+        let now = core::now_epoch_f64();
         let conn = self.connect()?;
         let seq: Option<i64> = conn.query_row(
-            "SELECT MAX(seq) FROM events WHERE job = ?1 AND status = 'queued'",
-            params![job],
+            "SELECT MAX(seq) FROM events
+             WHERE job = ?1 AND status = 'queued' AND (next_retry_at IS NULL OR next_retry_at <= ?2)",
+            params![job, now],
             |row| row.get(0),
         )?;
         Ok(seq.unwrap_or(0))
@@ -264,12 +292,15 @@ impl WebhookQueue {
             }
 
             let limit = if merge { MAX_BATCH_EVENTS } else { 1 } as i64;
+            let now = core::now_epoch_f64();
             let mut stmt = conn.prepare(
                 "SELECT seq, id, event_type, payload FROM events
-                 WHERE job = ?1 AND status = 'queued' ORDER BY seq LIMIT ?2",
+                 WHERE job = ?1 AND status = 'queued'
+                   AND (next_retry_at IS NULL OR next_retry_at <= ?2)
+                 ORDER BY seq LIMIT ?3",
             )?;
             let fetched: Vec<(i64, String, Option<String>, String)> = stmt
-                .query_map(params![job, limit], |row| {
+                .query_map(params![job, now, limit], |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
                         row.get::<_, String>(1)?,
@@ -306,7 +337,8 @@ impl WebhookQueue {
             let now = core::now_epoch_f64();
             for seq in sequences {
                 conn.execute(
-                    "UPDATE events SET status = 'running', attempts = attempts + 1, updated_at = ?1 WHERE seq = ?2",
+                    "UPDATE events SET status = 'running', attempts = attempts + 1,
+                     next_retry_at = NULL, updated_at = ?1 WHERE seq = ?2",
                     params![now, seq],
                 )?;
             }
@@ -403,17 +435,55 @@ impl WebhookQueue {
         run_id: Option<&str>,
         error: &str,
     ) -> Result<(), WebhookQueueError> {
+        self.fail_event(job, ids, status, run_id, error, 0, 0.0)
+    }
+
+    /// 记录失败：未超过 `auto_retries` 时带指数退避重新排队，否则进入 `dead` 死信。
+    #[allow(clippy::too_many_arguments)]
+    pub fn fail_event(
+        &self,
+        job: &str,
+        ids: &[String],
+        status: &str,
+        run_id: Option<&str>,
+        error: &str,
+        auto_retries: u32,
+        backoff_s: f64,
+    ) -> Result<(), WebhookQueueError> {
         let now = core::now_epoch_f64();
         let err_text = core::truncate_head_chars(&format!("{status}: {error}"), 500);
         let conn = self.connect()?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let res: Result<(), WebhookQueueError> = (|| {
             for event_id in ids {
-                conn.execute(
-                    "UPDATE events SET status = 'dead', run_id = ?1, updated_at = ?2, last_error = ?3
-                     WHERE job = ?4 AND id = ?5 AND status = 'running'",
-                    params![run_id, now, err_text, job, event_id],
-                )?;
+                let attempts: Option<i64> = conn
+                    .query_row(
+                        "SELECT attempts FROM events WHERE job = ?1 AND id = ?2 AND status = 'running'",
+                        params![job, event_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(attempts) = attempts else {
+                    continue;
+                };
+                if attempts >= 1 && (attempts as u32) <= auto_retries {
+                    let exp = (attempts - 1).clamp(0, 6) as i32;
+                    let delay = backoff_s.max(0.0) * 2f64.powi(exp);
+                    let next_retry = now + delay;
+                    conn.execute(
+                        "UPDATE events SET status = 'queued', run_id = ?1, updated_at = ?2,
+                         last_error = ?3, next_retry_at = ?4
+                         WHERE job = ?5 AND id = ?6 AND status = 'running'",
+                        params![run_id, now, err_text, next_retry, job, event_id],
+                    )?;
+                } else {
+                    conn.execute(
+                        "UPDATE events SET status = 'dead', run_id = ?1, updated_at = ?2,
+                         last_error = ?3, next_retry_at = NULL
+                         WHERE job = ?4 AND id = ?5 AND status = 'running'",
+                        params![run_id, now, err_text, job, event_id],
+                    )?;
+                }
             }
             Self::prune_terminal_in_tx(&conn, job, MAX_TERMINAL_PER_JOB)?;
             Ok(())
@@ -441,13 +511,15 @@ impl WebhookQueue {
         let res: Result<usize, WebhookQueueError> = (|| {
             let changed = if let Some(j) = job {
                 conn.execute(
-                    "UPDATE events SET status = 'queued', last_error = NULL, updated_at = ?1
+                    "UPDATE events SET status = 'queued', last_error = NULL,
+                     next_retry_at = NULL, updated_at = ?1
                      WHERE job = ?2 AND id = ?3 AND status = 'dead'",
                     params![now, j, event_id],
                 )?
             } else {
                 conn.execute(
-                    "UPDATE events SET status = 'queued', last_error = NULL, updated_at = ?1
+                    "UPDATE events SET status = 'queued', last_error = NULL,
+                     next_retry_at = NULL, updated_at = ?1
                      WHERE id = ?2 AND status = 'dead'",
                     params![now, event_id],
                 )?
@@ -558,7 +630,7 @@ impl WebhookQueue {
         let res: Result<(), WebhookQueueError> = (|| {
             for event_id in ids {
                 conn.execute(
-                    "UPDATE events SET status = 'queued', updated_at = ?1
+                    "UPDATE events SET status = 'queued', next_retry_at = NULL, updated_at = ?1
                      WHERE job = ?2 AND id = ?3 AND status = 'running'",
                     params![now, job, event_id],
                 )?;

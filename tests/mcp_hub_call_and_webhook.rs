@@ -711,4 +711,8 @@ fn webhook_multisource_auth_replace_cancel_lock_nonstarvation_and_prune() {
 
     let prune_out = run_cmd(&home, &["webhook", "prune", "--keep", "0"], &[]);
     assert!(prune_out.status.success());
+    // 终态事件被裁剪后，dedupe 表仍独立保留，旧 delivery id 不可被重放
+    let mut replay = serde_json::Map::new();
+    replay.insert("i".to_string(), json!(0));
+    assert!(!q.enqueue("capped", "cap-0", &replay, None).unwrap());
 }

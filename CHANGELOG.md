@@ -20,6 +20,14 @@
 - **Provider 兼容矩阵与安全边界文档**：新增 [docs/providers.md](docs/providers.md) 与 [SECURITY.md](SECURITY.md)，明确已实机验证的 OpenCode / Hermes ACP 与预设矩阵、同 UID 策略边界、Webhook 公网反代建议。
 - **v1 清理与发布**：移除已弃用的 `okron mcp export` 子命令与初始 `generated/` 目录创建；新增 GitHub Actions Linux/macOS CI 与 Release 构建工作流、发布说明 [docs/release-v1.0.0.md](docs/release-v1.0.0.md)，发布 `v1.0.0`（仅支持 macOS/Linux，Windows 留待后续）。
 
+### 后续加固（review 修复）
+
+- **异步告警队列**：告警钩子改为有界后台队列（上限 64，单次超时 10s，丢弃最旧积压），CLI 退出前有限时间 flush，不再在门控/任务锁内阻塞主流程；钩子注入 `OKRON_IN_ALERT_HOOK=1` 防递归。
+- **独立 Webhook 去重表**：新增 `webhook_dedupe` 表并回填历史事件；终态事件裁剪后旧 `(job, id)` 仍拒绝重放。
+- **Webhook 自动退避重试**：任务新增 `webhook_max_retries`（默认 2）与 `webhook_retry_backoff_s`（默认 30），失败事件按指数退避自动重排，耗尽进入 `dead`，仍可 `okron webhook retry` 手动重放；队列新增 `next_retry_at` 调度列。
+- **路径过滤扩展与文档**：递归提取 `commits[].added/modified/removed`、`files`、`changes`、`path/filename/new_path/old_path` 等字段；明确不含文件列表的平台事件应使用 gate 兜底。
+- **观测只读与 doctor 增强**：`okron metrics` 使用只读任务加载不产生告警写入；`okron doctor` 显示 Provider 版本以及 systemd/launchd 用户级/系统级服务单元状态。
+
 ### 架构升级（Rust 单二进制重写）
 
 - **全量 Rust 原生单二进制（零外部运行时依赖）**：移除 Python 包与第三方 `mcp` SDK 运行时依赖，将门控引擎、任务调度、内嵌 ACP JSON-RPC 运行时、内置 MCP Hub（`stdio` + Streamable `http` SSE/JSON）、`okron call` 与 SQLite Webhook 服务统一编译为单个 `okron` 原生可执行文件。

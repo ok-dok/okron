@@ -11,7 +11,8 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const ROOT_ABOUT: &str = "本地零 Token 门控（Gate）驱动的 AI Agent 定时与 Webhook 任务编排器。\n\
 将「何时触发 (schedule) + 该不该跑 (gate, $0 探针) + 谁来执行 (agent) + 用哪些工具 (mcp)」\n\
@@ -448,6 +449,12 @@ pub enum JobCommands {
         /// Webhook 评论/描述/正文包含指定关键字（可多次传入，任一命中）
         #[arg(long = "filter-comment", action = clap::ArgAction::Append)]
         filter_comment: Option<Vec<String>>,
+        /// Webhook 事件失败后的自动重试次数（0..10，默认 2；到达上限进入 dead 死信）
+        #[arg(long = "webhook-max-retries", allow_hyphen_values = true)]
+        webhook_max_retries: Option<i64>,
+        /// Webhook 事件失败重试退避秒数（0..3600，默认 30，指数退避）
+        #[arg(long = "webhook-retry-backoff", allow_hyphen_values = true)]
+        webhook_retry_backoff: Option<i64>,
     },
     /// 列出所有有效任务及其上次执行状态
     List,
@@ -1132,30 +1139,65 @@ fn runs_footprint(home: &Path) -> (usize, u64) {
     (count, bytes)
 }
 
+fn provider_version(name: &str) -> Option<String> {
+    let out = Command::new(name)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let first = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    Some(first.chars().take(80).collect())
+}
+
 fn service_units_status() -> String {
     let user_home = core::user_home_dir();
     if cfg!(target_os = "macos") {
-        let dir = user_home.join("Library/LaunchAgents");
-        let tick = dir.join("com.okron.tick.plist").is_file();
-        let webhook = dir.join("com.okron.webhook.plist").is_file();
+        let user_dir = user_home.join("Library/LaunchAgents");
+        let system_dir = PathBuf::from("/Library/LaunchDaemons");
+        let find = |file: &str| {
+            if user_dir.join(file).is_file() {
+                Some("user")
+            } else if system_dir.join(file).is_file() {
+                Some("system")
+            } else {
+                None
+            }
+        };
+        let tick = find("com.okron.tick.plist");
+        let webhook = find("com.okron.webhook.plist");
         format!(
             "launchd tick={} webhook={}",
-            if tick { "installed" } else { "missing" },
-            if webhook { "installed" } else { "missing" }
+            tick.unwrap_or("missing"),
+            webhook.unwrap_or("missing")
         )
     } else {
-        let dir = env::var("XDG_CONFIG_HOME")
+        let user_dir = env::var("XDG_CONFIG_HOME")
             .ok()
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| user_home.join(".config"))
             .join("systemd/user");
-        let tick = dir.join("okron-tick.timer").is_file();
-        let webhook = dir.join("okron-webhook.service").is_file();
+        let system_dir = PathBuf::from("/etc/systemd/system");
+        let find = |file: &str| {
+            if user_dir.join(file).is_file() {
+                Some("user")
+            } else if system_dir.join(file).is_file() {
+                Some("system")
+            } else {
+                None
+            }
+        };
+        let tick = find("okron-tick.timer");
+        let webhook = find("okron-webhook.service");
         format!(
             "systemd tick={} webhook={}",
-            if tick { "installed" } else { "missing" },
-            if webhook { "installed" } else { "missing" }
+            tick.unwrap_or("missing"),
+            webhook.unwrap_or("missing")
         )
     }
 }
@@ -1270,17 +1312,16 @@ fn cmd_doctor() -> i32 {
     let providers: Vec<String> = ["hermes", "opencode", "claude", "codex", "qodercli"]
         .iter()
         .map(|name| {
-            format!(
-                "{name}={}",
-                if binary_available(name) {
-                    "ok"
-                } else {
-                    "missing"
-                }
-            )
+            if !binary_available(name) {
+                format!("{name}=missing")
+            } else if let Some(version) = provider_version(name) {
+                format!("{name}={version}")
+            } else {
+                format!("{name}=ok")
+            }
         })
         .collect();
-    println!("agents  : providers {}", providers.join(" "));
+    println!("agents  : providers {}", providers.join(" | "));
 
     let mut defect_count = 0usize;
     if let Ok(kinds) = fs::read_dir(home.join("state").join("defects")) {
@@ -1303,6 +1344,16 @@ fn cmd_doctor() -> i32 {
 }
 
 pub fn run_from_args<I, T>(itr: I) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let code = run_from_args_inner(itr);
+    core::flush_alert_hooks(Duration::from_secs(12));
+    code
+}
+
+fn run_from_args_inner<I, T>(itr: I) -> i32
 where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
@@ -1859,6 +1910,8 @@ where
                 filter_path,
                 filter_label,
                 filter_comment,
+                webhook_max_retries,
+                webhook_retry_backoff,
             } => {
                 let mut spec = Map::new();
                 spec.insert("name".to_string(), json!(name));
@@ -1903,6 +1956,12 @@ where
                 spec.insert("allow_write".to_string(), json!(allow_write));
                 spec.insert("max_retries".to_string(), json!(max_retries));
                 spec.insert("retry_backoff_s".to_string(), json!(retry_backoff));
+                if let Some(n) = webhook_max_retries {
+                    spec.insert("webhook_max_retries".to_string(), json!(n));
+                }
+                if let Some(n) = webhook_retry_backoff {
+                    spec.insert("webhook_retry_backoff_s".to_string(), json!(n));
+                }
 
                 match jobs::add(&spec) {
                     Ok(saved) => {

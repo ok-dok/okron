@@ -4,7 +4,7 @@ use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone, Timelike};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -12,7 +12,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ALIASES: [&str; 3] = ["OKRON_", "OKCRON_", "OKDO_"];
@@ -323,16 +323,114 @@ pub fn run_hook_command(
     }
 }
 
-/// 统一告警入口：写入 `log.jsonl`（kind=alert），并在配置了 `alert_command` 时调用本地钩子。
+struct AlertJob {
+    command: String,
+    code: String,
+    payload: String,
+}
+
+#[derive(Default)]
+struct AlertInner {
+    queue: VecDeque<AlertJob>,
+    active: usize,
+    dropped: u64,
+}
+
+struct AlertDispatcher {
+    inner: Mutex<AlertInner>,
+    cvar: Condvar,
+}
+
+const MAX_PENDING_ALERTS: usize = 64;
+
+static ALERT_DISPATCHER: OnceLock<Arc<AlertDispatcher>> = OnceLock::new();
+
+fn alert_dispatcher() -> &'static Arc<AlertDispatcher> {
+    ALERT_DISPATCHER.get_or_init(|| {
+        let dispatcher = Arc::new(AlertDispatcher {
+            inner: Mutex::new(AlertInner::default()),
+            cvar: Condvar::new(),
+        });
+        let worker = dispatcher.clone();
+        let _ = std::thread::Builder::new()
+            .name("okron-alert".to_string())
+            .spawn(move || loop {
+                let job = {
+                    let Ok(mut state) = worker.inner.lock() else {
+                        return;
+                    };
+                    while state.queue.is_empty() {
+                        state = match worker.cvar.wait(state) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    let job = state.queue.pop_front();
+                    if job.is_some() {
+                        state.active += 1;
+                    }
+                    job
+                };
+                if let Some(job) = job {
+                    run_hook_command(
+                        &job.command,
+                        &job.payload,
+                        Some(("OKRON_ALERT_CODE", &job.code)),
+                        10.0,
+                    );
+                    if let Ok(mut state) = worker.inner.lock() {
+                        state.active = state.active.saturating_sub(1);
+                        if state.queue.is_empty() && state.active == 0 {
+                            worker.cvar.notify_all();
+                        }
+                    }
+                }
+            });
+        dispatcher
+    })
+}
+
+/// 等待当前命令行过程中排队的告警钩子全部执行完成（最多等待 `timeout`）。
+pub fn flush_alert_hooks(timeout: Duration) {
+    let Some(dispatcher) = ALERT_DISPATCHER.get() else {
+        return;
+    };
+    let Ok(mut state) = dispatcher.inner.lock() else {
+        return;
+    };
+    let deadline = Instant::now() + timeout;
+    while (!state.queue.is_empty() || state.active > 0) && Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match dispatcher.cvar.wait_timeout(state, remaining) {
+            Ok((g, _)) => state = g,
+            Err(_) => return,
+        }
+    }
+}
+
+/// 统一告警入口：写入 `log.jsonl`（kind=alert）；配置 `alert_command` 时交给有界后台队列执行。
 pub fn emit_alert(code: &str, fields: Value) {
     let mut row = fields.as_object().cloned().unwrap_or_default();
     row.insert("kind".to_string(), json!("alert"));
     row.insert("code".to_string(), json!(code));
     let payload = Value::Object(row);
     append_log(payload.clone());
-    if let Some(command) = alert_command() {
-        let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-        run_hook_command(&command, &text, Some(("OKRON_ALERT_CODE", code)), 10.0);
+    let Some(command) = alert_command() else {
+        return;
+    };
+    let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+    let dispatcher = alert_dispatcher();
+    if let Ok(mut state) = dispatcher.inner.lock() {
+        if state.queue.len() >= MAX_PENDING_ALERTS {
+            state.queue.pop_front();
+            state.dropped += 1;
+        }
+        state.queue.push_back(AlertJob {
+            command,
+            code: code.to_string(),
+            payload: text,
+        });
+        dispatcher.cvar.notify_one();
     }
 }
 

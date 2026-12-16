@@ -286,6 +286,60 @@ fn webhook_filter_dead_retry_health_and_metrics() {
             "failer",
             "--prompt",
             "handle",
+            "--webhook-max-retries",
+            "0",
+        ]
+    )
+    .status
+    .success());
+
+    let marker2 = tmp.path().join("auto.marker");
+    let auto_script = tmp.path().join("autoflaky.sh");
+    fs::write(
+        &auto_script,
+        format!(
+            "#!/bin/sh\nif [ ! -f '{}' ]; then touch '{}'; echo fail >&2; exit 1; fi\ncat\n",
+            marker2.display(),
+            marker2.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&auto_script, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(run_cmd(
+        &home,
+        &[
+            "agent",
+            "add",
+            "autoflaky",
+            "--command",
+            auto_script.to_str().unwrap(),
+            "--prompt-mode",
+            "stdin",
+        ]
+    )
+    .status
+    .success());
+    assert!(run_cmd(&home, &["webhook", "init", "--job", "autojob"])
+        .status
+        .success());
+    assert!(run_cmd(
+        &home,
+        &[
+            "job",
+            "add",
+            "autojob",
+            "--schedule",
+            "webhook",
+            "--webhook-source",
+            "okron",
+            "--agent",
+            "autoflaky",
+            "--prompt",
+            "handle",
+            "--webhook-max-retries",
+            "2",
+            "--webhook-retry-backoff",
+            "0",
         ]
     )
     .status
@@ -299,6 +353,12 @@ fn webhook_filter_dead_retry_health_and_metrics() {
         .to_vec();
     let key_dead = fs::read(home.join("secrets/webhook-deadjob.key")).unwrap();
     let key_dead: Vec<u8> = String::from_utf8(key_dead)
+        .unwrap()
+        .trim()
+        .as_bytes()
+        .to_vec();
+    let key_auto = fs::read(home.join("secrets/webhook-autojob.key")).unwrap();
+    let key_auto: Vec<u8> = String::from_utf8(key_auto)
         .unwrap()
         .trim()
         .as_bytes()
@@ -413,6 +473,29 @@ fn webhook_filter_dead_retry_health_and_metrics() {
     let ok = rows.iter().find(|r| r["id"] == "dead-1").unwrap();
     assert_eq!(ok["attempts"], 2);
     assert_eq!(ok["status"], "ok");
+
+    // 自动退避重试：首次失败自动重新入队，第二次成功，无需 manual retry
+    let (code, resp) = signed_post(srv.port, "autojob", "auto-1", &key_auto, br#"{"x":1}"#);
+    assert_eq!(code, 202, "resp: {resp}");
+    wait_for(
+        || {
+            let ev = run_cmd(
+                &home,
+                &["webhook", "events", "--job", "autojob", "--limit", "10"],
+            );
+            let rows: Vec<Value> = serde_json::from_slice(&ev.stdout).unwrap_or_default();
+            rows.iter()
+                .any(|r| r["id"] == "auto-1" && r["status"] == "ok")
+        },
+        Duration::from_secs(6),
+    );
+    let ev = run_cmd(
+        &home,
+        &["webhook", "events", "--job", "autojob", "--limit", "10"],
+    );
+    let rows: Vec<Value> = serde_json::from_slice(&ev.stdout).unwrap();
+    let auto = rows.iter().find(|r| r["id"] == "auto-1").unwrap();
+    assert_eq!(auto["attempts"], 2, "auto retry row: {auto}");
 
     srv.stop();
 }

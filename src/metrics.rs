@@ -97,7 +97,7 @@ pub fn render_prometheus() -> String {
     out.push_str("# TYPE okron_job_enabled gauge\n");
     out.push_str("# HELP okron_job_last_status Last observed job status.\n");
     out.push_str("# TYPE okron_job_last_status gauge\n");
-    for job in jobs::load_all(false) {
+    for job in jobs::load_for_readonly() {
         let Some(name) = job.get("name").and_then(Value::as_str) else {
             continue;
         };
