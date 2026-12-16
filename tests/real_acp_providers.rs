@@ -1062,6 +1062,18 @@ fn real_hermes_acp_end_to_end() {
                 }
             }
             let _ = fs::copy(hermes_home.join("config.yaml"), dst.join("config.yaml"));
+            if let Ok(bytes) = fs::read(okron_home.join("log.jsonl")) {
+                let _ = fs::write(dst.join("okron-log.jsonl"), bytes);
+            }
+            if let Ok(entries) = fs::read_dir(okron_home.join("agents")) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if let Some(name) = path.file_name() {
+                        let _ =
+                            fs::copy(&path, dst.join(format!("agent-{}", name.to_string_lossy())));
+                    }
+                }
+            }
             eprintln!("kept hermes logs at {}", dst.display());
         }
     }
