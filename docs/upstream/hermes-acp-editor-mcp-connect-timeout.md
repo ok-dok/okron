@@ -85,3 +85,10 @@ config.update(connect_timeout=5, timeout=30, lazy=False)
 - 幂等脚本：`~/.hermes/local-patches/hermes-acp-mcp-connect-timeout.py`（`status` / `apply` / `revert`，改动前自动备份到 `~/.hermes/local-patches/backups/`）。**Bundle 每次升级都会覆盖 site-packages，升级后需重跑 `apply`**（`status` 返回 1 即未打）。
 - 验证：同一套 ACP 端到端用例（4 轮：首轮调工具 → 复用会话 → 慢轮取消 → 新一轮热加载 hub）改前必然 SKIP/失败，改后连续两轮全绿（141s / 113s），首轮即通过；宿主日志只剩 `registered 6 tool(s)`，`CancelledError` 与 `acp_mcp_discovery_failed` 消失。
 
+## v1.0.5 复验（2026-12-17）
+
+- 本机安装目录 `~/.hermes/hermes-agent` 的 `HEAD` 为 `e84079c39520fd83a678a41cbeaab2c01dc4c114`，与远端 `v1.0.5` tag 指向的提交一致。`hermes --version` 仍显示 `v1.0.4+1498.ge84079c`，是因为本地仓库尚未拉取 `v1.0.5` tag，git describe 回退到旧 tag。
+- **源码中仍有 5s 硬限制**：`gateway/session_local_mcp.py::_configs()` 第 141 行仍是 `config.update(connect_timeout=5, timeout=30, lazy=False)`，本机未打本地补丁。v1.0.5 的 `_borrowed` 改用 `_Held` 在会话/查看者存活期间尝试复用连接，但 `rebind_editor_mcp()` 每次绑定仍会先调用 `_disconnect()` 再做 `partial=True` 的 eager discovery；如果连接在 discovery 后被释放，执行轮仍会重新连接，每次连接都受 5s 限制。若 discovery 超时，server 会被 warning 后**静默从冻结 manifest 中剔除**，模型看不到工具；若 discovery 成功而执行前重连超时，则仍是 `acp_mcp_discovery_failed`。
+- 本机单次实跑 `OKRON_TEST_KEEP=1 cargo test --test real_acp_providers real_hermes_acp_end_to_end -- --nocapture`：**attempt 1 即通过（21.12s）**。宿主日志显示 `editor_okron_...` 两次启动分别约 0.79s 与 0.04s，均成功 `registered 6 tool(s) from 1 server(s)`；`agent.log` / `errors.log` 未出现 `CancelledError`、`acp_mcp_discovery_failed` 或 `Failed to connect to MCP server`。说明在当前冷启动耗时远低于 5s 的机器上 v1.0.5 可以正常通过，但 5s 超时引发的慢启动风险（尤其 debug 二进制冷启动、机器繁忙或 npx/容器类 MCP server）仍然存在，上游修复建议不变。
+
+
