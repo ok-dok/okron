@@ -3,8 +3,9 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -38,13 +39,43 @@ fn spawn_hub(home: &Path, profile: &str) -> Child {
         .unwrap()
 }
 
-fn rpc(stdin: &mut impl Write, reader: &mut impl BufRead, req: Value) -> Value {
+fn rpc(stdin: &mut impl Write, reader: &mut BufReader<ChildStdout>, req: Value) -> Value {
     writeln!(stdin, "{req}").unwrap();
     stdin.flush().unwrap();
+    // 防止未来回归导致测试无限挂起：先 poll 管道最多 10s。
+    while reader.buffer().is_empty() {
+        let mut pfd = libc::pollfd {
+            fd: reader.get_ref().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 10_000) };
+        if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        assert!(rc > 0, "timed out waiting for hub response to {req}");
+        // 有数据、EOF 或错误时都离开 poll，交给 read_line 读取或报错。
+        break;
+    }
     let mut line = String::new();
     let n = reader.read_line(&mut line).unwrap();
     assert!(n > 0, "hub closed stdout unexpectedly");
     serde_json::from_str(&line).unwrap()
+}
+
+fn wait_child_timeout(child: &mut Child, timeout: Duration) -> std::process::ExitStatus {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child did not exit within {timeout:?}");
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 #[test]
@@ -258,7 +289,7 @@ print(json.dumps({
     assert_eq!(sampled["result"]["content"][0]["text"], "SAMPLE:sampled:hi");
 
     drop(stdin);
-    let status = child.wait().unwrap();
+    let status = wait_child_timeout(&mut child, Duration::from_secs(8));
     assert!(status.success());
 
     let probe = run_cmd(&home, &["doctor", "--probe"]);
@@ -516,7 +547,7 @@ fn oauth_client_credentials_refresh_and_hub_http() {
     assert_eq!(call["result"]["content"][0]["text"], "http-ok");
 
     drop(stdin);
-    let _ = child.wait();
+    let _ = wait_child_timeout(&mut child, Duration::from_secs(8));
     stop.store(true, Ordering::SeqCst);
     let _ = TcpStream::connect(("127.0.0.1", port));
     let _ = server.join();

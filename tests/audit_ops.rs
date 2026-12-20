@@ -85,6 +85,22 @@ fn audit_export_filters_time_rotations_and_fields() {
     assert_eq!(arr.len(), 4);
     assert_eq!(arr[0]["gate"], "old");
 
+    let summary = run_cmd(&home, &["audit", "summary", "--since", "1h"]);
+    assert!(
+        summary.status.success(),
+        "audit summary failed: {}",
+        String::from_utf8_lossy(&summary.stderr)
+    );
+    let sum: Value = serde_json::from_slice(&summary.stdout).unwrap();
+    assert_eq!(sum["total"], 3);
+    assert_eq!(sum["by_kind"]["alert"], 2);
+    assert_eq!(sum["by_kind"]["run"], 1);
+    assert_eq!(sum["alerts_by_code"]["circuit_open"], 1);
+    assert_eq!(sum["alerts_by_code"]["webhook_failed"], 1);
+    assert_eq!(sum["jobs"]["j1"]["error"], 1);
+    assert!(sum["since"].as_str().is_some());
+    assert!(sum["until"].as_str().is_some());
+
     let bad = run_cmd(&home, &["audit", "export", "--since", "not-a-time"]);
     assert_eq!(bad.status.code(), Some(2));
     let bad_job = run_cmd(&home, &["audit", "export", "--job", "../escape"]);

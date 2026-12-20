@@ -155,7 +155,7 @@ pub enum Commands {
 
     /// 导出与过滤审计日志（log.jsonl 及轮转备份）
     #[command(
-        after_help = "示例:\n  okron audit export --since 24h --kind alert\n  okron audit export --code circuit_open --gate inbox --limit 50\n  okron audit export --since 2026-12-01T00:00 --pretty"
+        after_help = "示例:\n  okron audit export --since 24h --kind alert\n  okron audit export --code circuit_open --gate inbox --limit 50\n  okron audit export --since 2026-12-01T00:00 --pretty\n  okron audit summary --since 24h"
     )]
     Audit {
         #[command(subcommand)]
@@ -695,6 +695,15 @@ pub enum AuditCommands {
         /// 输出格式化 JSON 数组而不是 JSON Lines
         #[arg(long)]
         pretty: bool,
+    },
+    /// 按时间范围聚合审计日志（kind / 告警码 / 门控 / 任务 / 调用 / Hub 动作）
+    Summary {
+        /// 起始时间：相对时长（30s/15m/2h/7d）或本地/RFC3339 时间
+        #[arg(long)]
+        since: Option<String>,
+        /// 结束时间：本地/RFC3339 时间
+        #[arg(long)]
+        until: Option<String>,
     },
 }
 
@@ -2667,6 +2676,48 @@ where
             0
         }
         Commands::Audit { cmd } => match cmd {
+            AuditCommands::Summary { since, until } => {
+                let now = Local::now();
+                let parse_bound =
+                    |raw: Option<String>| -> Result<Option<chrono::DateTime<Local>>, String> {
+                        match raw {
+                            Some(text) => crate::audit::parse_time_bound(&text, now).map(Some),
+                            None => Ok(None),
+                        }
+                    };
+                let since_dt = match parse_bound(since) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        eprintln!("okron: {err}");
+                        return 2;
+                    }
+                };
+                let until_dt = match parse_bound(until) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        eprintln!("okron: {err}");
+                        return 2;
+                    }
+                };
+                let filter = crate::audit::AuditFilter {
+                    since: since_dt,
+                    until: until_dt,
+                    ..crate::audit::AuditFilter::default()
+                };
+                match crate::audit::summary(&filter) {
+                    Ok(value) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&value).unwrap_or_default()
+                        );
+                        0
+                    }
+                    Err(err) => {
+                        eprintln!("okron: {err}");
+                        1
+                    }
+                }
+            }
             AuditCommands::Export {
                 since,
                 until,

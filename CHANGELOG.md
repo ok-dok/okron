@@ -28,6 +28,10 @@
 - **路径过滤扩展与文档**：递归提取 `commits[].added/modified/removed`、`files`、`changes`、`path/filename/new_path/old_path` 等字段；明确不含文件列表的平台事件应使用 gate 兜底。
 - **观测只读与 doctor 增强**：`okron metrics` 使用只读任务加载不产生告警写入；`okron doctor` 显示 Provider 版本以及 systemd/launchd 用户级/系统级服务单元状态。
 
+### 审计汇总（后续迭代）
+
+- **`okron audit summary [--since <time>] [--until <time>]`**：按时间范围聚合审计日志，输出 `total`、`by_kind`、`alerts_by_code`、`gates`（按 decision 统计）、`jobs`（按 status 统计）、`calls`（ok/error）与 `hub_actions`，便于值班复盘与后续控制面接入。
+
 ### Webhook 死信运维与重试抖动
 
 - **事件状态过滤**：`okron webhook events --status <status>` 可按 `dead` / `queued` / `ok` 等精确状态过滤最近投递记录。

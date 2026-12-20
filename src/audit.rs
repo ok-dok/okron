@@ -145,3 +145,95 @@ pub fn export(filter: &AuditFilter) -> Result<Vec<Value>, String> {
     }
     Ok(rows)
 }
+
+fn bump(map: &mut std::collections::BTreeMap<String, u64>, key: &str) {
+    *map.entry(key.to_string()).or_insert(0) += 1;
+}
+
+/// 按 kind / 告警码 / gate 判定 / job 状态 / call 结果聚合审计日志。
+pub fn summary(filter: &AuditFilter) -> Result<Value, String> {
+    let rows = export(&AuditFilter {
+        limit: None,
+        ..filter.clone()
+    })?;
+    let mut by_kind = std::collections::BTreeMap::<String, u64>::new();
+    let mut alerts_by_code = std::collections::BTreeMap::<String, u64>::new();
+    let mut gates =
+        std::collections::BTreeMap::<String, std::collections::BTreeMap<String, u64>>::new();
+    let mut jobs =
+        std::collections::BTreeMap::<String, std::collections::BTreeMap<String, u64>>::new();
+    let mut calls = std::collections::BTreeMap::<String, u64>::new();
+    let mut hub_actions = std::collections::BTreeMap::<String, u64>::new();
+    let mut first_ts: Option<String> = None;
+    let mut last_ts: Option<String> = None;
+
+    for row in &rows {
+        let kind = row.get("kind").and_then(Value::as_str).unwrap_or("unknown");
+        bump(&mut by_kind, kind);
+        if let Some(ts) = row.get("ts").and_then(Value::as_str) {
+            if first_ts.is_none() {
+                first_ts = Some(ts.to_string());
+            }
+            last_ts = Some(ts.to_string());
+        }
+        match kind {
+            "alert" => {
+                if let Some(code) = row.get("code").and_then(Value::as_str) {
+                    bump(&mut alerts_by_code, code);
+                }
+            }
+            "gate" => {
+                if let Some(gate) = row.get("gate").and_then(Value::as_str) {
+                    let decision = row
+                        .get("decision")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    *gates
+                        .entry(gate.to_string())
+                        .or_default()
+                        .entry(decision.to_string())
+                        .or_insert(0) += 1;
+                }
+            }
+            "run" => {
+                if let Some(job) = row.get("job").and_then(Value::as_str) {
+                    let status = row
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    *jobs
+                        .entry(job.to_string())
+                        .or_default()
+                        .entry(status.to_string())
+                        .or_insert(0) += 1;
+                }
+            }
+            "call" => {
+                let key = if row.get("ok").and_then(Value::as_bool) == Some(true) {
+                    "ok"
+                } else {
+                    "error"
+                };
+                bump(&mut calls, key);
+            }
+            "hub" => {
+                if let Some(action) = row.get("action").and_then(Value::as_str) {
+                    bump(&mut hub_actions, action);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(serde_json::json!({
+        "since": first_ts,
+        "until": last_ts,
+        "total": rows.len(),
+        "by_kind": by_kind,
+        "alerts_by_code": alerts_by_code,
+        "gates": gates,
+        "jobs": jobs,
+        "calls": calls,
+        "hub_actions": hub_actions,
+    }))
+}

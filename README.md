@@ -88,6 +88,7 @@ okron doctor                                         # 体检：告警/OAuth 缓
 okron doctor --probe                                 # 额外探测每个 MCP 上游（3s 超时）并输出工具/资源/prompt 数量
 okron audit export --since 24h --kind alert          # 导出过滤后的审计日志（JSON Lines，含轮转文件）
 okron audit export --code circuit_open --limit 50 --pretty
+okron audit summary --since 24h                      # 聚合审计日志（kind/告警码/门控/任务/调用/Hub 动作）
 ```
 
 - 告警钩子接收 `kind=alert` 的 JSON 行（stdin）与 `OKRON_ALERT_CODE` 环境变量；断路器打开、任务失败、Webhook 失败、配置缺陷都会触发。钩子由有界后台队列异步执行（上限 64 条，单次超时 10s，失败不影响主流程），钩子内部再次调用 `okron` 通过 `OKRON_IN_ALERT_HOOK` 防止递归。
