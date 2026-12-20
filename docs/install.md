@@ -173,7 +173,7 @@ hook.example.com {
 - `runs_keep`：每个任务自动保留的 run record 数量（默认 200，0 表示关闭；环境变量 `OKRON_RUNS_KEEP` 可覆盖）。
 - `runs_max_age_days`：按文件年龄自动删除超过 N 天的 run record（默认 0 关闭；环境变量 `OKRON_RUNS_MAX_AGE_DAYS` 可覆盖）。
 - `alert_command`：统一告警钩子命令（环境变量 `OKRON_ALERT_COMMAND` 可覆盖），接收 `log.jsonl` 中 `kind=alert` 的 JSON 行与 `OKRON_ALERT_CODE`，由有界后台队列异步执行。
-- `sampling_command`：MCP Hub 应答上游 `sampling/createMessage` 请求的本地命令（环境变量 `OKRON_HUB_SAMPLING_COMMAND` 可覆盖），JSON 从 stdin 输入并从 stdout 返回结果。
+- `sampling_command`：MCP Hub 应答上游 `sampling/createMessage` 请求的本地命令（环境变量 `OKRON_HUB_SAMPLING_COMMAND` 可覆盖），JSON 从 stdin 输入并从 stdout 返回结果；支持 stdio 上游以及 HTTP 上游在 POST SSE 响应流内发起的采样请求（启用凭据 Broker 时由 Broker 处理 SSE 采样并代发应答）。
 - `broker_socket`：本地凭据 Broker 的 Unix socket 路径（环境变量 `OKRON_BROKER_SOCKET` 可覆盖；默认 socket 路径 `$OKRON_HOME/run/broker.sock`）。设置后 Hub 将 HTTP MCP 请求经 Broker 转发，由 Broker 注入 secrets/OAuth 并刷新令牌；未设置时回退为 Hub 直接读取凭据。
 - `gate_sandbox`：门控执行沙箱模式：`off`（默认）| `auto` | `sandbox-exec` | `bwrap`（环境变量 `OKRON_GATE_SANDBOX` 可覆盖）。启用后门控不能读取 `secrets/` 也不能写任务/门控/MCP 定义与配置，只能写 `state/`、`locks/`、`run/`、`log.jsonl` 与临时目录；后端不可用时 fail-closed。
 

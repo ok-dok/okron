@@ -225,7 +225,7 @@ fn handle_http_mcp(
         .map_err(|e| format!("cannot build broker HTTP client: {e}"))?;
     let resp = client
         .post(url)
-        .headers(headers)
+        .headers(headers.clone())
         .body(body.to_string())
         .send()
         .map_err(|e| {
@@ -247,9 +247,88 @@ fn handle_http_mcp(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let text = resp
-        .text()
-        .map_err(|e| format!("broker upstream body read failed: {e}"))?;
+    let req_id = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("id").cloned());
+    let text = if content_type
+        .to_ascii_lowercase()
+        .contains("text/event-stream")
+    {
+        let mut reader = BufReader::new(resp);
+        let mut raw = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock
+                {
+                    "timeout".to_string()
+                } else {
+                    format!("broker upstream SSE read failed: {e}")
+                }
+            })?;
+            if n == 0 {
+                break;
+            }
+            raw.push_str(&line);
+            let Some(data) = line.trim_start().strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            let Ok(Value::Object(msg)) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                if let Some(server_id) = msg.get("id").cloned() {
+                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                    let reply = match hub::handle_sampling_request(method, &params) {
+                        Ok(result) => {
+                            json!({"jsonrpc": "2.0", "id": server_id, "result": result})
+                        }
+                        Err(err) => json!({
+                            "jsonrpc": "2.0",
+                            "id": server_id,
+                            "error": {"code": -32601, "message": err}
+                        }),
+                    };
+                    let mut reply_headers = headers.clone();
+                    reply_headers
+                        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                    if let Some(ref sid) = session_id {
+                        if let Ok(val) = HeaderValue::from_str(sid) {
+                            reply_headers.insert(HeaderName::from_static("mcp-session-id"), val);
+                        }
+                    }
+                    let reply_req = client.post(url).headers(reply_headers).json(&reply);
+                    let reply_resp = reply_req.send().map_err(|e| {
+                        if e.is_timeout() {
+                            "timeout sending broker sampling reply".to_string()
+                        } else {
+                            format!("broker sampling reply failed: {e}")
+                        }
+                    })?;
+                    let reply_status = reply_resp.status().as_u16();
+                    if !(200..300).contains(&reply_status) {
+                        return Err(format!(
+                            "broker sampling reply returned status {reply_status}"
+                        ));
+                    }
+                }
+                continue;
+            }
+            if req_id.is_some() && msg.get("id") == req_id.as_ref() {
+                break;
+            }
+        }
+        raw
+    } else {
+        resp.text()
+            .map_err(|e| format!("broker upstream body read failed: {e}"))?
+    };
     Ok(json!({
         "ok": true,
         "status": status,

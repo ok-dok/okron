@@ -38,6 +38,12 @@
 - **批量死信重放**：`okron webhook retry --all-dead [--job <name>] [--limit N]` 按 seq 顺序批量将 `dead` 事件重新入队（默认上限 100，1..10000），单事件 `okron webhook retry <id>` 保持兼容。
 - **重试抖动**：任务新增 `webhook_retry_jitter_s`（0..3600，默认 0）及 `--webhook-retry-jitter`；失败重试延迟为 `backoff * 2^(attempt-1) + random(0..jitter)`，避免多任务同时重试造成惊群。事件记录新增 `next_retry_at` 便于排查。
 
+### MCP HTTP Sampling（P2 生态）
+
+- **HTTP POST SSE 采样请求**：HTTP MCP 上游在工具调用的 `text/event-stream` 响应流中发起 `sampling/createMessage` 时，Hub 按事件流读取服务端请求，调用本地 `sampling_command`，并通过独立 POST（携带协议头、会话 ID 与 secrets/OAuth）回传 JSON-RPC 应答，再继续读取直到匹配的最终响应；未配置 sampling command 时回传 `-32601` 错误而非挂起。
+- **Broker 侧转发**：启用 `broker_socket` 时由 Broker 在上游侧解析 SSE 采样请求并执行本地命令/回传应答，Hub 客户端只接收最终响应；继续复用 Broker 注入的 secrets 与 OAuth 头。
+- **解析加固**：SSE 响应解析仅匹配无 `method` 字段且 id 对应的 JSON-RPC 响应，避免与服务端请求 id 冲突；新增 `http_sampling` 端到端测试覆盖直连 SSE 采样往返、会话头、未配置命令错误回传，以及 Broker 模式采样与自定义凭据头。
+
 ### MCP HTTP OAuth 自动发现（P2 生态）
 
 - **无 issuer 自动发现**：`okron mcp add <name> --url <http(s) url> --oauth-client-id <id>` 现可省略 `--oauth-token-url` / `--oauth-issuer`；`okron mcp oauth` / Broker 刷新时自动探测：GET MCP 端点解析 `WWW-Authenticate: Bearer resource_metadata=...`，否则尝试 `/.well-known/oauth-protected-resource<path>` 与 `/.well-known/oauth-protected-resource`，按 `authorization_servers` 拉取授权服务器元数据（OAuth/OIDC discovery），并用进程内 1 小时缓存避免重复探测；发现成功写 `kind=oauth action=discovered` 审计。

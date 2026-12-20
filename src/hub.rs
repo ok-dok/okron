@@ -255,7 +255,7 @@ fn run_command_input(command: &str, input: &str, timeout: Duration) -> Result<St
     Ok(out)
 }
 
-fn handle_sampling_request(method: &str, params: &Value) -> Result<Value, String> {
+pub(crate) fn handle_sampling_request(method: &str, params: &Value) -> Result<Value, String> {
     if method != "sampling/createMessage" {
         return Err(format!("unsupported client request method {method:?}"));
     }
@@ -546,6 +546,36 @@ impl HttpMcpClient {
         Ok(())
     }
 
+    fn send_sampling_reply(&self, reply: &Value, timeout: Duration) -> Result<(), String> {
+        let mut reply_headers = self.headers.clone();
+        reply_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Ok(guard) = self.session_id.lock() {
+            if let Some(ref sid) = *guard {
+                if let Ok(val) = HeaderValue::from_str(sid) {
+                    reply_headers.insert(HeaderName::from_static("mcp-session-id"), val);
+                }
+            }
+        }
+        let req = self
+            .client
+            .post(&self.url)
+            .headers(reply_headers)
+            .timeout(timeout)
+            .json(reply);
+        let resp = req.send().map_err(|e| {
+            if e.is_timeout() {
+                "timeout sending HTTP MCP sampling reply".to_string()
+            } else {
+                format!("HTTP MCP sampling reply failed: {e}")
+            }
+        })?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP MCP sampling reply returned status {status}"));
+        }
+        Ok(())
+    }
+
     fn send_payload(
         &self,
         payload: &Value,
@@ -593,19 +623,79 @@ impl HttpMcpClient {
             .get("mcp-session-id")
             .and_then(|v| v.to_str().ok())
             .map(ToString::to_string);
+        if let Some(sid_hdr) = sid.clone() {
+            if let Ok(mut guard) = self.session_id.lock() {
+                *guard = Some(sid_hdr);
+            }
+        }
         let ctype = resp
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let text = resp.text().map_err(|e| {
-            if e.is_timeout() {
-                "timeout".to_string()
-            } else {
-                format!("HTTP body read failed: {e}")
+        let text = if ctype.to_ascii_lowercase().contains("text/event-stream") {
+            let req_id = payload.get("id").cloned();
+            let mut reader = BufReader::new(resp);
+            let mut raw = String::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::WouldBlock
+                    {
+                        "timeout".to_string()
+                    } else {
+                        format!("HTTP SSE read failed: {e}")
+                    }
+                })?;
+                if n == 0 {
+                    break;
+                }
+                raw.push_str(&line);
+                let Some(data) = line.trim_start().strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data.is_empty() || data == "[DONE]" {
+                    continue;
+                }
+                let Ok(Value::Object(msg)) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                    // 服务端发起请求（如 sampling/createMessage）：处理并通过独立 POST 回传应答。
+                    if let Some(server_id) = msg.get("id").cloned() {
+                        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                        let reply = match handle_sampling_request(method, &params) {
+                            Ok(result) => {
+                                json!({"jsonrpc": "2.0", "id": server_id, "result": result})
+                            }
+                            Err(err) => json!({
+                                "jsonrpc": "2.0",
+                                "id": server_id,
+                                "error": {"code": -32601, "message": err}
+                            }),
+                        };
+                        self.send_sampling_reply(&reply, timeout)?;
+                    }
+                    continue;
+                }
+                if req_id.is_some() && msg.get("id") == req_id.as_ref() {
+                    break;
+                }
             }
-        })?;
+            raw
+        } else {
+            resp.text().map_err(|e| {
+                if e.is_timeout() {
+                    "timeout".to_string()
+                } else {
+                    format!("HTTP body read failed: {e}")
+                }
+            })?
+        };
         Ok((status, sid, ctype, text))
     }
 
@@ -642,7 +732,9 @@ impl HttpMcpClient {
                         continue;
                     }
                     if let Ok(v) = serde_json::from_str::<Value>(payload) {
-                        if v.get("id").and_then(Value::as_i64) == Some(id) {
+                        if v.get("method").is_none()
+                            && v.get("id").and_then(Value::as_i64) == Some(id)
+                        {
                             matched = Some(v);
                             break;
                         }
