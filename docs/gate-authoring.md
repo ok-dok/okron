@@ -38,6 +38,9 @@
 | `basic` | `CHECK_CMD`（可选 `CHECK_REASON`） | 运行命令，stdout 摘要变化时 `run`，否则 `skip` |
 | `git-changes` | `REPO_DIR` | 仓库在上次准入后有新提交时 `run` |
 | `http-json` | `CHECK_URL` | HTTP JSON 响应内容变化时 `run` |
+| `rss-atom` | `FEED_URL`（HTTP/HTTPS/本地路径） | RSS/Atom 条目集合变化时 `run` |
+
+`okron check <gate> --env K=V` 可在试跑时注入额外环境变量（可重复传入），便于离线调试模板与门控脚本。
 
 ## 门控拿到的环境变量
 

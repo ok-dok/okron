@@ -68,10 +68,15 @@ pub enum Commands {
     },
 
     /// 试跑门控脚本（Dry-run）：展示裁决、耗时、跳过计数与注入上下文，不改写任何状态或日志
-    #[command(after_help = "示例:\n  okron check inbox")]
+    #[command(
+        after_help = "示例:\n  okron check inbox\n  okron check inbox --env CHECK_URL=http://127.0.0.1:8080/status\n  okron check feed --env FEED_URL=file:///tmp/feed.xml"
+    )]
     Check {
         /// 门控名称
         gate: String,
+        /// 额外环境变量 K=V（可多次传入，仅本次试跑生效）
+        #[arg(long = "env", value_name = "K=V", action = clap::ArgAction::Append)]
+        env: Option<Vec<String>>,
     },
 
     /// 查看所有门控的放行/跳过率统计表、断路器打开状态及最近告警
@@ -442,7 +447,7 @@ pub enum JobCommands {
     Add {
         /// 任务名称
         name: String,
-        /// 触发方式：5 段 Cron（如 '*/30 * * * *'）、固定间隔（如 'every 15m'）或 'webhook'
+        /// 触发方式：5 段 Cron（如 '*/30 * * * *'）、Cron 宏（@hourly/@daily/@weekly/@monthly/@yearly）、固定间隔（如 'every 15m'）或 'webhook'
         #[arg(long)]
         schedule: String,
         /// Webhook 并发到达策略：queue（逐条排队）| merge（合并批次）| replace（取消旧轮次，需 ACP）
@@ -685,6 +690,9 @@ pub enum RunsCommands {
         /// 每个任务保留的最新记录数量（默认 50）
         #[arg(long, default_value_t = 50, allow_hyphen_values = true)]
         keep: i64,
+        /// 按记录文件 mtime 删除超过 N 天的记录（0=不按时间；默认使用 config runs_max_age_days）
+        #[arg(long = "max-age-days", allow_hyphen_values = true)]
+        max_age_days: Option<i64>,
         /// 仅裁剪指定任务
         #[arg(long)]
         job: Option<String>,
@@ -1572,7 +1580,10 @@ where
                 }
             }
         }
-        Commands::Check { gate: gate_name } => {
+        Commands::Check {
+            gate: gate_name,
+            env,
+        } => {
             let gate_path = match gate::resolve_gate(&gate_name) {
                 Ok(p) => p,
                 Err(err) => {
@@ -1580,8 +1591,29 @@ where
                     return 1;
                 }
             };
+            let mut extra_env = std::collections::HashMap::new();
+            for item in env.unwrap_or_default() {
+                let Some((k, v)) = item.split_once('=') else {
+                    eprintln!("okron: bad --env {item:?} (want K=V)");
+                    return 2;
+                };
+                if k.is_empty() {
+                    eprintln!("okron: bad --env {item:?} (want K=V)");
+                    return 2;
+                }
+                extra_env.insert(k.to_string(), v.to_string());
+            }
             let st = gate::load_gate_state(&gate_name);
-            let verdict = gate::decide(&gate_name, &gate_path, &st, None);
+            let verdict = gate::decide(
+                &gate_name,
+                &gate_path,
+                &st,
+                if extra_env.is_empty() {
+                    None
+                } else {
+                    Some(&extra_env)
+                },
+            );
             println!("gate        : {gate_name}");
             println!(
                 "decision    : {}",
@@ -2440,12 +2472,25 @@ where
             0
         }
         Commands::Runs { cmd } => match cmd {
-            RunsCommands::Prune { keep, job, dry_run } => {
+            RunsCommands::Prune {
+                keep,
+                max_age_days,
+                job,
+                dry_run,
+            } => {
                 if keep < 0 {
                     eprintln!("okron: --keep must be >= 0");
                     return 2;
                 }
-                match jobs::prune_runs(keep as usize, job.as_deref(), dry_run) {
+                let max_age = match max_age_days {
+                    Some(n) if !(0..=3650).contains(&n) => {
+                        eprintln!("okron: --max-age-days must be between 0 and 3650");
+                        return 2;
+                    }
+                    Some(n) => n as u64,
+                    None => core::runs_max_age_days(),
+                };
+                match jobs::prune_runs_with(keep as usize, max_age, job.as_deref(), dry_run) {
                     Ok(result) => {
                         println!(
                             "{}",

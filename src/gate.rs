@@ -568,7 +568,7 @@ pub fn evaluate_gate(
 }
 
 pub fn template_names() -> &'static [&'static str] {
-    &["basic", "git-changes", "http-json"]
+    &["basic", "git-changes", "http-json", "rss-atom"]
 }
 
 fn template_body(template: &str, gate_name: &str) -> Option<String> {
@@ -705,6 +705,78 @@ else:
     state_file.write_text(digest)
     emit(decision="run", reason="HTTP JSON response changed",
          context={"url": url, "body": canonical[:4000]})
+"#
+        }
+        "rss-atom" => {
+            r#"#!/usr/bin/env python3
+"""GATE/1 模板：请求 FEED_URL（HTTP/HTTPS 或本地文件），RSS/Atom 条目变化时返回 run。"""
+import hashlib
+import json
+import os
+import urllib.request
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+
+def emit(**kw):
+    print(json.dumps({"v": 1, **kw}))
+
+
+feed = os.environ.get("FEED_URL", "").strip()
+if not feed:
+    emit(decision="skip", reason="FEED_URL is not set")
+    raise SystemExit(0)
+
+try:
+    if feed.startswith(("http://", "https://")):
+        req = urllib.request.Request(feed, headers={"User-Agent": "okron-gate/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read(2 * 1024 * 1024)
+    else:
+        path = feed[7:] if feed.startswith("file://") else feed
+        raw = Path(path).expanduser().read_bytes()
+except Exception as exc:
+    emit(decision="run", reason=f"feed fetch failed: {exc}")
+    raise SystemExit(0)
+
+try:
+    root = ET.fromstring(raw)
+except Exception as exc:
+    emit(decision="run", reason=f"feed parse failed: {exc}")
+    raise SystemExit(0)
+
+
+def child_text(node, name):
+    for child in list(node):
+        if child.tag.rsplit("}", 1)[-1] == name:
+            return (child.text or child.attrib.get("href") or "").strip()
+    return ""
+
+
+entries = []
+for node in root.iter():
+    if node.tag.rsplit("}", 1)[-1] in ("item", "entry"):
+        entries.append({
+            "title": child_text(node, "title"),
+            "link": child_text(node, "link") or child_text(node, "id"),
+            "updated": child_text(node, "updated") or child_text(node, "pubDate"),
+        })
+if not entries:
+    emit(decision="skip", reason="feed has no entries")
+    raise SystemExit(0)
+
+canonical = json.dumps(entries, sort_keys=True, ensure_ascii=False)
+digest = hashlib.sha256(canonical.encode()).hexdigest()
+state_dir = Path(os.environ.get("GATE_STATE", "/tmp")) / "gate-templates"
+state_dir.mkdir(parents=True, exist_ok=True)
+state_file = state_dir / f"{os.environ.get('GATE_NAME', 'gate')}.rss-atom.txt"
+previous = state_file.read_text() if state_file.is_file() else ""
+if previous == digest:
+    emit(decision="skip", reason="feed entries unchanged")
+else:
+    state_file.write_text(digest)
+    emit(decision="run", reason=f"{len(entries)} feed entries changed",
+         context={"feed": feed, "entries": entries[:10]})
 "#
         }
         _ => return None,

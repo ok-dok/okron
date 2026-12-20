@@ -234,8 +234,18 @@ fn normalize_config_value(key: &str, raw: &str) -> Result<Value, String> {
             }
             Ok(json!(n))
         }
+        "runs_max_age_days" => {
+            let n: i64 = raw
+                .trim()
+                .parse()
+                .map_err(|_| "runs_max_age_days must be a non-negative integer".to_string())?;
+            if !(0..=3650).contains(&n) {
+                return Err("runs_max_age_days must be between 0 and 3650".to_string());
+            }
+            Ok(json!(n))
+        }
         _ => Err(format!(
-            "unknown config key {key:?} (supported: alert_command, runs_keep, sampling_command)"
+            "unknown config key {key:?} (supported: alert_command, runs_keep, runs_max_age_days, sampling_command)"
         )),
     }
 }
@@ -251,9 +261,12 @@ pub fn config_set(key: &str, raw: &str) -> Result<Map<String, Value>, String> {
 }
 
 pub fn config_unset(key: &str) -> Result<Map<String, Value>, String> {
-    if !matches!(key, "alert_command" | "runs_keep" | "sampling_command") {
+    if !matches!(
+        key,
+        "alert_command" | "runs_keep" | "runs_max_age_days" | "sampling_command"
+    ) {
         return Err(format!(
-            "unknown config key {key:?} (supported: alert_command, runs_keep, sampling_command)"
+            "unknown config key {key:?} (supported: alert_command, runs_keep, runs_max_age_days, sampling_command)"
         ));
     }
     let mut map = config_load();
@@ -279,6 +292,22 @@ pub fn runs_keep() -> usize {
         .filter(|n| *n >= 0)
         .map(|n| n as usize)
         .unwrap_or(200)
+}
+
+pub fn runs_max_age_days() -> u64 {
+    if let Some(raw) = env_value("OKRON_RUNS_MAX_AGE_DAYS") {
+        if let Ok(n) = raw.trim().parse::<i64>() {
+            if n >= 0 {
+                return n as u64;
+            }
+        }
+    }
+    config_load()
+        .get("runs_max_age_days")
+        .and_then(Value::as_i64)
+        .filter(|n| *n >= 0)
+        .map(|n| n as u64)
+        .unwrap_or(0)
 }
 
 pub fn alert_command() -> Option<String> {
@@ -925,10 +954,18 @@ fn parse_cron_field(text: &str, lo: u32, hi: u32) -> Result<BTreeSet<u32>, Strin
 }
 
 pub fn parse_cron(expr: &str) -> Result<ParsedCron, String> {
-    let fields: Vec<&str> = expr.split_whitespace().collect();
+    let expanded = match expr.trim() {
+        "@yearly" | "@annually" => "0 0 1 1 *",
+        "@monthly" => "0 0 1 * *",
+        "@weekly" => "0 0 * * 0",
+        "@daily" | "@midnight" => "0 0 * * *",
+        "@hourly" => "0 * * * *",
+        other => other,
+    };
+    let fields: Vec<&str> = expanded.split_whitespace().collect();
     if fields.len() != 5 {
         return Err(format!(
-            "need 5 cron fields, got {}: {expr:?}",
+            "need 5 cron fields or a macro (@hourly/@daily/@weekly/@monthly/@yearly), got {}: {expr:?}",
             fields.len()
         ));
     }

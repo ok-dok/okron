@@ -555,11 +555,6 @@ fn notify(job: &Map<String, Value>, record: &Map<String, Value>) {
         return;
     };
     let payload = serde_json::to_string(record).unwrap_or_default();
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", cmd_str])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
     let job_name = job.get("name").and_then(Value::as_str).unwrap_or("");
     let run_id = record.get("run_id").and_then(Value::as_str).unwrap_or("");
     let status = record.get("status").and_then(Value::as_str).unwrap_or("");
@@ -567,31 +562,67 @@ fn notify(job: &Map<String, Value>, record: &Map<String, Value>) {
         .get("exit")
         .map(|v| v.to_string())
         .unwrap_or_else(|| "null".to_string());
-    for prefix in ["OKRON", "OKCRON", "OKDO"] {
-        cmd.env(format!("{prefix}_JOB"), job_name);
-        cmd.env(format!("{prefix}_RUN_ID"), run_id);
-        cmd.env(format!("{prefix}_STATUS"), status);
-        cmd.env(format!("{prefix}_EXIT"), &exit);
-    }
-    if let Ok(mut child) = cmd.spawn() {
-        if let Some(mut stdin_pipe) = child.stdin.take() {
-            let _ = stdin_pipe.write_all(payload.as_bytes());
-            let _ = stdin_pipe.write_all(b"\n");
+    let mut success = false;
+    for attempt in 1..=3u32 {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", cmd_str])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for prefix in ["OKRON", "OKCRON", "OKDO"] {
+            cmd.env(format!("{prefix}_JOB"), job_name);
+            cmd.env(format!("{prefix}_RUN_ID"), run_id);
+            cmd.env(format!("{prefix}_STATUS"), status);
+            cmd.env(format!("{prefix}_EXIT"), &exit);
         }
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(20));
+        let ok = match cmd.spawn() {
+            Ok(mut child) => {
+                if let Some(mut stdin_pipe) = child.stdin.take() {
+                    let _ = stdin_pipe.write_all(payload.as_bytes());
+                    let _ = stdin_pipe.write_all(b"\n");
                 }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
+                let deadline = Instant::now() + Duration::from_secs(30);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(st)) => break st.success(),
+                        Ok(None) if Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        _ => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break false;
+                        }
+                    }
                 }
             }
+            Err(_) => false,
+        };
+        if ok {
+            success = true;
+            break;
         }
+        if attempt < 3 {
+            core::append_log(json!({
+                "kind": "notify",
+                "action": "retry",
+                "job": job_name,
+                "run_id": run_id,
+                "attempt": attempt,
+            }));
+            thread::sleep(Duration::from_millis(200 * u64::from(attempt)));
+        }
+    }
+    if !success {
+        core::emit_alert(
+            "notify_failed",
+            json!({
+                "job": job_name,
+                "run_id": run_id,
+                "status": status,
+                "attempts": 3,
+            }),
+        );
     }
 }
 
@@ -1053,10 +1084,11 @@ pub fn lock_stale_seconds(job: &Map<String, Value>) -> f64 {
 
 pub fn auto_prune_runs(job: Option<&str>) {
     let keep = core::runs_keep();
-    if keep == 0 {
+    let max_age_days = core::runs_max_age_days();
+    if keep == 0 && max_age_days == 0 {
         return;
     }
-    let _ = prune_runs(keep, job, false);
+    let _ = prune_runs_with(keep, max_age_days, job, false);
 }
 
 pub fn tick(
@@ -1149,9 +1181,23 @@ pub fn prune_runs(
     job: Option<&str>,
     dry_run: bool,
 ) -> Result<Map<String, Value>, String> {
+    prune_runs_with(keep, 0, job, dry_run)
+}
+
+pub fn prune_runs_with(
+    keep: usize,
+    max_age_days: u64,
+    job: Option<&str>,
+    dry_run: bool,
+) -> Result<Map<String, Value>, String> {
     if let Some(j) = job {
         validate_job_name(j)?;
     }
+    let cutoff = if max_age_days > 0 {
+        Some(std::time::SystemTime::now() - Duration::from_secs(max_age_days.saturating_mul(86400)))
+    } else {
+        None
+    };
     let base = core::home().join("runs");
     let roots: Vec<PathBuf> = if let Some(j) = job {
         vec![base.join(j)]
@@ -1190,8 +1236,12 @@ pub fn prune_runs(
             })
             .collect();
         files.sort_by_key(|a| std::cmp::Reverse(a.1));
-        kept += files.len().min(keep);
-        for (path, _, sz) in files.into_iter().skip(keep) {
+        for (idx, (path, mtime, sz)) in files.into_iter().enumerate() {
+            let too_old = cutoff.map(|limit| mtime < limit).unwrap_or(false);
+            if idx < keep && !too_old {
+                kept += 1;
+                continue;
+            }
             freed += sz;
             if !dry_run {
                 let _ = fs::remove_file(&path);
@@ -1208,6 +1258,7 @@ pub fn prune_runs(
         "kept": kept,
         "removed": removed,
         "bytes": freed,
+        "max_age_days": max_age_days,
         "dry_run": dry_run,
     })
     .as_object()

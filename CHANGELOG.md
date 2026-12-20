@@ -28,6 +28,13 @@
 - **路径过滤扩展与文档**：递归提取 `commits[].added/modified/removed`、`files`、`changes`、`path/filename/new_path/old_path` 等字段；明确不含文件列表的平台事件应使用 gate 兜底。
 - **观测只读与 doctor 增强**：`okron metrics` 使用只读任务加载不产生告警写入；`okron doctor` 显示 Provider 版本以及 systemd/launchd 用户级/系统级服务单元状态。
 
+### 调度可靠性与门控工具链（后续迭代）
+
+- **Cron 宏**：调度表达式支持 `@hourly` / `@daily` / `@midnight` / `@weekly` / `@monthly` / `@yearly` / `@annually`，与 5 段 Cron 等价解析。
+- **runs 年龄保留**：新增配置 `runs_max_age_days`（环境变量 `OKRON_RUNS_MAX_AGE_DAYS`）与 `runs prune --max-age-days N`，按文件 mtime 删除过期 run record，可与 `runs_keep` 同时生效。
+- **通知可靠性**：`notify_command` 失败自动重试至多 3 次（带退避并记录 `kind=notify action=retry`），全部失败触发 `notify_failed` 告警。
+- **门控试跑与模板**：`okron check <gate> --env K=V` 支持注入额外环境变量；新增 `rss-atom` 门控模板（`FEED_URL` 的 RSS/Atom 条目变化检测），模板库达到 4 个。
+
 ### 后续迭代（审计导出与排除过滤）
 
 - **审计日志导出**：新增 `okron audit export`，按 `--since/--until`（相对时长或本地/RFC3339）、`--kind`、`--job`、`--gate`、`--code` 过滤，按时间先后读取 `log.jsonl` 与轮转备份，支持 `--limit` 与 `--pretty` JSON 数组输出。

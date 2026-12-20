@@ -123,6 +123,7 @@ ENTRYPOINT ["okron"]
 `$OKRON_HOME/config.json`（0600）保存运维配置，可用 `okron config show|set|unset` 管理：
 
 - `runs_keep`：每个任务自动保留的 run record 数量（默认 200，0 表示关闭；环境变量 `OKRON_RUNS_KEEP` 可覆盖）。
+- `runs_max_age_days`：按文件年龄自动删除超过 N 天的 run record（默认 0 关闭；环境变量 `OKRON_RUNS_MAX_AGE_DAYS` 可覆盖）。
 - `alert_command`：统一告警钩子命令（环境变量 `OKRON_ALERT_COMMAND` 可覆盖），接收 `log.jsonl` 中 `kind=alert` 的 JSON 行与 `OKRON_ALERT_CODE`，由有界后台队列异步执行。
 - `sampling_command`：MCP Hub 应答上游 `sampling/createMessage` 请求的本地命令（环境变量 `OKRON_HUB_SAMPLING_COMMAND` 可覆盖），JSON 从 stdin 输入并从 stdout 返回结果。
 

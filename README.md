@@ -81,6 +81,7 @@ okron completions --install      # 自动识别 zsh/bash/fish 并安装 Tab 命�
 ```bash
 okron config show                                    # 查看 $OKRON_HOME/config.json（0600）
 okron config set runs_keep 200                       # 每个任务自动保留最近 200 条 run record（0=关闭）
+okron config set runs_max_age_days 30                # 同时删除超过 30 天的旧 run record（0=关闭）
 okron config set alert_command 'cat >> ~/okron-alerts.jsonl'  # 统一告警钩子（JSON 行写入 stdin）
 okron metrics                                        # Prometheus 文本指标（gates/jobs/webhook/OAuth/MCP/告警队列）
 okron doctor                                         # 体检：告警/OAuth 缓存、runs、服务单元、Webhook 积压与 Provider 可用性
@@ -99,8 +100,12 @@ okron audit export --code circuit_open --limit 50 --pretty
 okron gate init basic --name my-check        # 运行 CHECK_CMD，输出变化才放行
 okron gate init git-changes --name repo-watch # REPO_DIR 在上次准入后有新提交才放行
 okron gate init http-json --name site-watch   # CHECK_URL 的 JSON 响应变化才放行
+okron gate init rss-atom --name feed-watch    # FEED_URL 的 RSS/Atom 条目变化才放行
 okron check my-check
+okron check feed-watch --env FEED_URL=file:///tmp/feed.xml  # 试跑时注入环境变量
 ```
+
+调度支持 Cron 宏 `@hourly` / `@daily` / `@weekly` / `@monthly` / `@yearly`；`notify_command` 失败会自动重试至多 3 次，全部失败记录 `notify_failed` 告警；`runs prune --max-age-days N` 可按文件年龄裁剪旧记录。
 
 内置 harness preset，等价的原始命令如下：
 
