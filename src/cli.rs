@@ -230,8 +230,14 @@ pub enum Commands {
     Init,
 
     /// 环境与运行健康体检：检查目录可写性、密钥 0600 权限、定时器心跳、Webhook 服务与损坏配置
-    #[command(after_help = "示例:\n  okron doctor")]
-    Doctor,
+    #[command(
+        after_help = "示例:\n  okron doctor\n  okron doctor --probe    # 额外探测每个 MCP 上游连通性"
+    )]
+    Doctor {
+        /// 额外探测每个已启用 MCP 上游的连通性与工具/资源/提示数量
+        #[arg(long)]
+        probe: bool,
+    },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -1235,7 +1241,80 @@ fn service_units_status() -> String {
     }
 }
 
-fn cmd_doctor() -> i32 {
+fn oauth_cache_summary(home: &Path) -> String {
+    let mut total = 0usize;
+    let mut valid = 0usize;
+    let mut refreshable = 0usize;
+    let mut expired = 0usize;
+    let mut invalid = Vec::new();
+    let Ok(entries) = fs::read_dir(home.join("secrets")) else {
+        return "none".to_string();
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.ends_with(".oauth.json"))
+        })
+        .collect();
+    paths.sort();
+    for path in paths {
+        total += 1;
+        let parsed = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        let Some(obj) = parsed.as_ref().and_then(Value::as_object) else {
+            invalid.push(
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            );
+            continue;
+        };
+        let has_access = obj
+            .get("access_token")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        let expires_at = obj.get("expires_at").and_then(Value::as_i64).unwrap_or(0);
+        let has_refresh = obj
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if has_access && (expires_at == 0 || expires_at > now + 30) {
+            valid += 1;
+        } else if has_refresh {
+            refreshable += 1;
+        } else {
+            expired += 1;
+        }
+    }
+    if total == 0 {
+        return "none".to_string();
+    }
+    let mut parts = Vec::new();
+    if valid > 0 {
+        parts.push(format!("{valid} valid"));
+    }
+    if refreshable > 0 {
+        parts.push(format!("{refreshable} expired (refreshable)"));
+    }
+    if expired > 0 {
+        parts.push(format!("⚠ {expired} expired (login required)"));
+    }
+    if !invalid.is_empty() {
+        parts.push(format!("⚠ invalid cache: {}", invalid.join(", ")));
+    }
+    parts.join(", ")
+}
+
+fn cmd_doctor(probe_mcp: bool) -> i32 {
     let _ = core::ensure_dirs();
     let home = core::home();
     let exe = env::current_exe()
@@ -1318,6 +1397,23 @@ fn cmd_doctor() -> i32 {
     }
 
     println!("webhook : {}", webhook::doctor_summary());
+    println!("oauth   : {}", oauth_cache_summary(&home));
+    if probe_mcp {
+        for spec in mcp::load_all(false) {
+            let Some(name) = spec.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            match hub::probe_server(name, Some(3.0)) {
+                Ok(info) => println!(
+                    "mcp-probe: {name} ok tools={} resources={} prompts={}",
+                    info.get("tools").and_then(Value::as_u64).unwrap_or(0),
+                    info.get("resources").and_then(Value::as_u64).unwrap_or(0),
+                    info.get("prompts").and_then(Value::as_u64).unwrap_or(0),
+                ),
+                Err(err) => println!("mcp-probe: {name} ⚠ {err}"),
+            }
+        }
+    }
     let alert_cmd = core::alert_command();
     let alert_source = if env::var("OKRON_ALERT_COMMAND")
         .ok()
@@ -2396,6 +2492,6 @@ where
             print!("{}", metrics::render_prometheus());
             0
         }
-        Commands::Doctor => cmd_doctor(),
+        Commands::Doctor { probe } => cmd_doctor(probe),
     }
 }

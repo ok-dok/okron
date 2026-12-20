@@ -91,6 +91,7 @@ TOOLS = [
 _EXTENDED = bool(os.environ.get("FAKE_EXTENDED"))
 _SAMPLE = bool(os.environ.get("FAKE_SAMPLE"))
 _CRASH_MARKER = os.environ.get("FAKE_CRASH_MARKER")
+_TOOL_CHANGE_MARKER = os.environ.get("FAKE_TOOL_CHANGE_MARKER")
 
 if _SAMPLE:
     TOOLS.append({
@@ -100,6 +101,14 @@ if _SAMPLE:
             "type": "object",
             "properties": {"prompt": {"type": "string"}},
         },
+        "annotations": {"readOnlyHint": True},
+    })
+if _TOOL_CHANGE_MARKER:
+    _tool_name = "after_crash" if os.path.exists(_TOOL_CHANGE_MARKER) else "before_crash"
+    TOOLS.append({
+        "name": _tool_name,
+        "description": "Tool name changes after reconnect.",
+        "inputSchema": {"type": "object", "properties": {}},
         "annotations": {"readOnlyHint": True},
     })
 if _CRASH_MARKER:

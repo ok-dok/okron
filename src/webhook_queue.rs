@@ -4,6 +4,7 @@ use crate::core;
 use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
+use std::collections::{hash_map::Entry, HashMap};
 use std::ffi::CString;
 use std::fmt;
 use std::fs;
@@ -621,6 +622,25 @@ impl WebhookQueue {
             }
         }
         Ok((queued, running, terminal))
+    }
+
+    pub fn status_counts(&self) -> Result<HashMap<String, usize>, WebhookQueueError> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare("SELECT status, COUNT(*) AS n FROM events GROUP BY status")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (status, count) = row?;
+            match out.entry(status) {
+                Entry::Occupied(mut e) => *e.get_mut() += count.max(0) as usize,
+                Entry::Vacant(e) => {
+                    e.insert(count.max(0) as usize);
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn release(&self, job: &str, ids: &[String]) -> Result<(), WebhookQueueError> {

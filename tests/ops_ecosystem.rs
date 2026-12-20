@@ -88,6 +88,11 @@ fn config_alert_metrics_and_gate_templates() {
         "okron_gate_circuit_open{gate=\"broken\"} 1",
         "okron_job_enabled",
         "okron_webhook_queue_events{status=\"queued\"}",
+        "# TYPE okron_webhook_events gauge",
+        "okron_webhook_dead_events 0",
+        "okron_alert_hook_dropped_total 0",
+        "okron_mcp_upstream_failures_total 0",
+        "okron_oauth_refresh_failures_total 0",
         "okron_webhook_service_running",
     ] {
         assert!(m.contains(needle), "metrics missing {needle:?}:\n{m}");
@@ -101,12 +106,16 @@ fn config_alert_metrics_and_gate_templates() {
         "runs    :",
         "services:",
         "providers",
+        "oauth   : none",
     ] {
         assert!(
             doc_out.contains(needle),
             "doctor missing {needle:?}: {doc_out}"
         );
     }
+    let probe_doc = run_cmd(&home, &["doctor", "--probe"]);
+    assert!(probe_doc.status.success());
+    assert!(String::from_utf8_lossy(&probe_doc.stdout).contains("oauth   : none"));
 
     // 三个内置门控模板
     for (tpl, name) in [

@@ -397,6 +397,13 @@ fn status_phrase(code: u16) -> &'static str {
     }
 }
 
+fn escape_prom_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
 fn write_raw_response(stream: &mut TcpStream, code: u16, content_type: &str, body: &str) {
     let resp = format!(
         "HTTP/1.1 {code} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -635,16 +642,33 @@ fn handle_connection(
             }
             "/metrics" => {
                 let (queued, running, terminal) = queue.counts().unwrap_or((0, 0, 0));
+                let status_counts = queue.status_counts().unwrap_or_default();
+                let mut statuses: Vec<(&String, &usize)> = status_counts.iter().collect();
+                statuses.sort_by(|a, b| a.0.cmp(b.0));
+                let mut status_lines = String::new();
+                for (status, count) in statuses {
+                    status_lines.push_str(&format!(
+                        "okron_webhook_events{{status=\"{}\"}} {count}\n",
+                        escape_prom_label(status)
+                    ));
+                }
                 let body = format!(
                     "# HELP okron_webhook_queue_events Current webhook event counts by state.\n\
                      # TYPE okron_webhook_queue_events gauge\n\
                      okron_webhook_queue_events{{status=\"queued\"}} {queued}\n\
                      okron_webhook_queue_events{{status=\"running\"}} {running}\n\
                      okron_webhook_queue_events{{status=\"terminal\"}} {terminal}\n\
+                     # HELP okron_webhook_events Webhook events by exact status.\n\
+                     # TYPE okron_webhook_events gauge\n\
+                     {status_lines}\
+                     # HELP okron_webhook_dead_events Dead-letter webhook events.\n\
+                     # TYPE okron_webhook_dead_events gauge\n\
+                     okron_webhook_dead_events {}\n\
                      # TYPE okron_webhook_service_up gauge\n\
                      okron_webhook_service_up 1\n\
                      # TYPE okron_build_info gauge\n\
                      okron_build_info{{version=\"{}\"}} 1\n",
+                    status_counts.get("dead").copied().unwrap_or(0),
                     env!("CARGO_PKG_VERSION")
                 );
                 write_raw_response(&mut stream, 200, "text/plain; version=0.0.4", &body);

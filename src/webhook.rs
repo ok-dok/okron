@@ -182,9 +182,24 @@ pub fn doctor_summary() -> String {
     };
     let svc_part = if running { "running" } else { "stopped" };
     let q_part = if db_path.exists() {
-        match open_queue().and_then(|q| q.counts().map_err(|e| e.to_string())) {
-            Ok((queued, running_cnt, terminal)) => {
-                format!("queued={queued} running={running_cnt} history={terminal}")
+        match open_queue().and_then(|q| q.status_counts().map_err(|e| e.to_string())) {
+            Ok(counts) => {
+                let queued = counts.get("queued").copied().unwrap_or(0);
+                let running_cnt = counts.get("running").copied().unwrap_or(0);
+                let dead = counts.get("dead").copied().unwrap_or(0);
+                let terminal: usize = counts
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != "queued" && k.as_str() != "running")
+                    .map(|(_, n)| *n)
+                    .sum();
+                let mut text = format!("queued={queued} running={running_cnt} history={terminal}");
+                if dead > 0 {
+                    text.push_str(&format!(" dead={dead}"));
+                }
+                if queued > 100 {
+                    text.push_str(" ⚠ backlog");
+                }
+                text
             }
             Err(_) => "queue error".to_string(),
         }

@@ -2,6 +2,7 @@
 
 use crate::{core, jobs, webhook};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -126,6 +127,15 @@ pub fn render_prometheus() -> String {
     } else {
         (0, 0, 0)
     };
+    let status_counts: BTreeMap<String, usize> = if core::home().join("webhook.sqlite3").exists() {
+        webhook::open_queue()
+            .and_then(|q| q.status_counts().map_err(|e| e.to_string()))
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
     out.push_str("# HELP okron_webhook_queue_events Webhook queue events by state.\n");
     out.push_str("# TYPE okron_webhook_queue_events gauge\n");
     out.push_str(&format!(
@@ -137,6 +147,20 @@ pub fn render_prometheus() -> String {
     out.push_str(&format!(
         "okron_webhook_queue_events{{status=\"terminal\"}} {terminal}\n"
     ));
+    out.push_str("# HELP okron_webhook_events Webhook events by exact status.\n");
+    out.push_str("# TYPE okron_webhook_events gauge\n");
+    for (status, count) in &status_counts {
+        out.push_str(&format!(
+            "okron_webhook_events{{status=\"{}\"}} {count}\n",
+            escape_label(status)
+        ));
+    }
+    out.push_str("# HELP okron_webhook_dead_events Dead-letter webhook events.\n");
+    out.push_str("# TYPE okron_webhook_dead_events gauge\n");
+    out.push_str(&format!(
+        "okron_webhook_dead_events {}\n",
+        status_counts.get("dead").copied().unwrap_or(0)
+    ));
     out.push_str(
         "# HELP okron_webhook_service_running Whether webhook serve holds the home lock.\n",
     );
@@ -146,5 +170,86 @@ pub fn render_prometheus() -> String {
         if webhook::is_service_running() { 1 } else { 0 }
     ));
 
+    for (metric, help, kind, action) in [
+        (
+            "okron_alert_hook_dropped_total",
+            "Alert hook jobs dropped because the bounded queue was full.",
+            "alert_hook",
+            "dropped",
+        ),
+        (
+            "okron_oauth_refresh_failures_total",
+            "OAuth token refresh failures.",
+            "oauth",
+            "refresh_failed",
+        ),
+        (
+            "okron_mcp_upstream_failures_total",
+            "MCP upstream connection/initialization failures.",
+            "hub",
+            "upstream_failed",
+        ),
+        (
+            "okron_mcp_upstream_reconnects_total",
+            "MCP upstream successful automatic reconnects.",
+            "hub",
+            "upstream_reconnected",
+        ),
+        (
+            "okron_mcp_upstream_reconnect_failures_total",
+            "MCP upstream automatic reconnect failures.",
+            "hub",
+            "upstream_reconnect_failed",
+        ),
+        (
+            "okron_webhook_failures_total",
+            "Webhook execution failure alerts.",
+            "alert",
+            "webhook_failed",
+        ),
+    ] {
+        let value = log_counter(&core::home(), kind, action);
+        out.push_str(&format!(
+            "# HELP {metric} {help}\n# TYPE {metric} counter\n{metric} {value}\n"
+        ));
+    }
+
     out
+}
+
+fn log_counter(home: &std::path::Path, kind: &str, action: &str) -> u64 {
+    let backups = core::env_int("OKRON_LOG_BACKUPS", 3).max(0);
+    let mut files: Vec<PathBuf> = Vec::new();
+    for i in 1..=backups {
+        let p = home.join(format!("log.jsonl.{i}"));
+        if p.exists() {
+            files.push(p);
+        }
+    }
+    let main_log = home.join("log.jsonl");
+    if main_log.exists() {
+        files.push(main_log);
+    }
+    let mut count = 0u64;
+    for path in files {
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in content.lines() {
+            let Ok(Value::Object(row)) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let matches = if kind == "alert" {
+                row.get("kind").and_then(Value::as_str) == Some("alert")
+                    && row.get("code").and_then(Value::as_str) == Some(action)
+            } else {
+                row.get("kind").and_then(Value::as_str) == Some(kind)
+                    && row.get("action").and_then(Value::as_str) == Some(action)
+            };
+            if matches {
+                count += 1;
+            }
+        }
+    }
+    count
 }

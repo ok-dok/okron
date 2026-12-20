@@ -82,8 +82,9 @@ okron completions --install      # 自动识别 zsh/bash/fish 并安装 Tab 命�
 okron config show                                    # 查看 $OKRON_HOME/config.json（0600）
 okron config set runs_keep 200                       # 每个任务自动保留最近 200 条 run record（0=关闭）
 okron config set alert_command 'cat >> ~/okron-alerts.jsonl'  # 统一告警钩子（JSON 行写入 stdin）
-okron metrics                                        # Prometheus 文本指标（gates/jobs/webhook/服务状态）
-okron doctor                                         # 体检：告警配置、runs 占用、服务单元与 Provider 可用性
+okron metrics                                        # Prometheus 文本指标（gates/jobs/webhook/OAuth/MCP/告警队列）
+okron doctor                                         # 体检：告警/OAuth 缓存、runs、服务单元、Webhook 积压与 Provider 可用性
+okron doctor --probe                                 # 额外探测每个 MCP 上游（3s 超时）并输出工具/资源/prompt 数量
 ```
 
 - 告警钩子接收 `kind=alert` 的 JSON 行（stdin）与 `OKRON_ALERT_CODE` 环境变量；断路器打开、任务失败、Webhook 失败、配置缺陷都会触发。钩子由有界后台队列异步执行（上限 64 条，单次超时 10s，失败不影响主流程），钩子内部再次调用 `okron` 通过 `OKRON_IN_ALERT_HOOK` 防止递归。

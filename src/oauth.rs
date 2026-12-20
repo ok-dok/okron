@@ -320,7 +320,18 @@ fn refresh(
             params.push(("client_secret".to_string(), secret.clone()));
         }
     }
-    let token = post_token(&settings.token_url, &params)?;
+    let token = match post_token(&settings.token_url, &params) {
+        Ok(t) => t,
+        Err(err) => {
+            core::append_log(json!({
+                "kind": "oauth",
+                "action": "refresh_failed",
+                "server": server,
+                "error": core::truncate_head_chars(&err, 200),
+            }));
+            return Err(err);
+        }
+    };
     merge_token_cache(server, settings, &token, client_secret.as_deref())?;
     Ok(token
         .get("access_token")
@@ -332,6 +343,8 @@ fn refresh(
 /// 返回可用于 HTTP MCP 上游的 Bearer access token；过期时自动 refresh。
 pub fn bearer_token(server: &str, spec: &Map<String, Value>) -> Result<String, String> {
     let settings = settings(server, spec)?;
+    // 多个 Hub 进程共享同一缓存时，用文件锁串行化“检查过期 -> refresh -> 写回”。
+    let _guard = core::file_lock(&format!("oauth-{server}"));
     let cache = load_cache(server);
     let expires_at = cache.get("expires_at").and_then(Value::as_i64).unwrap_or(0);
     let access = cache
@@ -469,6 +482,7 @@ pub fn login(
     });
 
     if let Some(refresh_token) = opts.refresh_token.clone() {
+        let _guard = core::file_lock(&format!("oauth-{server}"));
         existing.insert("refresh_token".to_string(), json!(refresh_token));
         if let Some(ref secret) = client_secret {
             existing.insert("client_secret".to_string(), json!(secret));
@@ -518,6 +532,7 @@ pub fn login(
         }
         println!("Open this URL to authorize {server}:");
         println!("{url}");
+        let _ = std::io::stdout().flush();
         if !opts.no_browser {
             open_browser(&url);
         }
@@ -535,7 +550,10 @@ pub fn login(
             }
         }
         let token = post_token(&settings.token_url, &params)?;
-        merge_token_cache(server, &settings, &token, client_secret.as_deref())?;
+        {
+            let _guard = core::file_lock(&format!("oauth-{server}"));
+            merge_token_cache(server, &settings, &token, client_secret.as_deref())?;
+        }
         return Ok(json!({
             "server": server,
             "mode": "authorization_code+pkce",
@@ -559,7 +577,10 @@ pub fn login(
         params.push(("scope".to_string(), settings.scopes.clone()));
     }
     let token = post_token(&settings.token_url, &params)?;
-    merge_token_cache(server, &settings, &token, client_secret.as_deref())?;
+    {
+        let _guard = core::file_lock(&format!("oauth-{server}"));
+        merge_token_cache(server, &settings, &token, client_secret.as_deref())?;
+    }
     Ok(json!({
         "server": server,
         "mode": "client_credentials",

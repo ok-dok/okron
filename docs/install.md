@@ -128,8 +128,9 @@ ENTRYPOINT ["okron"]
 
 ```bash
 okron config set alert_command 'curl -fsS -X POST http://127.0.0.1:9000/hook --data-binary @-'
-okron metrics    # Prometheus 文本指标
-okron doctor     # 配置、告警、runs、服务单元与 Provider 体检
+okron metrics    # Prometheus 文本指标（含 OAuth/MCP/alert 计数器）
+okron doctor     # 配置、告警、OAuth 缓存、runs、服务单元与 Provider 体检
+okron doctor --probe  # 额外探测每个 MCP 上游连通性
 ```
 
 ## 状态目录结构

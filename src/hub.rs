@@ -902,13 +902,16 @@ fn load_upstream_capabilities(
         }
         match sess.list_resource_templates(timeout) {
             Ok(v) => templates = v,
-            Err(err) => core::append_log(json!({
-                "kind": "hub",
-                "action": "upstream_capability_failed",
-                "server": sname,
-                "capability": "resources/templates/list",
-                "error": core::truncate_head_chars(&err, 200),
-            })),
+            Err(err) if !err.to_lowercase().contains("method not found") => {
+                core::append_log(json!({
+                    "kind": "hub",
+                    "action": "upstream_capability_failed",
+                    "server": sname,
+                    "capability": "resources/templates/list",
+                    "error": core::truncate_head_chars(&err, 200),
+                }));
+            }
+            Err(_) => {}
         }
     }
     if caps.get("prompts").is_some() {
@@ -1044,6 +1047,49 @@ fn build_catalog(
         };
     }
 
+    let aggregated = aggregate_indexes(profile, &upstreams, true);
+    let upstream_names: Vec<&str> = upstreams.iter().map(|u| u.name.as_str()).collect();
+    core::append_log(json!({
+        "kind": "hub",
+        "action": "serve_start",
+        "profile": profile,
+        "upstreams": upstream_names,
+        "tools": aggregated.total_upstream_tools,
+        "resources": aggregated.resources.len(),
+        "prompts": aggregated.prompts.len(),
+        "failed": failed_names,
+    }));
+
+    HubCatalog {
+        upstreams,
+        index: aggregated.index,
+        blocked: aggregated.blocked,
+        exposed_tools: aggregated.exposed_tools,
+        resources: aggregated.resources,
+        resource_index: aggregated.resource_index,
+        resource_templates: aggregated.resource_templates,
+        prompts: aggregated.prompts,
+        prompt_index: aggregated.prompt_index,
+    }
+}
+
+struct AggregatedIndexes {
+    index: HashMap<String, (usize, String)>,
+    blocked: HashMap<String, String>,
+    exposed_tools: Vec<Value>,
+    resources: Vec<Value>,
+    resource_index: HashMap<String, (usize, String)>,
+    resource_templates: Vec<Value>,
+    prompts: Vec<Value>,
+    prompt_index: HashMap<String, (usize, String)>,
+    total_upstream_tools: usize,
+}
+
+fn aggregate_indexes(
+    profile: &str,
+    upstreams: &[Upstream],
+    log_warnings: bool,
+) -> AggregatedIndexes {
     let mut index: HashMap<String, (usize, String)> = HashMap::new();
     let mut blocked: HashMap<String, String> = HashMap::new();
     let mut exposed_tools: Vec<Value> = Vec::new();
@@ -1060,12 +1106,14 @@ fn build_catalog(
         for tool in &up.tools {
             let qualified = format!("{}__{}", up.name, tool.name);
             if index.contains_key(&qualified) {
-                core::append_log(json!({
-                    "kind": "alert",
-                    "code": "hub_duplicate_tool",
-                    "server": up.name,
-                    "tool": qualified,
-                }));
+                if log_warnings {
+                    core::append_log(json!({
+                        "kind": "alert",
+                        "code": "hub_duplicate_tool",
+                        "server": up.name,
+                        "tool": qualified,
+                    }));
+                }
                 continue;
             }
             let is_ro = mcp::tool_is_read_only(&tool.name, tool.annotations.as_ref());
@@ -1098,7 +1146,7 @@ fn build_catalog(
             }
             exposed_tools.push(t_json);
         }
-        if !write_tools_on_ro.is_empty() {
+        if !write_tools_on_ro.is_empty() && log_warnings {
             write_tools_on_ro.truncate(10);
             core::append_log(json!({
                 "kind": "alert",
@@ -1116,12 +1164,14 @@ fn build_catalog(
                 continue;
             };
             if resource_index.contains_key(uri) {
-                core::append_log(json!({
-                    "kind": "hub",
-                    "action": "duplicate_resource_uri",
-                    "server": up.name,
-                    "uri": uri,
-                }));
+                if log_warnings {
+                    core::append_log(json!({
+                        "kind": "hub",
+                        "action": "duplicate_resource_uri",
+                        "server": up.name,
+                        "uri": uri,
+                    }));
+                }
                 continue;
             }
             resource_index.insert(uri.to_string(), (up_idx, uri.to_string()));
@@ -1146,21 +1196,7 @@ fn build_catalog(
             prompts.push(Value::Object(obj));
         }
     }
-
-    let upstream_names: Vec<&str> = upstreams.iter().map(|u| u.name.as_str()).collect();
-    core::append_log(json!({
-        "kind": "hub",
-        "action": "serve_start",
-        "profile": profile,
-        "upstreams": upstream_names,
-        "tools": total_upstream_tools,
-        "resources": resources.len(),
-        "prompts": prompts.len(),
-        "failed": failed_names,
-    }));
-
-    HubCatalog {
-        upstreams,
+    AggregatedIndexes {
         index,
         blocked,
         exposed_tools,
@@ -1169,6 +1205,21 @@ fn build_catalog(
         resource_templates,
         prompts,
         prompt_index,
+        total_upstream_tools,
+    }
+}
+
+impl HubCatalog {
+    fn rebuild_indexes(&mut self, profile: &str) {
+        let aggregated = aggregate_indexes(profile, &self.upstreams, false);
+        self.index = aggregated.index;
+        self.blocked = aggregated.blocked;
+        self.exposed_tools = aggregated.exposed_tools;
+        self.resources = aggregated.resources;
+        self.resource_index = aggregated.resource_index;
+        self.resource_templates = aggregated.resource_templates;
+        self.prompts = aggregated.prompts;
+        self.prompt_index = aggregated.prompt_index;
     }
 }
 
@@ -1183,7 +1234,18 @@ fn is_connection_error(err: &str) -> bool {
 }
 
 fn reconnect_upstream(up: &mut Upstream) -> Result<(), String> {
-    let sess = McpSession::connect(&up.spec, up.connect_timeout)?;
+    let sess = match McpSession::connect(&up.spec, up.connect_timeout) {
+        Ok(sess) => sess,
+        Err(err) => {
+            core::append_log(json!({
+                "kind": "hub",
+                "action": "upstream_reconnect_failed",
+                "server": up.name,
+                "error": core::truncate_head_chars(&err, 200),
+            }));
+            return Err(err);
+        }
+    };
     let capabilities = sess.capabilities();
     let tools = sess.list_tools(up.connect_timeout)?;
     let (resources, resource_templates, prompts) =
@@ -1194,18 +1256,34 @@ fn reconnect_upstream(up: &mut Upstream) -> Result<(), String> {
     up.resources = resources;
     up.resource_templates = resource_templates;
     up.prompts = prompts;
+    core::append_log(json!({
+        "kind": "hub",
+        "action": "upstream_reconnected",
+        "server": up.name,
+        "tools": up.tools.len(),
+        "resources": up.resources.len(),
+        "prompts": up.prompts.len(),
+    }));
     Ok(())
 }
 
-fn call_with_reconnect<F>(up: &mut Upstream, timeout: Duration, call: F) -> Result<Value, String>
+fn invoke_upstream<F>(
+    cat: &mut HubCatalog,
+    profile: &str,
+    up_idx: usize,
+    timeout: Duration,
+    call: F,
+) -> Result<Value, String>
 where
     F: Fn(&McpSession, Duration) -> Result<Value, String>,
 {
-    match call(&up.session, timeout) {
+    let first = call(&cat.upstreams[up_idx].session, timeout);
+    match first {
         Ok(v) => Ok(v),
         Err(err) if is_connection_error(&err) => {
-            reconnect_upstream(up)?;
-            call(&up.session, timeout)
+            reconnect_upstream(&mut cat.upstreams[up_idx])?;
+            cat.rebuild_indexes(profile);
+            call(&cat.upstreams[up_idx].session, timeout)
         }
         Err(err) => Err(err),
     }
@@ -1220,6 +1298,24 @@ fn ensure_catalog<'a>(
         *slot = Some(catalog);
     }
     slot.as_mut().expect("catalog initialized")
+}
+
+pub fn probe_server(name: &str, timeout_s: Option<f64>) -> Result<Value, String> {
+    let spec = mcp::load(name)?;
+    let timeout = Duration::from_secs_f64(timeout_s.unwrap_or(3.0).clamp(0.2, 60.0));
+    let sess = McpSession::connect(&spec, timeout)?;
+    let capabilities = sess.capabilities();
+    let tools = sess.list_tools(timeout)?;
+    let (resources, resource_templates, prompts) =
+        load_upstream_capabilities(&sess, &capabilities, timeout, name);
+    Ok(json!({
+        "name": name,
+        "tools": tools.len(),
+        "resources": resources.len(),
+        "resource_templates": resource_templates.len(),
+        "prompts": prompts.len(),
+        "capabilities": capabilities,
+    }))
 }
 
 pub fn serve(profile: &str) -> i32 {
@@ -1312,10 +1408,9 @@ pub fn serve(profile: &str) -> i32 {
                         "isError": true,
                     })
                 } else if let Some((up_idx, real_name)) = cat.index.get(tool_name).cloned() {
-                    let up = &mut cat.upstreams[up_idx];
-                    let up_name = up.name.clone();
-                    let timeout = up.call_timeout;
-                    match call_with_reconnect(up, timeout, |sess, timeout| {
+                    let up_name = cat.upstreams[up_idx].name.clone();
+                    let timeout = cat.upstreams[up_idx].call_timeout;
+                    match invoke_upstream(cat, profile, up_idx, timeout, |sess, timeout| {
                         sess.call_tool(&real_name, args, timeout)
                     }) {
                         Ok(res) => res,
@@ -1377,20 +1472,29 @@ pub fn serve(profile: &str) -> i32 {
                     let cat = ensure_catalog(&mut catalog, &catalog_rx);
                     let mut outcome: Option<Result<Value, String>> = None;
                     if let Some((idx, original)) = cat.resource_index.get(uri).cloned() {
-                        let up = &mut cat.upstreams[idx];
-                        let timeout = up.call_timeout;
-                        outcome = Some(call_with_reconnect(up, timeout, |sess, timeout| {
-                            sess.read_resource(&original, timeout)
-                        }));
+                        let timeout = cat.upstreams[idx].call_timeout;
+                        outcome = Some(invoke_upstream(
+                            cat,
+                            profile,
+                            idx,
+                            timeout,
+                            |sess, timeout| sess.read_resource(&original, timeout),
+                        ));
                     } else {
-                        for up in cat.upstreams.iter_mut() {
-                            if up.capabilities.get("resources").is_none() {
-                                continue;
-                            }
-                            let timeout = up.call_timeout;
-                            if let Ok(value) = call_with_reconnect(up, timeout, |sess, timeout| {
-                                sess.read_resource(uri, timeout)
-                            }) {
+                        let candidates: Vec<usize> = cat
+                            .upstreams
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, up)| up.capabilities.get("resources").is_some())
+                            .map(|(idx, _)| idx)
+                            .collect();
+                        for idx in candidates {
+                            let timeout = cat.upstreams[idx].call_timeout;
+                            if let Ok(value) =
+                                invoke_upstream(cat, profile, idx, timeout, |sess, timeout| {
+                                    sess.read_resource(uri, timeout)
+                                })
+                            {
                                 outcome = Some(Ok(value));
                                 break;
                             }
@@ -1438,9 +1542,8 @@ pub fn serve(profile: &str) -> i32 {
                     let cat = ensure_catalog(&mut catalog, &catalog_rx);
                     if let Some((idx, original)) = cat.prompt_index.get(pname).cloned() {
                         let arguments = params.and_then(|p| p.get("arguments")).cloned();
-                        let up = &mut cat.upstreams[idx];
-                        let timeout = up.call_timeout;
-                        match call_with_reconnect(up, timeout, |sess, timeout| {
+                        let timeout = cat.upstreams[idx].call_timeout;
+                        match invoke_upstream(cat, profile, idx, timeout, |sess, timeout| {
                             sess.get_prompt(&original, arguments.clone(), timeout)
                         }) {
                             Ok(value) => json!({

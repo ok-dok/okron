@@ -28,6 +28,14 @@
 - **路径过滤扩展与文档**：递归提取 `commits[].added/modified/removed`、`files`、`changes`、`path/filename/new_path/old_path` 等字段；明确不含文件列表的平台事件应使用 gate 兜底。
 - **观测只读与 doctor 增强**：`okron metrics` 使用只读任务加载不产生告警写入；`okron doctor` 显示 Provider 版本以及 systemd/launchd 用户级/系统级服务单元状态。
 
+### 稳定打磨（v1.0.x）
+
+- **MCP 重连一致性**：上游断线重连后重建工具/resources/templates/prompts 全局索引，重连后新增或改名的工具可立即出现在 `tools/list` 并正确路由；上游不支持的 `resources/templates/list` 不再产生噪声告警日志。
+- **OAuth 并发与 PKCE 验证**：token 缓存刷新在 `oauth-<server>` 文件锁内串行执行；新增本地模拟 OAuth 服务器端到端测试，覆盖 S256 PKCE、state 校验、授权码交换与 0600 缓存。
+- **运维指标扩展**：`okron metrics` 新增 Webhook 精确状态事件、死信、告警队列丢弃、OAuth 刷新失败、MCP 上游失败/重连与 Webhook 失败计数器；Webhook `/metrics` 同步新增精确状态与死信指标。
+- **Doctor 增强**：新增 OAuth 缓存状态汇总、Webhook `dead` / 积压提示，以及 `okron doctor --probe` 对每个 MCP 上游的 3s 连通性探测（工具/资源/prompt 计数）。
+- **发布链路加固**：Release 工作流改为 Linux 独立构建 + 单 macOS Intel runner 交叉构建 x86_64/aarch64，支持 `workflow_dispatch` 演练与对已有 Release 资产的幂等上传更新。
+
 ### MCP Hub 生态补全与旧式导出清理
 
 - **Resources / Prompts**：MCP Hub 新增 `resources/list`、`resources/templates/list`、`resources/read`（原始 URI，重复 URI 取首个上游）与 `prompts/list`、`prompts/get`（`<server>__<prompt>` 命名空间），初始化能力声明同步暴露。

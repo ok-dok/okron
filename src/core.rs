@@ -448,10 +448,12 @@ pub fn emit_alert(code: &str, fields: Value) {
     };
     let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
     let dispatcher = alert_dispatcher();
+    let mut dropped = false;
     if let Ok(mut state) = dispatcher.inner.lock() {
         if state.queue.len() >= MAX_PENDING_ALERTS {
             state.queue.pop_front();
             state.dropped += 1;
+            dropped = true;
         }
         state.queue.push_back(AlertJob {
             command,
@@ -459,6 +461,13 @@ pub fn emit_alert(code: &str, fields: Value) {
             payload: text,
         });
         dispatcher.cvar.notify_one();
+    }
+    if dropped {
+        append_log(json!({
+            "kind": "alert_hook",
+            "action": "dropped",
+            "code": code,
+        }));
     }
 }
 

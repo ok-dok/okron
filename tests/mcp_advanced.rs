@@ -57,6 +57,7 @@ fn hub_resources_prompts_sampling_and_reconnect() {
         .join("fixtures")
         .join("fake_mcp.py");
     let marker = tmp.path().join("crash.marker");
+    let change_marker = tmp.path().join("change.marker");
     let sample_script = tmp.path().join("sample.py");
     fs::write(
         &sample_script,
@@ -92,6 +93,14 @@ print(json.dumps({
             vec![
                 "FAKE_NAME=crashy".to_string(),
                 format!("FAKE_CRASH_MARKER={}", marker.display()),
+            ],
+        ),
+        (
+            "changing",
+            vec![
+                "FAKE_NAME=changing".to_string(),
+                format!("FAKE_CRASH_MARKER={}", change_marker.display()),
+                format!("FAKE_TOOL_CHANGE_MARKER={}", change_marker.display()),
             ],
         ),
     ] {
@@ -209,6 +218,36 @@ print(json.dumps({
     assert_eq!(crashed["result"]["content"][0]["text"], "crashy:recovered");
     assert!(marker.is_file());
 
+    // 重连后工具列表变化：验证 Hub 目录索引同步重建
+    let changing_crash = rpc(
+        &mut stdin,
+        &mut reader,
+        json!({"jsonrpc": "2.0", "id": 81, "method": "tools/call", "params": {"name": "changing__crash_once", "arguments": {}}}),
+    );
+    assert_eq!(
+        changing_crash["result"]["isError"], false,
+        "changing: {changing_crash}"
+    );
+    let tools_after = rpc(
+        &mut stdin,
+        &mut reader,
+        json!({"jsonrpc": "2.0", "id": 82, "method": "tools/list"}),
+    );
+    let names_after: Vec<&str> = tools_after["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(
+        names_after.contains(&"changing__after_crash"),
+        "reconnect should rebuild tool index: {names_after:?}"
+    );
+    assert!(
+        !names_after.contains(&"changing__before_crash"),
+        "stale tool index after reconnect: {names_after:?}"
+    );
+
     // sampling/createMessage 通过本地 sampling_command 应答
     let sampled = rpc(
         &mut stdin,
@@ -221,6 +260,18 @@ print(json.dumps({
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success());
+
+    let probe = run_cmd(&home, &["doctor", "--probe"]);
+    assert!(probe.status.success());
+    let probe_out = String::from_utf8_lossy(&probe.stdout);
+    assert!(
+        probe_out.contains("mcp-probe: ext ok tools=7"),
+        "doctor probe output: {probe_out}"
+    );
+    assert!(
+        probe_out.contains("mcp-probe: samp ok"),
+        "doctor probe output: {probe_out}"
+    );
 }
 
 type HttpRequestParts = (String, String, Vec<(String, String)>, Vec<u8>);
@@ -422,6 +473,12 @@ fn oauth_client_credentials_refresh_and_hub_http() {
     assert!(cache_path.is_file());
     let mode = fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "oauth cache must be 0600");
+    let doc = run_cmd(&home, &["doctor"]);
+    let doc_out = String::from_utf8_lossy(&doc.stdout);
+    assert!(
+        doc_out.contains("oauth   : 1 expired (refreshable)"),
+        "doctor oauth status: {doc_out}"
+    );
 
     let mut child = spawn_hub(&home, "agent");
     let mut stdin = child.stdin.take().unwrap();
@@ -460,6 +517,221 @@ fn oauth_client_credentials_refresh_and_hub_http() {
 
     drop(stdin);
     let _ = child.wait();
+    stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    let _ = server.join();
+}
+
+fn percent_decode_test(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[test]
+fn oauth_pkce_authorization_code_login_flow() {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let bodies_bg = bodies.clone();
+
+    let server = thread::spawn(move || {
+        while !stop_bg.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let Some((_method, path, _headers, body)) = read_http_request(&mut stream) else {
+                continue;
+            };
+            if path == "/token" {
+                let body_str = String::from_utf8_lossy(&body).to_string();
+                bodies_bg.lock().unwrap().push(body_str.clone());
+                let ok = body_str.contains("grant_type=authorization_code")
+                    && body_str.contains("code=auth-code")
+                    && body_str.contains("client_id=cid")
+                    && body_str.contains("client_secret=csec")
+                    && body_str.contains("code_verifier=");
+                if ok {
+                    http_json_response(
+                        &mut stream,
+                        200,
+                        &json!({
+                            "access_token": "pkce-token",
+                            "token_type": "bearer",
+                            "expires_in": 3600,
+                            "refresh_token": "pkce-refresh"
+                        })
+                        .to_string(),
+                        "application/json",
+                    );
+                } else {
+                    http_json_response(
+                        &mut stream,
+                        400,
+                        "{\"error\":\"invalid_grant\"}",
+                        "application/json",
+                    );
+                }
+            } else {
+                http_json_response(&mut stream, 404, "{}", "application/json");
+            }
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    assert!(run_cmd(&home, &["init"]).status.success());
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    let token_url = format!("http://127.0.0.1:{port}/token");
+    let auth_url = format!("http://127.0.0.1:{port}/authorize");
+    let add = run_cmd(
+        &home,
+        &[
+            "mcp",
+            "add",
+            "remote",
+            "--url",
+            &url,
+            "--oauth-token-url",
+            &token_url,
+            "--oauth-authorization-url",
+            &auth_url,
+            "--oauth-client-id",
+            "cid",
+            "--oauth-scopes",
+            "read write",
+        ],
+    );
+    assert!(
+        add.status.success(),
+        "mcp add failed: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+
+    let mut child = Command::new(okron_bin())
+        .env("OKRON_HOME", &home)
+        .env_remove("OKCRON_HOME")
+        .env_remove("OKDO_HOME")
+        .args([
+            "mcp",
+            "oauth",
+            "remote",
+            "--client-secret",
+            "csec",
+            "--no-browser",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let trimmed = line.trim().to_string();
+            if tx.send(trimmed).is_err() {
+                break;
+            }
+            line.clear();
+        }
+    });
+
+    let mut authorize_url = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let Ok(line) = rx.recv_timeout(Duration::from_millis(200)) else {
+            continue;
+        };
+        if line.starts_with("http://") {
+            authorize_url = Some(line);
+            break;
+        }
+    }
+    let authorize_url = authorize_url.expect("oauth login did not print authorization URL");
+    let query = authorize_url.split_once('?').expect("no query").1;
+    let mut params = HashMap::new();
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            params.insert(percent_decode_test(k), percent_decode_test(v));
+        }
+    }
+    assert_eq!(
+        params.get("response_type").map(String::as_str),
+        Some("code")
+    );
+    assert_eq!(params.get("client_id").map(String::as_str), Some("cid"));
+    assert_eq!(
+        params.get("code_challenge_method").map(String::as_str),
+        Some("S256")
+    );
+    assert!(params.get("code_challenge").is_some_and(|c| !c.is_empty()));
+    let state = params.get("state").cloned().expect("state");
+    let redirect_uri = params.get("redirect_uri").cloned().expect("redirect_uri");
+    assert!(redirect_uri.starts_with("http://127.0.0.1:"));
+
+    // 模拟浏览器回调
+    let hostport = redirect_uri
+        .strip_prefix("http://")
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .to_string();
+    let mut cb = TcpStream::connect(hostport).unwrap();
+    let req = format!(
+        "GET /callback?code=auth-code&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    );
+    cb.write_all(req.as_bytes()).unwrap();
+    let mut resp = String::new();
+    cb.read_to_string(&mut resp).unwrap();
+    assert!(resp.contains("OAuth complete"), "callback resp: {resp}");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("oauth login did not exit after callback");
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert!(status.success(), "oauth login failed");
+    let cache: Value =
+        serde_json::from_str(&fs::read_to_string(home.join("secrets/remote.oauth.json")).unwrap())
+            .unwrap();
+    assert_eq!(cache["access_token"], "pkce-token");
+    assert_eq!(cache["refresh_token"], "pkce-refresh");
+    let reqs = bodies.lock().unwrap();
+    assert!(
+        reqs.iter()
+            .any(|b| b.contains("grant_type=authorization_code")),
+        "token requests: {reqs:?}"
+    );
+
     stop.store(true, Ordering::SeqCst);
     let _ = TcpStream::connect(("127.0.0.1", port));
     let _ = server.join();
