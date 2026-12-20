@@ -2,7 +2,7 @@
 
 use crate::acp::AcpRunner;
 use crate::webhook_http::{TargetAuth, WebhookHttpServer};
-use crate::webhook_queue::WebhookQueue;
+use crate::webhook_queue::{RetryPolicy, WebhookQueue};
 use crate::{agents, core, jobs};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -401,6 +401,16 @@ fn deliver_job(
         .and_then(Value::as_f64)
         .unwrap_or(30.0)
         .clamp(0.0, 3600.0);
+    let webhook_retry_jitter_s = job
+        .get("webhook_retry_jitter_s")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .clamp(0.0, 3600.0);
+    let retry_policy = RetryPolicy {
+        auto_retries: webhook_max_retries,
+        backoff_s: webhook_retry_backoff_s,
+        jitter_s: webhook_retry_jitter_s,
+    };
     let failed_policy = Arc::new(AtomicBool::new(false));
     let failed_policy_inner = failed_policy.clone();
 
@@ -457,8 +467,7 @@ fn deliver_job(
                     "error",
                     None,
                     "replace requires an ACP agent",
-                    webhook_max_retries,
-                    webhook_retry_backoff_s,
+                    retry_policy,
                 );
                 core::emit_alert(
                     "webhook_failed",
@@ -481,30 +490,14 @@ fn deliver_job(
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(st);
-                let _ = queue.fail_event(
-                    name,
-                    &ids,
-                    st,
-                    rid,
-                    detail,
-                    webhook_max_retries,
-                    webhook_retry_backoff_s,
-                );
+                let _ = queue.fail_event(name, &ids, st, rid, detail, retry_policy);
             } else {
                 let _ = queue.finish(name, &ids, st, rid);
             }
             jobs::auto_prune_runs(Some(name));
         }
         Err(_) => {
-            let _ = queue.fail_event(
-                name,
-                &ids,
-                "error",
-                None,
-                "RuntimeError",
-                webhook_max_retries,
-                webhook_retry_backoff_s,
-            );
+            let _ = queue.fail_event(name, &ids, "error", None, "RuntimeError", retry_policy);
             core::emit_alert(
                 "webhook_failed",
                 json!({

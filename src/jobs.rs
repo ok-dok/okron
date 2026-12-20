@@ -249,6 +249,7 @@ pub fn definition_problem(job: &Map<String, Value>) -> Option<String> {
     for (key, max) in [
         ("webhook_max_retries", 10i64),
         ("webhook_retry_backoff_s", 3600i64),
+        ("webhook_retry_jitter_s", 3600i64),
     ] {
         if let Some(v) = job.get(key).filter(|v| !v.is_null()) {
             if kind != "webhook" {
@@ -347,6 +348,7 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
     let webhook_filter = spec.get("webhook_filter");
     let webhook_max_retries = spec.get("webhook_max_retries");
     let webhook_retry_backoff_s = spec.get("webhook_retry_backoff_s");
+    let webhook_retry_jitter_s = spec.get("webhook_retry_jitter_s");
 
     if let Some(problem) = after_agent_problem(sched_kind, after_agent, agent_val, webhook_source) {
         return Err(format!("okron: {problem}"));
@@ -380,6 +382,8 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
     let webhook_max_retries_val = parse_bounded(webhook_max_retries, "webhook_max_retries", 10, 2)?;
     let webhook_retry_backoff_val =
         parse_bounded(webhook_retry_backoff_s, "webhook_retry_backoff_s", 3600, 30)?;
+    let webhook_retry_jitter_val =
+        parse_bounded(webhook_retry_jitter_s, "webhook_retry_jitter_s", 3600, 0)?;
 
     let agent_name = agent_val.and_then(Value::as_str);
     if let Some(ag_name) = agent_name {
@@ -474,6 +478,10 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
         out.insert(
             "webhook_retry_backoff_s".to_string(),
             json!(webhook_retry_backoff_val),
+        );
+        out.insert(
+            "webhook_retry_jitter_s".to_string(),
+            json!(webhook_retry_jitter_val),
         );
     }
     if let Some(problem) = definition_problem(&out) {

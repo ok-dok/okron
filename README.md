@@ -220,14 +220,16 @@ okron job add pr-review \
 # 失败事件自动指数退避重试（默认最多重试 2 次、退避 30s；耗尽后进入 dead 死信）
 okron job add pr-review \
   --schedule webhook --webhook-source github --agent opencode-acp --prompt "审查 PR" \
-  --webhook-max-retries 2 --webhook-retry-backoff 30
+  --webhook-max-retries 2 --webhook-retry-backoff 30 --webhook-retry-jitter 10
 
 # 3. 启动本机监听与调度器（默认 127.0.0.1:8787，4 workers）
 okron webhook serve --port 8787 --workers 4
 
 # 4. 查看最近投递状态（含 attempts / last_error / dead）、死信重放与手工裁剪
 okron webhook events --job pr-review --limit 20
+okron webhook events --job pr-review --status dead --limit 20
 okron webhook retry <event_id> --job pr-review
+okron webhook retry --all-dead --job pr-review --limit 50
 okron webhook prune --keep 500
 ```
 

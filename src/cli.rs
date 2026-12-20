@@ -526,6 +526,9 @@ pub enum JobCommands {
         /// Webhook 事件失败重试退避秒数（0..3600，默认 30，指数退避）
         #[arg(long = "webhook-retry-backoff", allow_hyphen_values = true)]
         webhook_retry_backoff: Option<i64>,
+        /// Webhook 事件失败重试随机抖动上限秒数（0..3600，默认 0，叠加在退避之上）
+        #[arg(long = "webhook-retry-jitter", allow_hyphen_values = true)]
+        webhook_retry_jitter: Option<i64>,
     },
     /// 列出所有有效任务及其上次执行状态
     List,
@@ -592,6 +595,9 @@ pub enum WebhookCommands {
         /// 按任务名称过滤
         #[arg(long)]
         job: Option<String>,
+        /// 按状态过滤（如 dead / queued / running / ok / error / interrupted）
+        #[arg(long)]
+        status: Option<String>,
         /// 返回记录上限（默认 20）
         #[arg(long, default_value_t = 20, allow_hyphen_values = true)]
         limit: i64,
@@ -608,13 +614,22 @@ pub enum WebhookCommands {
         #[arg(long = "dry-run")]
         dry_run: bool,
     },
-    /// 将 dead 状态的失败事件重新入队等待执行（保留原 payload）
+    /// 将 dead 状态的失败事件重新入队等待执行（保留原 payload；支持单个或批量 --all-dead）
+    #[command(
+        after_help = "示例:\n  okron webhook retry evt-123 --job pr-review\n  okron webhook retry --all-dead --job pr-review --limit 50"
+    )]
     Retry {
-        /// 事件 ID（投递头 X-Okron-Id / X-GitHub-Delivery 等）
-        event_id: String,
+        /// 事件 ID（投递头 X-Okron-Id / X-GitHub-Delivery 等；与 --all-dead 二选一）
+        event_id: Option<String>,
+        /// 批量将 dead 事件重新入队（可用 --limit 限制数量）
+        #[arg(long = "all-dead")]
+        all_dead: bool,
         /// 仅在指定任务中查找
         #[arg(long)]
         job: Option<String>,
+        /// --all-dead 批量上限（1..10000，默认 100）
+        #[arg(long, default_value_t = 100, allow_hyphen_values = true)]
+        limit: i64,
     },
 }
 
@@ -622,7 +637,7 @@ pub enum WebhookCommands {
 pub enum GateCommands {
     /// 将内置门控模板写入 $OKRON_HOME/gates/<name>.py
     Init {
-        /// 模板名称：basic | git-changes | http-json
+        /// 模板名称：basic | git-changes | http-json | rss-atom
         template: String,
         /// 生成的门控名称（默认与模板同名）
         #[arg(long)]
@@ -2186,6 +2201,7 @@ where
                 exclude_comment,
                 webhook_max_retries,
                 webhook_retry_backoff,
+                webhook_retry_jitter,
             } => {
                 let mut spec = Map::new();
                 spec.insert("name".to_string(), json!(name));
@@ -2241,6 +2257,9 @@ where
                 }
                 if let Some(n) = webhook_retry_backoff {
                     spec.insert("webhook_retry_backoff_s".to_string(), json!(n));
+                }
+                if let Some(n) = webhook_retry_jitter {
+                    spec.insert("webhook_retry_jitter_s".to_string(), json!(n));
                 }
 
                 match jobs::add(&spec) {
@@ -2371,12 +2390,22 @@ where
                     println!("webhook key: {}", path.display());
                     Ok(())
                 }
-                WebhookCommands::Events { job, limit } => {
+                WebhookCommands::Events { job, status, limit } => {
                     if limit < 1 {
                         return Err("--limit must be >= 1".to_string());
                     }
+                    let status = status.filter(|s| !s.is_empty());
+                    if let Some(ref st) = status {
+                        if st.len() > 32
+                            || !st
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                        {
+                            return Err(format!("bad event status filter {st:?}"));
+                        }
+                    }
                     let rows = webhook::open_queue()?
-                        .recent(job.as_deref(), limit as usize)
+                        .recent_with_status(job.as_deref(), status.as_deref(), limit as usize)
                         .map_err(|e| e.to_string())?;
                     println!(
                         "{}",
@@ -2397,12 +2426,42 @@ where
                     );
                     Ok(())
                 }
-                WebhookCommands::Retry { event_id, job } => {
+                WebhookCommands::Retry {
+                    event_id,
+                    all_dead,
+                    job,
+                    limit,
+                } => {
                     if let Some(ref j) = job {
                         if !agents::name_re().is_match(j) {
                             return Err(format!("bad job name {j:?}"));
                         }
                     }
+                    if all_dead {
+                        if event_id.is_some() {
+                            return Err("cannot combine <event_id> with --all-dead".to_string());
+                        }
+                        if !(1..=10_000).contains(&limit) {
+                            return Err("--limit must be between 1 and 10000".to_string());
+                        }
+                        let n = webhook::open_queue()?
+                            .retry_all_dead(job.as_deref(), limit as usize)
+                            .map_err(|e| e.to_string())?;
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "retried": n,
+                                "all_dead": true,
+                                "job": job,
+                                "limit": limit,
+                            }))
+                            .unwrap_or_default()
+                        );
+                        return Ok(());
+                    }
+                    let Some(event_id) = event_id else {
+                        return Err("provide <event_id> or --all-dead".to_string());
+                    };
                     let n = webhook::open_queue()?
                         .retry(job.as_deref(), &event_id)
                         .map_err(|e| e.to_string())?;

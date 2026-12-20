@@ -28,6 +28,12 @@
 - **路径过滤扩展与文档**：递归提取 `commits[].added/modified/removed`、`files`、`changes`、`path/filename/new_path/old_path` 等字段；明确不含文件列表的平台事件应使用 gate 兜底。
 - **观测只读与 doctor 增强**：`okron metrics` 使用只读任务加载不产生告警写入；`okron doctor` 显示 Provider 版本以及 systemd/launchd 用户级/系统级服务单元状态。
 
+### Webhook 死信运维与重试抖动
+
+- **事件状态过滤**：`okron webhook events --status <status>` 可按 `dead` / `queued` / `ok` 等精确状态过滤最近投递记录。
+- **批量死信重放**：`okron webhook retry --all-dead [--job <name>] [--limit N]` 按 seq 顺序批量将 `dead` 事件重新入队（默认上限 100，1..10000），单事件 `okron webhook retry <id>` 保持兼容。
+- **重试抖动**：任务新增 `webhook_retry_jitter_s`（0..3600，默认 0）及 `--webhook-retry-jitter`；失败重试延迟为 `backoff * 2^(attempt-1) + random(0..jitter)`，避免多任务同时重试造成惊群。事件记录新增 `next_retry_at` 便于排查。
+
 ### 调度可靠性与门控工具链（后续迭代）
 
 - **Cron 宏**：调度表达式支持 `@hourly` / `@daily` / `@midnight` / `@weekly` / `@monthly` / `@yearly` / `@annually`，与 5 段 Cron 等价解析。

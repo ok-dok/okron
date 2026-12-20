@@ -19,6 +19,25 @@ pub const MAX_BATCH_EVENTS: usize = 16;
 pub const MAX_BATCH_BYTES: usize = 64 * 1024;
 pub const MAX_TERMINAL_PER_JOB: usize = 1000;
 
+#[derive(Debug, Clone, Copy)]
+pub struct RetryPolicy {
+    pub auto_retries: u32,
+    pub backoff_s: f64,
+    pub jitter_s: f64,
+}
+
+fn retry_jitter(jitter_s: f64) -> f64 {
+    if jitter_s <= 0.0 {
+        return 0.0;
+    }
+    let mut bytes = [0u8; 8];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        return 0.0;
+    }
+    let ratio = u64::from_le_bytes(bytes) as f64 / u64::MAX as f64;
+    ratio * jitter_s.clamp(0.0, 3600.0)
+}
+
 pub fn event_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[a-zA-Z0-9_-]{1,128}$").unwrap())
@@ -436,11 +455,21 @@ impl WebhookQueue {
         run_id: Option<&str>,
         error: &str,
     ) -> Result<(), WebhookQueueError> {
-        self.fail_event(job, ids, status, run_id, error, 0, 0.0)
+        self.fail_event(
+            job,
+            ids,
+            status,
+            run_id,
+            error,
+            RetryPolicy {
+                auto_retries: 0,
+                backoff_s: 0.0,
+                jitter_s: 0.0,
+            },
+        )
     }
 
-    /// 记录失败：未超过 `auto_retries` 时带指数退避重新排队，否则进入 `dead` 死信。
-    #[allow(clippy::too_many_arguments)]
+    /// 记录失败：未超过 `auto_retries` 时带指数退避 + 随机抖动重新排队，否则进入 `dead` 死信。
     pub fn fail_event(
         &self,
         job: &str,
@@ -448,8 +477,7 @@ impl WebhookQueue {
         status: &str,
         run_id: Option<&str>,
         error: &str,
-        auto_retries: u32,
-        backoff_s: f64,
+        policy: RetryPolicy,
     ) -> Result<(), WebhookQueueError> {
         let now = core::now_epoch_f64();
         let err_text = core::truncate_head_chars(&format!("{status}: {error}"), 500);
@@ -467,9 +495,10 @@ impl WebhookQueue {
                 let Some(attempts) = attempts else {
                     continue;
                 };
-                if attempts >= 1 && (attempts as u32) <= auto_retries {
+                if attempts >= 1 && (attempts as u32) <= policy.auto_retries {
                     let exp = (attempts - 1).clamp(0, 6) as i32;
-                    let delay = backoff_s.max(0.0) * 2f64.powi(exp);
+                    let delay =
+                        policy.backoff_s.max(0.0) * 2f64.powi(exp) + retry_jitter(policy.jitter_s);
                     let next_retry = now + delay;
                     conn.execute(
                         "UPDATE events SET status = 'queued', run_id = ?1, updated_at = ?2,
@@ -669,6 +698,48 @@ impl WebhookQueue {
         }
     }
 
+    /// 将指定任务（或全部任务）的 dead 事件按 seq 顺序批量重新入队。
+    pub fn retry_all_dead(
+        &self,
+        job: Option<&str>,
+        limit: usize,
+    ) -> Result<usize, WebhookQueueError> {
+        let limit = limit.clamp(1, 10_000) as i64;
+        let now = core::now_epoch_f64();
+        let conn = self.connect()?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res: Result<usize, WebhookQueueError> = (|| {
+            let mut stmt = conn.prepare(
+                "SELECT seq FROM events
+                 WHERE status = 'dead' AND (?1 IS NULL OR job = ?1)
+                 ORDER BY seq LIMIT ?2",
+            )?;
+            let seqs: Vec<i64> = stmt
+                .query_map(params![job, limit], |row| row.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut changed = 0usize;
+            for seq in seqs {
+                changed += conn.execute(
+                    "UPDATE events SET status = 'queued', last_error = NULL,
+                     next_retry_at = NULL, updated_at = ?1
+                     WHERE seq = ?2 AND status = 'dead'",
+                    params![now, seq],
+                )?;
+            }
+            Ok(changed)
+        })();
+        match res {
+            Ok(n) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(n)
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
     pub fn recover(&self) -> Result<(), WebhookQueueError> {
         let now = core::now_epoch_f64();
         let conn = self.connect()?;
@@ -680,6 +751,15 @@ impl WebhookQueue {
     }
 
     pub fn recent(&self, job: Option<&str>, limit: usize) -> Result<Vec<Value>, WebhookQueueError> {
+        self.recent_with_status(job, None, limit)
+    }
+
+    pub fn recent_with_status(
+        &self,
+        job: Option<&str>,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Value>, WebhookQueueError> {
         let conn = self.connect()?;
         let lim = limit as i64;
         let mut rows_out = Vec::new();
@@ -694,6 +774,7 @@ impl WebhookQueue {
             let updated_at: f64 = row.get(6)?;
             let attempts: i64 = row.get(7)?;
             let last_error: Option<String> = row.get(8)?;
+            let next_retry_at: Option<f64> = row.get(9)?;
 
             let mut obj = Map::new();
             obj.insert("job".to_string(), json!(job_s));
@@ -710,29 +791,24 @@ impl WebhookQueue {
             if let Some(err) = last_error {
                 obj.insert("last_error".to_string(), json!(err));
             }
+            if let Some(next) = next_retry_at {
+                obj.insert("next_retry_at".to_string(), json!(next));
+            }
             obj.insert("received_at".to_string(), json!(received_at));
             obj.insert("updated_at".to_string(), json!(updated_at));
             Ok(Value::Object(obj))
         };
 
-        if let Some(j) = job {
-            let mut stmt = conn.prepare(
-                "SELECT job, id, event_type, status, run_id, received_at, updated_at, attempts, last_error
-                 FROM events WHERE job = ?1 ORDER BY seq DESC LIMIT ?2",
-            )?;
-            let iter = stmt.query_map(params![j, lim], map_row)?;
-            for item in iter {
-                rows_out.push(item?);
-            }
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT job, id, event_type, status, run_id, received_at, updated_at, attempts, last_error
-                 FROM events ORDER BY seq DESC LIMIT ?1",
-            )?;
-            let iter = stmt.query_map(params![lim], map_row)?;
-            for item in iter {
-                rows_out.push(item?);
-            }
+        let mut stmt = conn.prepare(
+            "SELECT job, id, event_type, status, run_id, received_at, updated_at,
+                    attempts, last_error, next_retry_at
+             FROM events
+             WHERE (?1 IS NULL OR job = ?1) AND (?2 IS NULL OR status = ?2)
+             ORDER BY seq DESC LIMIT ?3",
+        )?;
+        let iter = stmt.query_map(params![job, status, lim], map_row)?;
+        for item in iter {
+            rows_out.push(item?);
         }
         Ok(rows_out)
     }
