@@ -3,7 +3,7 @@
 use crate::{agents, core, permissions};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -109,6 +109,8 @@ pub fn stop_process(child: &mut Child, stdin_slot: &Mutex<Option<ChildStdin>>, g
 
 type RpcSender = mpsc::Sender<Result<Value, AcpError>>;
 type MessageHandler = Arc<dyn Fn(&str, &Map<String, Value>, Option<&Value>) + Send + Sync>;
+pub type UpdateSink = Arc<dyn Fn(&Map<String, Value>) + Send + Sync>;
+const MAX_ATTACHMENTS: usize = 50;
 
 struct PendingEntry {
     method: String,
@@ -412,6 +414,8 @@ struct TurnState {
     tools: HashMap<String, Map<String, Value>>,
     tool_order: Vec<String>,
     permissions: Vec<Map<String, Value>>,
+    attachments: Vec<Map<String, Value>>,
+    attachment_keys: HashSet<String>,
     stop_reason: Option<String>,
     error: Option<AcpError>,
     cancel_requested: bool,
@@ -422,15 +426,21 @@ pub struct Turn {
     state: Mutex<TurnState>,
     cvar: Condvar,
     transport: Arc<JsonRpcTransport>,
+    sink: Option<UpdateSink>,
 }
 
 impl Turn {
-    fn new(session_id: String, transport: Arc<JsonRpcTransport>) -> Arc<Self> {
+    fn new(
+        session_id: String,
+        transport: Arc<JsonRpcTransport>,
+        sink: Option<UpdateSink>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             session_id,
             state: Mutex::new(TurnState::default()),
             cvar: Condvar::new(),
             transport,
+            sink,
         })
     }
 
@@ -568,30 +578,41 @@ impl Turn {
         text.trim().to_string()
     }
 
+    pub fn attachments(&self) -> Vec<Value> {
+        self.state
+            .lock()
+            .map(|st| st.attachments.iter().cloned().map(Value::Object).collect())
+            .unwrap_or_default()
+    }
+
     fn on_update(&self, update: &Map<String, Value>) {
+        if let Some(cb) = self.sink.as_ref() {
+            cb(update);
+        }
         let kind = update
             .get("sessionUpdate")
             .and_then(Value::as_str)
             .unwrap_or("");
         match kind {
             "agent_message_chunk" => {
-                let chunk = content_text(update.get("content"));
-                if !chunk.is_empty() {
-                    if let Ok(mut st) = self.state.lock() {
+                if let Ok(mut st) = self.state.lock() {
+                    let chunk = consume_chunk(update.get("content"), &mut st);
+                    if !chunk.is_empty() {
                         st.message.push(chunk);
                     }
                 }
             }
             "agent_thought_chunk" => {
-                let chunk = content_text(update.get("content"));
-                if !chunk.is_empty() {
-                    if let Ok(mut st) = self.state.lock() {
+                if let Ok(mut st) = self.state.lock() {
+                    let chunk = consume_chunk(update.get("content"), &mut st);
+                    if !chunk.is_empty() {
                         st.thought.push(chunk);
                     }
                 }
             }
             "tool_call" => {
                 if let Ok(mut st) = self.state.lock() {
+                    collect_tool_attachments(update.get("content"), &mut st);
                     let mut tool_id = update
                         .get("toolCallId")
                         .or_else(|| update.get("id"))
@@ -625,6 +646,7 @@ impl Turn {
                     return;
                 }
                 if let Ok(mut st) = self.state.lock() {
+                    collect_tool_attachments(update.get("content"), &mut st);
                     if !st.tools.contains_key(&tool_id) {
                         st.tool_order.push(tool_id.clone());
                         let mut m = Map::new();
@@ -680,18 +702,249 @@ impl Turn {
     }
 }
 
-fn content_text(content: Option<&Value>) -> String {
-    let Some(val) = content else {
-        return String::new();
-    };
-    match val {
-        Value::String(s) => s.clone(),
-        Value::Object(map) => map
+fn base64_size(data: &str) -> usize {
+    let trimmed = data.trim_end_matches('=');
+    trimmed.len() * 3 / 4
+}
+
+fn short_sha256(data: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data.as_bytes());
+    hex::encode(&hasher.finalize()[..8])
+}
+
+fn register_attachment(st: &mut TurnState, meta: Map<String, Value>) {
+    if st.attachments.len() >= MAX_ATTACHMENTS {
+        return;
+    }
+    let key = serde_json::to_string(&meta).unwrap_or_default();
+    if st.attachment_keys.insert(key) {
+        st.attachments.push(meta);
+    }
+}
+
+fn string_field<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| {
+        obj.get(*k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+/// 渲染 ACP ContentBlock；`st` 为 Some 时登记附件元数据（绝不保留 base64/blob 原始数据）。
+fn render_content_block(block: &Map<String, Value>, st: Option<&mut TurnState>) -> String {
+    let typ = block
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match typ.as_str() {
+        "text" | "" => block
             .get("text")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
+        "image" | "audio" => {
+            let mime = block
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("application/octet-stream");
+            let mut meta = Map::new();
+            meta.insert("type".to_string(), json!(typ));
+            meta.insert("mime_type".to_string(), json!(mime));
+            if let Some(data) = block
+                .get("data")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                meta.insert("size_bytes".to_string(), json!(base64_size(data)));
+                meta.insert("sha256".to_string(), json!(short_sha256(data)));
+            }
+            if let Some(uri) = string_field(block, &["uri"]) {
+                meta.insert("uri".to_string(), json!(uri));
+            }
+            if let Some(st) = st {
+                register_attachment(st, meta);
+            }
+            format!("[{typ} {mime}]")
+        }
+        "resource_link" => {
+            let uri = string_field(block, &["uri"]).unwrap_or("");
+            let name = string_field(block, &["name", "title"]).unwrap_or(uri);
+            let mut meta = Map::new();
+            meta.insert("type".to_string(), json!("resource_link"));
+            for (key, field) in [
+                ("uri", "uri"),
+                ("name", "name"),
+                ("title", "title"),
+                ("description", "description"),
+                ("mime_type", "mimeType"),
+            ] {
+                if let Some(val) = string_field(block, &[field]) {
+                    meta.insert(key.to_string(), json!(val));
+                }
+            }
+            if let Some(st) = st {
+                register_attachment(st, meta);
+            }
+            if uri.is_empty() {
+                format!("[resource_link {name}]")
+            } else if name == uri {
+                format!("[resource_link {uri}]")
+            } else {
+                format!("[resource_link {name} {uri}]")
+            }
+        }
+        "resource" => {
+            let res = block
+                .get("resource")
+                .and_then(Value::as_object)
+                .unwrap_or(block);
+            let uri = string_field(res, &["uri"]).unwrap_or("");
+            let text = res
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let mut meta = Map::new();
+            meta.insert("type".to_string(), json!("resource"));
+            if !uri.is_empty() {
+                meta.insert("uri".to_string(), json!(uri));
+            }
+            if let Some(mime) = string_field(res, &["mimeType"]) {
+                meta.insert("mime_type".to_string(), json!(mime));
+            }
+            if let Some(t) = text {
+                meta.insert("text_chars".to_string(), json!(t.chars().count()));
+            }
+            if let Some(blob) = res
+                .get("blob")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                meta.insert("blob_bytes".to_string(), json!(base64_size(blob)));
+                meta.insert("sha256".to_string(), json!(short_sha256(blob)));
+            }
+            if let Some(st) = st {
+                register_attachment(st, meta);
+            }
+            let mut out = if uri.is_empty() {
+                "[resource]".to_string()
+            } else {
+                format!("[resource {uri}]")
+            };
+            if let Some(t) = text {
+                out.push(' ');
+                out.push_str(t);
+            }
+            out
+        }
+        _ => block
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+    }
+}
+
+fn consume_chunk(content: Option<&Value>, st: &mut TurnState) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Object(map)) => render_content_block(map, Some(st)),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_object)
+            .map(|m| render_content_block(m, Some(st)))
+            .collect::<Vec<_>>()
+            .join(""),
         _ => String::new(),
+    }
+}
+
+fn collect_tool_attachments(content: Option<&Value>, st: &mut TurnState) {
+    match content {
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(obj) = item.as_object() {
+                    let _ = render_content_block(obj, Some(st));
+                }
+            }
+        }
+        Some(Value::Object(obj)) => {
+            let _ = render_content_block(obj, Some(st));
+        }
+        _ => {}
+    }
+}
+
+fn preview_content(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Object(map)) => render_content_block(map, None),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_object)
+            .map(|m| render_content_block(m, None))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+/// 将 ACP `session/update` 格式化为可读的流式进度行（不包含 base64/blob 数据）。
+pub fn update_summary_line(update: &Map<String, Value>) -> Option<String> {
+    let kind = update.get("sessionUpdate").and_then(Value::as_str)?;
+    match kind {
+        "agent_message_chunk" => {
+            let text = preview_content(update.get("content"));
+            if text.is_empty() {
+                None
+            } else {
+                Some(format!("[message] {text}"))
+            }
+        }
+        "agent_thought_chunk" => {
+            let text = preview_content(update.get("content"));
+            if text.is_empty() {
+                None
+            } else {
+                Some(format!("[thought] {text}"))
+            }
+        }
+        "tool_call" => {
+            let title = string_field(update, &["title"]).unwrap_or("tool");
+            let kind = string_field(update, &["kind"]).unwrap_or("");
+            let status = string_field(update, &["status"]).unwrap_or("");
+            let extra: Vec<&str> = [kind, status]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect();
+            if extra.is_empty() {
+                Some(format!("[tool] {title}"))
+            } else {
+                Some(format!("[tool] {title} ({})", extra.join("/")))
+            }
+        }
+        "tool_call_update" => {
+            let title = string_field(update, &["title"])
+                .or_else(|| string_field(update, &["toolCallId", "id"]))
+                .unwrap_or("tool");
+            let status = string_field(update, &["status"]).unwrap_or("");
+            let content = preview_content(update.get("content"));
+            let mut line = format!("[tool] {title}");
+            if !status.is_empty() {
+                line.push(' ');
+                line.push_str(status);
+            }
+            if !content.is_empty() {
+                line.push(' ');
+                line.push_str(&content);
+            }
+            Some(line)
+        }
+        _ => None,
     }
 }
 
@@ -990,10 +1243,19 @@ impl AcpProvider {
     }
 
     pub fn prompt(&self, session_id: &str, text: &str) -> Result<Arc<Turn>, AcpError> {
+        self.prompt_with_sink(session_id, text, None)
+    }
+
+    pub fn prompt_with_sink(
+        &self,
+        session_id: &str,
+        text: &str,
+        sink: Option<UpdateSink>,
+    ) -> Result<Arc<Turn>, AcpError> {
         let Some(ref rpc) = self.transport else {
             return Err(AcpError::new("ACP provider is not started", "not_started"));
         };
-        let turn = Turn::new(session_id.to_string(), rpc.clone());
+        let turn = Turn::new(session_id.to_string(), rpc.clone(), sink);
         if let Ok(mut map) = self.turns.lock() {
             if let Some(prev) = map.get(session_id) {
                 if !prev.completed() {
@@ -1272,6 +1534,18 @@ impl AcpRunner {
         timeout_s: Option<f64>,
         interrupt: Option<&(dyn Fn() -> Option<String> + Send + Sync)>,
     ) -> Map<String, Value> {
+        self.call_with_sink(agent, prompt, values, timeout_s, interrupt, None)
+    }
+
+    pub fn call_with_sink(
+        &mut self,
+        agent: &Map<String, Value>,
+        prompt: &str,
+        values: Option<&HashMap<String, String>>,
+        timeout_s: Option<f64>,
+        interrupt: Option<&(dyn Fn() -> Option<String> + Send + Sync)>,
+        sink: Option<UpdateSink>,
+    ) -> Map<String, Value> {
         let mut fields = values.cloned().unwrap_or_default();
         fields.remove("prompt");
 
@@ -1337,7 +1611,7 @@ impl AcpRunner {
             session_id = Some(sid.clone());
             action = Some(act);
             let prov = self.provider.as_ref().unwrap();
-            let turn = prov.prompt(&sid, prompt)?;
+            let turn = prov.prompt_with_sink(&sid, prompt, sink)?;
             turn_opt = Some(turn.clone());
             let (st, rsn) = wait_turn(&turn, timeout, interrupt)?;
             status = st;
@@ -1392,6 +1666,10 @@ impl AcpRunner {
             .as_ref()
             .map(|t| t.full_output())
             .unwrap_or_default();
+        let attachments = turn_opt
+            .as_ref()
+            .map(|t| t.attachments())
+            .unwrap_or_default();
         let exit_code = match status.as_str() {
             "ok" => 0,
             "timeout" => 124,
@@ -1415,6 +1693,7 @@ impl AcpRunner {
             "session_id": session_id,
             "stop_reason": reason,
             "session_action": action,
+            "attachments": attachments,
         })
         .as_object()
         .cloned()

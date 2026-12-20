@@ -1161,6 +1161,11 @@ pub fn run_job(
             }
         }
     }
+    if let Some(atts) = result.get("attachments").and_then(Value::as_array) {
+        if !atts.is_empty() {
+            record.insert("attachments".to_string(), Value::Array(atts.clone()));
+        }
+    }
     let final_status = record
         .get("status")
         .and_then(Value::as_str)

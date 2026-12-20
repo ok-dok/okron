@@ -110,6 +110,29 @@ def handle_prompt(request_id: int, params: dict) -> None:
             text_chunk(session_id, json.dumps(sys.argv[1:]))
             respond(request_id, {"stopReason": "end_turn"})
             return
+        if text == "attachments":
+            update(session_id, {"sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "image", "mimeType": "image/png",
+                                            "data": "aGVsbG8="}})
+            update(session_id, {"sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "resource_link",
+                                            "uri": "file:///tmp/report.md",
+                                            "name": "report.md",
+                                            "title": "Report"}})
+            update(session_id, {"sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "resource",
+                                            "resource": {"uri": "file:///tmp/doc.txt",
+                                                         "mimeType": "text/plain",
+                                                         "text": "resource body"}}})
+            update(session_id, {"sessionUpdate": "tool_call", "toolCallId": "tool-audio",
+                                "title": "audio tool", "kind": "execute", "status": "pending"})
+            update(session_id, {"sessionUpdate": "tool_call_update", "toolCallId": "tool-audio",
+                                "status": "completed",
+                                "content": [{"type": "audio", "mimeType": "audio/wav",
+                                             "data": "UklGRg=="}]})
+            text_chunk(session_id, " done")
+            respond(request_id, {"stopReason": "end_turn"})
+            return
         text_chunk(session_id, "hello ")
         update(session_id, {"sessionUpdate": "agent_thought_chunk",
                             "content": {"type": "text", "text": "thinking"}})

@@ -138,6 +138,7 @@ okron agent add opencode-acp --preset opencode-acp --mcp-hub gate
 
 # 先只看启动参数，再真实跑一次
 okron agent test hermes-acp
+okron agent test <acp-agent> --exec --stream --prompt "ping"  # ACP session/update 实时进度到 stderr；附件仅元数据
 okron agent test hermes-acp --exec --prompt "回复 OK"
 
 # 自动审批：只放行读类 + 白名单里的工具/命令

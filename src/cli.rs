@@ -316,6 +316,9 @@ pub enum AgentCommands {
         /// 测试时发送的提示词（默认 "ping"）
         #[arg(long, allow_hyphen_values = true)]
         prompt: Option<String>,
+        /// ACP 协议下实时把 session/update 进度行打印到 stderr（不输出附件原始数据）
+        #[arg(long)]
+        stream: bool,
     },
 }
 
@@ -1949,7 +1952,12 @@ where
                     }
                 }
             }
-            AgentCommands::Test { name, exec, prompt } => {
+            AgentCommands::Test {
+                name,
+                exec,
+                prompt,
+                stream,
+            } => {
                 let spec = match agents::load(&name) {
                     Ok(s) => s,
                     Err(err) => {
@@ -1987,7 +1995,20 @@ where
                 );
                 if exec {
                     let p = prompt.as_deref().unwrap_or("ping");
-                    let res = agents::spawn(&spec, p, None, None);
+                    let res =
+                        if stream && spec.get("protocol").and_then(Value::as_str) == Some("acp") {
+                            let sink: crate::acp::UpdateSink =
+                                std::sync::Arc::new(|update: &serde_json::Map<String, Value>| {
+                                    if let Some(line) = crate::acp::update_summary_line(update) {
+                                        eprintln!("{line}");
+                                        let _ = std::io::Write::flush(&mut std::io::stderr());
+                                    }
+                                });
+                            let mut runner = crate::acp::AcpRunner::new(None);
+                            runner.call_with_sink(&spec, p, None, None, None, Some(sink))
+                        } else {
+                            agents::spawn(&spec, p, None, None)
+                        };
                     let summary = json!({
                         "status": res.get("status"),
                         "exit": res.get("exit"),
@@ -1997,6 +2018,7 @@ where
                         "protocol": res.get("protocol"),
                         "session_id": res.get("session_id"),
                         "stop_reason": res.get("stop_reason"),
+                        "attachments": res.get("attachments"),
                     });
                     println!(
                         "{}",

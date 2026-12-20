@@ -145,6 +145,13 @@ Provider 侧审批（`permission_mode`，例如 `default` / `acceptEdits`），�
 1. **`tick` / `job run`（ephemeral）**：每次执行独立启动、握手、执行并回收 Provider，不留常驻进程。
 2. **`webhook serve`（resident）**：每个 Webhook 任务按「Agent 配置 + 工作目录 + Hub 配置」计算指纹，串行复用常驻 `AcpRunner`（`session_action=reused`），并在 `$OKRON_HOME/state/webhook/<job>.json` 记录检查点。进程重启或 Provider 异常退出后，仅当 `initialize` 返回 `agentCapabilities.loadSession=true` 时调用 `session/load` 恢复（`loaded`）；不支持或加载失败时自动回退 `session/new`（`fallback`）并写审计日志，且绝不自动重放结果未知的在途提示词。加载期间回放的历史消息不会混入新一轮输出。
 
+## 流式进度与附件
+
+- `okron agent test <name> --exec --stream` 会在 stderr 实时输出 `session/update` 精简进度行（`[message]` / `[thought]` / `[tool]`），stdout 仍只输出最终 JSON 摘要；不加 `--stream` 行为不变。
+- ACP `agent_message_chunk` 支持非文本 ContentBlock：`image` / `audio` 渲染为 `[image <mime>]` / `[audio <mime>]`，`resource_link` 渲染为 `[resource_link <name> <uri>]`，内嵌 `resource` 渲染为 `[resource <uri>]` 并附文本内容。无文本的附件块也会在输出中保留占位符。
+- 附件元数据写入 ACP 结果与 run record 的 `attachments` 字段（最多 50 条去重）：包含 `type`、`mime_type`、`uri`/`name`/`title`/`description`、`text_chars`、`blob_bytes`、`size_bytes` 与 `sha256` 短指纹；**绝不保存或输出 image/audio 的 base64 `data` 与 blob 原始内容**。工具调用更新（`tool_call_update`）中的附件同样登记，并在流式进度行显示占位符。
+- 流式进度行仅用于本机可观测性，不写入 run record；run record 仍保存最终 `stdout_tail`、`stderr_tail` 与 `attachments` 元数据。
+
 ## 真实 Provider 验收与边界
 
 完整兼容矩阵与验证状态见 [providers.md](providers.md)；安全模型见 [SECURITY.md](../SECURITY.md)。

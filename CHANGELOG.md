@@ -38,6 +38,11 @@
 - **批量死信重放**：`okron webhook retry --all-dead [--job <name>] [--limit N]` 按 seq 顺序批量将 `dead` 事件重新入队（默认上限 100，1..10000），单事件 `okron webhook retry <id>` 保持兼容。
 - **重试抖动**：任务新增 `webhook_retry_jitter_s`（0..3600，默认 0）及 `--webhook-retry-jitter`；失败重试延迟为 `backoff * 2^(attempt-1) + random(0..jitter)`，避免多任务同时重试造成惊群。事件记录新增 `next_retry_at` 便于排查。
 
+### ACP 流式进度与附件元数据（P2 生态）
+
+- **流式进度**：`okron agent test <name> --exec --stream` 在 stderr 实时输出 ACP `session/update` 精简进度行（`[message]` / `[thought]` / `[tool]`），stdout 仍只输出最终 JSON 摘要；`AcpRunner::call_with_sink` 提供增量回调，不改变默认调用行为。
+- **附件支持**：`agent_message_chunk` 与 `tool_call_update` 支持 `image` / `audio` / `resource_link` / `resource` ContentBlock，输出占位符与资源文本；ACP 结果与 run record 新增 `attachments` 元数据数组（去重上限 50，含类型/mime/uri/text_chars/blob_bytes/短 sha256），永不保存或输出 base64 `data` 与 blob 原始内容。新增 `acp_stream_attachments` 测试覆盖流式顺序、附件元数据、原始数据不泄露与 run record 持久化。
+
 ### Webhook PR/MR 变更文件 API 回退（P1 生态）
 
 - **changed files 自动拉取**：任务新增 `--webhook-fetch-files`、`--webhook-api-token-env`、`--webhook-api-base`（`webhook_fetch_files` / `webhook_api_token_env` / `webhook_api_base`）。当 `github` / `gitlab` PR/MR payload 不含变更文件且过滤规则包含 `paths` 或 `exclude_paths` 时，Webhook 服务经平台 API 拉取 changed files 再过滤：GitHub 分页最多 1000 条并校验响应结构，GitLab `/changes` 校验 changes 数组；token 仅从环境变量读取，不落日志。
