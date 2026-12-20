@@ -211,6 +211,19 @@ fn normalize_config_value(key: &str, raw: &str) -> Result<Value, String> {
             }
             Ok(Value::String(value.to_string()))
         }
+        "broker_socket" => {
+            let value = raw.trim();
+            if value.is_empty() {
+                return Err(
+                    "broker_socket cannot be empty (use `okron config unset broker_socket`)"
+                        .to_string(),
+                );
+            }
+            if value.len() > 4096 {
+                return Err("broker_socket must be <= 4096 bytes".to_string());
+            }
+            Ok(Value::String(value.to_string()))
+        }
         "sampling_command" => {
             let value = raw.trim();
             if value.is_empty() {
@@ -245,7 +258,7 @@ fn normalize_config_value(key: &str, raw: &str) -> Result<Value, String> {
             Ok(json!(n))
         }
         _ => Err(format!(
-            "unknown config key {key:?} (supported: alert_command, runs_keep, runs_max_age_days, sampling_command)"
+            "unknown config key {key:?} (supported: alert_command, runs_keep, runs_max_age_days, sampling_command, broker_socket)"
         )),
     }
 }
@@ -263,10 +276,10 @@ pub fn config_set(key: &str, raw: &str) -> Result<Map<String, Value>, String> {
 pub fn config_unset(key: &str) -> Result<Map<String, Value>, String> {
     if !matches!(
         key,
-        "alert_command" | "runs_keep" | "runs_max_age_days" | "sampling_command"
+        "alert_command" | "runs_keep" | "runs_max_age_days" | "sampling_command" | "broker_socket"
     ) {
         return Err(format!(
-            "unknown config key {key:?} (supported: alert_command, runs_keep, runs_max_age_days, sampling_command)"
+            "unknown config key {key:?} (supported: alert_command, runs_keep, runs_max_age_days, sampling_command, broker_socket)"
         ));
     }
     let mut map = config_load();
@@ -327,6 +340,26 @@ pub fn alert_command() -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
+}
+
+pub fn broker_socket() -> Option<PathBuf> {
+    let raw = if let Some(v) = env_value("OKRON_BROKER_SOCKET") {
+        if !v.trim().is_empty() {
+            Some(v)
+        } else {
+            None
+        }
+    } else {
+        config_load()
+            .get("broker_socket")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+    }?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(expand_tilde(Path::new(trimmed)))
 }
 
 pub fn sampling_command() -> Option<String> {

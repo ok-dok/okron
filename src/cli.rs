@@ -138,13 +138,22 @@ pub enum Commands {
         cmd: GateCommands,
     },
 
-    /// 管理本地运维配置（alert_command / runs_keep / sampling_command，存储于 $OKRON_HOME/config.json）
+    /// 管理本地运维配置（alert_command / runs_keep / sampling_command / broker_socket，存储于 $OKRON_HOME/config.json）
     #[command(
-        after_help = "示例:\n  okron config show\n  okron config set alert_command 'curl -fsS -X POST https://example.com/hook -d @-'\n  okron config set runs_keep 200\n  okron config set sampling_command 'python3 sampler.py'\n  okron config unset alert_command"
+        after_help = "示例:\n  okron config show\n  okron config set alert_command 'curl -fsS -X POST https://example.com/hook -d @-'\n  okron config set runs_keep 200\n  okron config set sampling_command 'python3 sampler.py'\n  okron config set broker_socket ~/.okron/run/broker.sock\n  okron config unset alert_command"
     )]
     Config {
         #[command(subcommand)]
         cmd: ConfigCommands,
+    },
+
+    /// 本地凭据 Broker：集中为 HTTP MCP 上游注入 secrets/OAuth，客户端不接触原始凭据
+    #[command(
+        after_help = "示例:\n  okron broker serve\n  okron broker serve --socket /tmp/okron-broker.sock\n  okron broker status\n  okron config set broker_socket ~/.okron/run/broker.sock"
+    )]
+    Broker {
+        #[command(subcommand)]
+        cmd: BrokerCommands,
     },
 
     /// 以 Prometheus 文本格式输出本地指标（gates / jobs / webhook 队列与服务状态）
@@ -652,7 +661,7 @@ pub enum GateCommands {
 pub enum ConfigCommands {
     /// 显示当前配置文件内容（$OKRON_HOME/config.json）
     Show,
-    /// 设置配置项：alert_command | runs_keep | sampling_command
+    /// 设置配置项：alert_command | runs_keep | runs_max_age_days | sampling_command | broker_socket
     Set {
         /// 配置键
         key: String,
@@ -664,6 +673,22 @@ pub enum ConfigCommands {
     Unset {
         /// 配置键
         key: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BrokerCommands {
+    /// 在 Unix socket 上启动本地凭据 Broker 服务（权限 0600，仅允许当前 UID 连接）
+    Serve {
+        /// socket 路径（默认 $OKRON_HOME/run/broker.sock）
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+    },
+    /// 探测 Broker 是否可达并输出版本信息
+    Status {
+        /// socket 路径（默认 $OKRON_HOME/run/broker.sock）
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
     },
 }
 
@@ -2670,6 +2695,43 @@ where
                     2
                 }
             },
+        },
+        Commands::Broker { cmd } => match cmd {
+            BrokerCommands::Serve { socket } => {
+                let path = socket
+                    .or_else(core::broker_socket)
+                    .unwrap_or_else(crate::broker::default_socket_path);
+                match crate::broker::serve(&path) {
+                    Ok(()) => 0,
+                    Err(err) => {
+                        eprintln!("okron: {err}");
+                        1
+                    }
+                }
+            }
+            BrokerCommands::Status { socket } => {
+                let path = socket
+                    .or_else(core::broker_socket)
+                    .unwrap_or_else(crate::broker::default_socket_path);
+                match crate::broker::ping(&path) {
+                    Ok(info) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "socket": path,
+                                "version": info.get("version").cloned().unwrap_or(Value::Null),
+                            }))
+                            .unwrap_or_default()
+                        );
+                        0
+                    }
+                    Err(err) => {
+                        eprintln!("okron: {err}");
+                        1
+                    }
+                }
+            }
         },
         Commands::Metrics => {
             print!("{}", metrics::render_prometheus());

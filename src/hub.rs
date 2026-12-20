@@ -10,7 +10,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -469,6 +469,7 @@ pub struct HttpMcpClient {
     session_id: Mutex<Option<String>>,
     next_id: AtomicI64,
     capabilities: Value,
+    broker: Option<(String, PathBuf)>,
 }
 
 impl HttpMcpClient {
@@ -502,8 +503,36 @@ impl HttpMcpClient {
             session_id: Mutex::new(None),
             next_id: AtomicI64::new(1),
             capabilities: Value::Null,
+            broker: None,
         };
-        let init = http.request(
+        http.initialize(timeout, client_capabilities)?;
+        Ok(http)
+    }
+
+    fn connect_broker(
+        server: &str,
+        socket: &Path,
+        timeout: Duration,
+        client_capabilities: &Value,
+    ) -> Result<Self, String> {
+        let client = HttpClient::builder()
+            .build()
+            .map_err(|e| format!("http client build failed: {e}"))?;
+        let mut http = Self {
+            url: String::new(),
+            client,
+            headers: HeaderMap::new(),
+            session_id: Mutex::new(None),
+            next_id: AtomicI64::new(1),
+            capabilities: Value::Null,
+            broker: Some((server.to_string(), socket.to_path_buf())),
+        };
+        http.initialize(timeout, client_capabilities)?;
+        Ok(http)
+    }
+
+    fn initialize(&mut self, timeout: Duration, client_capabilities: &Value) -> Result<(), String> {
+        let init = self.request(
             "initialize",
             json!({
                 "protocolVersion": "2025-03-26",
@@ -512,40 +541,40 @@ impl HttpMcpClient {
             }),
             timeout,
         )?;
-        http.capabilities = init.get("capabilities").cloned().unwrap_or(Value::Null);
-        let _ = http.notify("notifications/initialized", timeout);
-        Ok(http)
-    }
-
-    fn notify(&self, method: &str, timeout: Duration) -> Result<(), String> {
-        let mut req = self
-            .client
-            .post(&self.url)
-            .headers(self.headers.clone())
-            .timeout(timeout)
-            .json(&json!({"jsonrpc": "2.0", "method": method}));
-        if let Ok(guard) = self.session_id.lock() {
-            if let Some(ref sid) = *guard {
-                req = req.header("Mcp-Session-Id", sid);
-            }
-        }
-        let _ = req.send();
+        self.capabilities = init.get("capabilities").cloned().unwrap_or(Value::Null);
+        let _ = self.notify("notifications/initialized", timeout);
         Ok(())
     }
 
-    fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+    fn send_payload(
+        &self,
+        payload: &Value,
+        timeout: Duration,
+    ) -> Result<(u16, Option<String>, String, String), String> {
+        if let Some((ref server, ref socket)) = self.broker {
+            let mut headers = vec![
+                ("Content-Type".to_string(), "application/json".to_string()),
+                (
+                    "Accept".to_string(),
+                    "application/json, text/event-stream".to_string(),
+                ),
+            ];
+            if let Ok(guard) = self.session_id.lock() {
+                if let Some(ref sid) = *guard {
+                    headers.push(("Mcp-Session-Id".to_string(), sid.clone()));
+                }
+            }
+            let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
+            let resp =
+                crate::broker::http_mcp_request(socket, server, "POST", &headers, &body, timeout)?;
+            return Ok((resp.status, resp.session_id, resp.content_type, resp.body));
+        }
         let mut req = self
             .client
             .post(&self.url)
             .headers(self.headers.clone())
             .timeout(timeout)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": method,
-                "params": params,
-            }));
+            .json(payload);
         if let Ok(guard) = self.session_id.lock() {
             if let Some(ref sid) = *guard {
                 req = req.header("Mcp-Session-Id", sid);
@@ -558,24 +587,18 @@ impl HttpMcpClient {
                 format!("HTTP MCP request failed: {e}")
             }
         })?;
-        if !resp.status().is_success() {
-            return Err(format!("HTTP MCP returned status {}", resp.status()));
-        }
-        if let Some(sid_hdr) = resp
+        let status = resp.status().as_u16();
+        let sid = resp
             .headers()
             .get("mcp-session-id")
             .and_then(|v| v.to_str().ok())
-        {
-            if let Ok(mut guard) = self.session_id.lock() {
-                *guard = Some(sid_hdr.to_string());
-            }
-        }
+            .map(ToString::to_string);
         let ctype = resp
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
-            .to_lowercase();
+            .to_string();
         let text = resp.text().map_err(|e| {
             if e.is_timeout() {
                 "timeout".to_string()
@@ -583,7 +606,33 @@ impl HttpMcpClient {
                 format!("HTTP body read failed: {e}")
             }
         })?;
+        Ok((status, sid, ctype, text))
+    }
 
+    fn notify(&self, method: &str, timeout: Duration) -> Result<(), String> {
+        let payload = json!({"jsonrpc": "2.0", "method": method});
+        let _ = self.send_payload(&payload, timeout);
+        Ok(())
+    }
+
+    fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let (status, sid_hdr, ctype, text) = self.send_payload(&payload, timeout)?;
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP MCP returned status {status}"));
+        }
+        if let Some(sid_hdr) = sid_hdr {
+            if let Ok(mut guard) = self.session_id.lock() {
+                *guard = Some(sid_hdr);
+            }
+        }
+        let ctype = ctype.to_lowercase();
         let msg_val: Value = if ctype.contains("text/event-stream") {
             let mut matched = None;
             for line in text.lines() {
@@ -646,13 +695,13 @@ impl McpSession {
                 "transport {transport:?} was removed (HTTP+SSE deprecated 2025-03-26); re-add this server with --transport http"
             ));
         }
-        let merged = merge_secrets(spec);
         let client_capabilities = if core::sampling_command().is_some() {
             json!({"sampling": {}})
         } else {
             json!({})
         };
         if transport == "stdio" {
+            let merged = merge_secrets(spec);
             let cmd = spec.get("command").and_then(Value::as_str).unwrap_or("");
             let args: Vec<String> = spec
                 .get("args")
@@ -673,6 +722,15 @@ impl McpSession {
             )?))
         } else {
             let url = spec.get("url").and_then(Value::as_str).unwrap_or("");
+            if let Some(socket) = core::broker_socket() {
+                return Ok(Self::Http(HttpMcpClient::connect_broker(
+                    sname,
+                    &socket,
+                    timeout,
+                    &client_capabilities,
+                )?));
+            }
+            let merged = merge_secrets(spec);
             let mut headers = merged.headers;
             let has_auth = headers
                 .keys()
@@ -1230,6 +1288,8 @@ fn is_connection_error(err: &str) -> bool {
         || lower.contains("stdin poisoned")
         || lower.contains("write to mcp failed")
         || lower.contains("http mcp request failed")
+        || lower.contains("broker upstream http request failed")
+        || lower.contains("credential broker")
         || lower.contains("connection")
 }
 

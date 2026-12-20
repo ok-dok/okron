@@ -3,6 +3,7 @@
 pub mod acp;
 pub mod agents;
 pub mod audit;
+pub mod broker;
 pub mod call;
 pub mod cli;
 pub mod core;

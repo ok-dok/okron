@@ -126,6 +126,7 @@ ENTRYPOINT ["okron"]
 - `runs_max_age_days`：按文件年龄自动删除超过 N 天的 run record（默认 0 关闭；环境变量 `OKRON_RUNS_MAX_AGE_DAYS` 可覆盖）。
 - `alert_command`：统一告警钩子命令（环境变量 `OKRON_ALERT_COMMAND` 可覆盖），接收 `log.jsonl` 中 `kind=alert` 的 JSON 行与 `OKRON_ALERT_CODE`，由有界后台队列异步执行。
 - `sampling_command`：MCP Hub 应答上游 `sampling/createMessage` 请求的本地命令（环境变量 `OKRON_HUB_SAMPLING_COMMAND` 可覆盖），JSON 从 stdin 输入并从 stdout 返回结果。
+- `broker_socket`：本地凭据 Broker 的 Unix socket 路径（环境变量 `OKRON_BROKER_SOCKET` 可覆盖；默认 socket 路径 `$OKRON_HOME/run/broker.sock`）。设置后 Hub 将 HTTP MCP 请求经 Broker 转发，由 Broker 注入 secrets/OAuth 并刷新令牌；未设置时回退为 Hub 直接读取凭据。
 
 ```bash
 okron config set alert_command 'curl -fsS -X POST http://127.0.0.1:9000/hook --data-binary @-'
@@ -134,6 +135,9 @@ okron doctor     # 配置、告警、OAuth 缓存、runs、服务单元与 Provi
 okron doctor --probe  # 额外探测每个 MCP 上游连通性
 okron audit export --since 24h --kind alert  # 导出过滤后的审计日志（JSON Lines）
 okron audit summary --since 24h              # 聚合审计日志统计（JSON）
+okron broker serve                           # 启动凭据 Broker（默认 $OKRON_HOME/run/broker.sock，0600）
+okron broker status                          # 探测 Broker（--socket 可覆盖路径）
+okron config set broker_socket ~/.okron/run/broker.sock  # 启用 Hub HTTP MCP 经 Broker 转发
 ```
 
 ## 状态目录结构

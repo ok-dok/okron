@@ -38,6 +38,11 @@
 - **批量死信重放**：`okron webhook retry --all-dead [--job <name>] [--limit N]` 按 seq 顺序批量将 `dead` 事件重新入队（默认上限 100，1..10000），单事件 `okron webhook retry <id>` 保持兼容。
 - **重试抖动**：任务新增 `webhook_retry_jitter_s`（0..3600，默认 0）及 `--webhook-retry-jitter`；失败重试延迟为 `backoff * 2^(attempt-1) + random(0..jitter)`，避免多任务同时重试造成惊群。事件记录新增 `next_retry_at` 便于排查。
 
+### 凭据 Broker（P0 安全边界 MVP）
+
+- **HTTP MCP 凭据外置**：新增 `okron broker serve [--socket <path>]` 与 `okron broker status`，在 `0600` Unix socket 上代理 HTTP MCP 请求；配置 `broker_socket`（或 `OKRON_BROKER_SOCKET`）后，Hub 只发送 JSON-RPC 与白名单协议头，由 Broker 读取 `secrets/<server>.json`、注入 `Authorization`/自定义头并按需刷新 OAuth 令牌，客户端不接触原始凭据。
+- **约束与审计**：Broker 仅允许访问 `mcp` 注册表中的 HTTP(S) 上游、丢弃客户端自带凭据头、校验对端 UID、限制单实例与 32 路并发、拒绝删除非 socket 路径，且仅记录 `kind=broker` 元数据审计；不可达时 fail-closed。`broker_mcp` 测试覆盖静态密钥注入、客户端伪造头被忽略、OAuth 过期刷新、单实例互斥、非 socket 保护与 0600 权限。
+
 ### 调度可靠性与门控工具链（后续迭代）
 
 - **Cron 宏**：调度表达式支持 `@hourly` / `@daily` / `@midnight` / `@weekly` / `@monthly` / `@yearly` / `@annually`，与 5 段 Cron 等价解析。
