@@ -211,6 +211,24 @@ fn normalize_config_value(key: &str, raw: &str) -> Result<Value, String> {
             }
             Ok(Value::String(value.to_string()))
         }
+        "gate_sandbox" => {
+            let value = raw.trim().to_ascii_lowercase();
+            match value.as_str() {
+                "off" | "disabled" | "none" | "auto" | "sandbox-exec" | "sandbox_exec" | "bwrap"
+                | "bubblewrap" => {
+                    let canonical = match value.as_str() {
+                        "sandbox_exec" => "sandbox-exec",
+                        "bubblewrap" => "bwrap",
+                        "disabled" | "none" => "off",
+                        _ => value.as_str(),
+                    };
+                    Ok(Value::String(canonical.to_string()))
+                }
+                _ => Err(format!(
+                    "invalid gate_sandbox {value:?} (supported: off, auto, sandbox-exec, bwrap)"
+                )),
+            }
+        }
         "broker_socket" => {
             let value = raw.trim();
             if value.is_empty() {
@@ -258,7 +276,7 @@ fn normalize_config_value(key: &str, raw: &str) -> Result<Value, String> {
             Ok(json!(n))
         }
         _ => Err(format!(
-            "unknown config key {key:?} (supported: alert_command, runs_keep, runs_max_age_days, sampling_command, broker_socket)"
+            "unknown config key {key:?} (supported: alert_command, runs_keep, runs_max_age_days, sampling_command, broker_socket, gate_sandbox)"
         )),
     }
 }
@@ -276,10 +294,15 @@ pub fn config_set(key: &str, raw: &str) -> Result<Map<String, Value>, String> {
 pub fn config_unset(key: &str) -> Result<Map<String, Value>, String> {
     if !matches!(
         key,
-        "alert_command" | "runs_keep" | "runs_max_age_days" | "sampling_command" | "broker_socket"
+        "alert_command"
+            | "runs_keep"
+            | "runs_max_age_days"
+            | "sampling_command"
+            | "broker_socket"
+            | "gate_sandbox"
     ) {
         return Err(format!(
-            "unknown config key {key:?} (supported: alert_command, runs_keep, runs_max_age_days, sampling_command, broker_socket)"
+            "unknown config key {key:?} (supported: alert_command, runs_keep, runs_max_age_days, sampling_command, broker_socket, gate_sandbox)"
         ));
     }
     let mut map = config_load();

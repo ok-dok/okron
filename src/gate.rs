@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -77,7 +77,18 @@ pub fn run_gate_script(
         .unwrap_or(0.0);
     let effective_admit = (last_admit - overlap).max(0.0);
 
-    let mut cmd = Command::new(gate);
+    let mut cmd = match crate::sandbox::gate_command(gate) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            return ScriptOutput {
+                ok: false,
+                stdout: String::new(),
+                stderr: format!("sandbox error: {err}"),
+                ms: 0,
+                returncode: -1,
+            };
+        }
+    };
     if let Some(parent) = gate.parent() {
         if !parent.as_os_str().is_empty() {
             cmd.current_dir(parent);

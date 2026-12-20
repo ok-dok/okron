@@ -140,7 +140,7 @@ pub enum Commands {
 
     /// 管理本地运维配置（alert_command / runs_keep / sampling_command / broker_socket，存储于 $OKRON_HOME/config.json）
     #[command(
-        after_help = "示例:\n  okron config show\n  okron config set alert_command 'curl -fsS -X POST https://example.com/hook -d @-'\n  okron config set runs_keep 200\n  okron config set sampling_command 'python3 sampler.py'\n  okron config set broker_socket ~/.okron/run/broker.sock\n  okron config unset alert_command"
+        after_help = "示例:\n  okron config show\n  okron config set alert_command 'curl -fsS -X POST https://example.com/hook -d @-'\n  okron config set runs_keep 200\n  okron config set sampling_command 'python3 sampler.py'\n  okron config set broker_socket ~/.okron/run/broker.sock\n  okron config unset alert_command\n  okron config set gate_sandbox auto"
     )]
     Config {
         #[command(subcommand)]
@@ -154,6 +154,15 @@ pub enum Commands {
     Broker {
         #[command(subcommand)]
         cmd: BrokerCommands,
+    },
+
+    /// 查看门控执行沙箱配置与后端可用性（gate_sandbox / OKRON_GATE_SANDBOX）
+    #[command(
+        after_help = "示例:\n  okron sandbox status\n  okron config set gate_sandbox auto\n  okron config set gate_sandbox off"
+    )]
+    Sandbox {
+        #[command(subcommand)]
+        cmd: SandboxCommands,
     },
 
     /// 以 Prometheus 文本格式输出本地指标（gates / jobs / webhook 队列与服务状态）
@@ -661,7 +670,7 @@ pub enum GateCommands {
 pub enum ConfigCommands {
     /// 显示当前配置文件内容（$OKRON_HOME/config.json）
     Show,
-    /// 设置配置项：alert_command | runs_keep | runs_max_age_days | sampling_command | broker_socket
+    /// 设置配置项：alert_command | runs_keep | runs_max_age_days | sampling_command | broker_socket | gate_sandbox
     Set {
         /// 配置键
         key: String,
@@ -690,6 +699,12 @@ pub enum BrokerCommands {
         #[arg(long, value_name = "PATH")]
         socket: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SandboxCommands {
+    /// 输出 gate_sandbox 配置、解析出的后端、可用性与是否生效
+    Status,
 }
 
 #[derive(Subcommand, Debug)]
@@ -2730,6 +2745,20 @@ where
                         eprintln!("okron: {err}");
                         1
                     }
+                }
+            }
+        },
+        Commands::Sandbox { cmd } => match cmd {
+            SandboxCommands::Status => {
+                let info = crate::sandbox::status_json();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&info).unwrap_or_default()
+                );
+                if info.get("ok").and_then(Value::as_bool) == Some(true) {
+                    0
+                } else {
+                    2
                 }
             }
         },

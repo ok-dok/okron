@@ -13,6 +13,7 @@
 - **Webhook 服务**：只监听 `127.0.0.1`，使用 HMAC/Token 验签与 SQLite 持久去重；若需公网接入，请放在带 TLS、访问控制与限流的反向代理之后，不要把端口直接暴露到公网。
 - **凭据存储**：建议使用 `/path` 或 `$OKRON_HOME/secrets/` 下的 `0600` 文件；`okron doctor` 会检查权限并提示。告警钩子命令 `alert_command` 会在本地以 `/bin/sh -c` 运行，仅配置可信命令。
 - **凭据 Broker（可选 MVP）**：配置 `broker_socket` 后，Hub 的 HTTP MCP 请求经 0600 Unix socket 发给 Broker，由 Broker 注入 secrets/OAuth 并刷新令牌；Hub 侧不读取原始凭据，客户端传入的 `Authorization` 等非白名单头会被丢弃，Broker 只允许访问 `mcp` 注册表中已配置的 HTTP(S) 上游，并限制同 UID 与 32 路并发。该机制**仍运行在当前 UID**：它降低凭据进入 Agent/Hub 请求与日志的暴露面，但同 UID 恶意进程仍可直接读取 `secrets/` 或缓存，且能改写 MCP 注册表进而改变 Broker 允许访问的上游；它不是沙箱或跨 UID 隔离。需要更强边界时，应将 Broker 运行在独立 UID/容器并把 `broker_socket` 指向受控通道，同时限制 Agent/门控读写 `$OKRON_HOME`。
+- **门控执行沙箱（可选）**：配置 `gate_sandbox=auto|sandbox-exec|bwrap`（或 `OKRON_GATE_SANDBOX`）后，门控脚本及其子进程（含 `okron call`）在系统沙箱内运行：无法读取 `$OKRON_HOME/secrets`，无法改写 `jobs/`、`gates/`、`mcp/`、`config.json` 等定义，只能写 `state/`、`locks/`、`run/`、`log.jsonl` 与临时目录；网络与子进程仍允许。配置的后端不可用时门控 fail-closed。该沙箱只覆盖门控进程，不限制 Agent、MCP 上游或 Broker 自身；且门控内若需通过 `okron call` 使用 HTTP MCP 凭据，应同时启用凭据 Broker（沙箱禁止直接读 secrets）。默认 `gate_sandbox=off` 不启用。
 - **系统服务**：`okron service` 生成的 `systemd` / `launchd` 单元以当前用户运行；`--system` 会写入系统级目录，需要管理员权限并自行承担权限范围变化。
 - **Agent / MCP 供应链**：ACP Provider、MCP 上游与门控脚本均是你选择的本地或远程可执行程序，其行为与安全性由你自行评估；不要安装来源不可信的定义。
 

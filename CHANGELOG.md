@@ -38,6 +38,11 @@
 - **批量死信重放**：`okron webhook retry --all-dead [--job <name>] [--limit N]` 按 seq 顺序批量将 `dead` 事件重新入队（默认上限 100，1..10000），单事件 `okron webhook retry <id>` 保持兼容。
 - **重试抖动**：任务新增 `webhook_retry_jitter_s`（0..3600，默认 0）及 `--webhook-retry-jitter`；失败重试延迟为 `backoff * 2^(attempt-1) + random(0..jitter)`，避免多任务同时重试造成惊群。事件记录新增 `next_retry_at` 便于排查。
 
+### 门控执行沙箱（P0 安全边界）
+
+- **可选系统沙箱**：新增配置 `gate_sandbox`（`off`/`auto`/`sandbox-exec`/`bwrap`，环境变量 `OKRON_GATE_SANDBOX` 可覆盖）与 `okron sandbox status`。启用后 `okron check`/`tick`/Webhook 唤醒的门控脚本在 macOS `sandbox-exec` 或 Linux `bwrap` 中执行：禁止读取 `$OKRON_HOME/secrets` 与改写任务/门控/MCP 定义和配置，仅允许写 `state/`、`locks/`、`run/`、`log.jsonl` 与临时目录；保留网络与子进程，门控内仍可调用 `okron call`。
+- **fail-closed 与回归测试**：配置的后端不可用时门控直接失败而不是无沙箱执行；新增 `sandbox_gate` 测试覆盖配置校验、`sandbox status`、secrets/定义写入拦截、状态目录可写、内置模板与 `okron call` 兼容以及缺失后端 fail-closed。文档与 `SECURITY.md` 同步说明沙箱仅覆盖门控进程及与凭据 Broker 的组合方式。
+
 ### 凭据 Broker（P0 安全边界 MVP）
 
 - **HTTP MCP 凭据外置**：新增 `okron broker serve [--socket <path>]` 与 `okron broker status`，在 `0600` Unix socket 上代理 HTTP MCP 请求；配置 `broker_socket`（或 `OKRON_BROKER_SOCKET`）后，Hub 只发送 JSON-RPC 与白名单协议头，由 Broker 读取 `secrets/<server>.json`、注入 `Authorization`/自定义头并按需刷新 OAuth 令牌，客户端不接触原始凭据。

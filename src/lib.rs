@@ -14,6 +14,7 @@ pub mod mcp;
 pub mod metrics;
 pub mod oauth;
 pub mod permissions;
+pub mod sandbox;
 pub mod service;
 pub mod webhook;
 pub mod webhook_http;

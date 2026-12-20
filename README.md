@@ -92,6 +92,8 @@ okron audit summary --since 24h                      # 聚合审计日志（kind
 okron broker serve                                   # 启动本地凭据 Broker（HTTP MCP 凭据/OAuth 注入）
 okron config set broker_socket ~/.okron/run/broker.sock  # 让 Hub 经 Broker 转发 HTTP MCP 请求
 okron broker status                                  # 探测 Broker 是否可达及版本
+okron config set gate_sandbox auto                   # 可选：为门控启用 sandbox-exec(macOS)/bwrap(Linux) 沙箱
+okron sandbox status                                 # 查看 gate_sandbox 配置、后端与可用性
 ```
 
 - 告警钩子接收 `kind=alert` 的 JSON 行（stdin）与 `OKRON_ALERT_CODE` 环境变量；断路器打开、任务失败、Webhook 失败、配置缺陷都会触发。钩子由有界后台队列异步执行（上限 64 条，单次超时 10s，失败不影响主流程），钩子内部再次调用 `okron` 通过 `OKRON_IN_ALERT_HOOK` 防止递归。
@@ -317,7 +319,9 @@ okron call inbox list_new --args '{"limit":10}'
 
 **凭据 Broker（HTTP MCP）**：可运行 `okron broker serve`（默认 `$OKRON_HOME/run/broker.sock`，0600，仅当前 UID，并发上限 32，同一 `$OKRON_HOME` 只允许一个实例），再执行 `okron config set broker_socket ~/.okron/run/broker.sock` 启用。启用后 Hub 的所有 HTTP MCP 请求经 Unix socket 交给 Broker 转发，由 Broker 读取 `secrets/<server>.json` 或 OAuth 缓存并注入 `Authorization`/自定义头、自动刷新过期令牌；Hub/Agent 侧不读取原始凭据，客户端自带的 `Authorization` 等非白名单头会被丢弃，Broker 只允许访问 `mcp` 注册表中已配置的 HTTP(S) 上游。可用 `okron broker status` 探测；Broker 不可达时 HTTP 上游会明确失败（fail-closed），`okron config unset broker_socket` 可回退为 Hub 直接连接。Broker 仅在审计日志记录 `kind=broker, action=http_mcp, server, ok` 元数据，不记录请求体或凭据。
 
-**隔离边界**：门控是半可信代码，同一用户下它本来就能读到 `secrets/`。`okron call`、ACP 白名单与凭据 Broker 保证的是凭据**不进入**门控/Agent 的环境变量、命令行参数、Hub 请求与日志，并让每次调用可审计——它们不是系统级沙箱。Broker 目前同样以当前 UID 运行，能阻止凭据流入客户端，但挡不住同 UID 恶意进程直接读 `secrets/`；要强隔离得配合沙箱、独立 UID 或容器，详见 [SECURITY.md](SECURITY.md)。
+**门控沙箱（可选）**：`okron config set gate_sandbox auto`（或 `sandbox-exec` / `bwrap`，环境变量 `OKRON_GATE_SANDBOX` 可覆盖；默认 `off`）会为每次 `okron check` / `tick` / Webhook 唤醒的门控脚本包裹系统沙箱：macOS 使用 `/usr/bin/sandbox-exec`，Linux 使用 `bwrap`。启用后门控只能写 `$OKRON_HOME/state`、`locks`、`run`、`log.jsonl`（及轮转副本）与临时目录，无法读取 `$OKRON_HOME/secrets`，也无法改写 `jobs/`、`gates/`、`mcp/`、`config.json` 等定义；网络与子进程仍允许。所配置后端不可用时门控直接失败（fail-closed），不会悄悄无沙箱执行。门控内仍可调用 `okron call`；若该调用需要 HTTP MCP 凭据，请同时启用上面的凭据 Broker（stdio 上游的 secrets 在沙箱内不可读）。用 `okron sandbox status` 查看解析结果。
+
+**隔离边界**：`okron call`、ACP 白名单、凭据 Broker 与门控沙箱保证凭据**不进入**门控/Agent 的环境变量、命令行参数、Hub 请求与日志，并限制门控文件访问与写入，让每次调用可审计——但 Broker 与沙箱仍以当前 UID 运行，Agent 本身与同 UID 恶意进程没有系统级隔离；要强隔离需独立 UID、容器或 VM，详见 [SECURITY.md](SECURITY.md)。
 
 ## 设计要点
 
