@@ -199,6 +199,50 @@ fn webhook_filter_extracts_platform_payload_fields() {
         Some("issue_comment"),
         &wrong_branch
     ));
+
+    // 排除规则：任一命中即过滤，且可与正向规则叠加
+    let excluded_label = serde_json::json!({
+        "actions": ["created"],
+        "branches": ["main"],
+        "paths": ["src/*.rs"],
+        "labels": ["needs-*"],
+        "exclude_labels": ["needs-review"],
+        "comment_contains": ["/okron"]
+    });
+    assert!(!event_matches_filter(
+        Some(&excluded_label),
+        Some("issue_comment"),
+        &payload
+    ));
+    let excluded_comment = serde_json::json!({
+        "actions": ["created"],
+        "comment_contains": ["/okron"],
+        "exclude_comment_contains": ["please review"]
+    });
+    assert!(!event_matches_filter(
+        Some(&excluded_comment),
+        Some("issue_comment"),
+        &payload
+    ));
+    let allowed_label = serde_json::json!({
+        "actions": ["created"],
+        "branches": ["main"],
+        "paths": ["src/*.rs"],
+        "labels": ["needs-*"],
+        "exclude_labels": ["wip"],
+        "comment_contains": ["/okron"]
+    });
+    assert!(event_matches_filter(
+        Some(&allowed_label),
+        Some("issue_comment"),
+        &payload
+    ));
+    let excluded_event = serde_json::json!({"exclude_events": ["issue*"]});
+    assert!(!event_matches_filter(
+        Some(&excluded_event),
+        Some("issue_comment"),
+        &payload
+    ));
 }
 
 #[test]

@@ -2,6 +2,7 @@
 
 pub mod acp;
 pub mod agents;
+pub mod audit;
 pub mod call;
 pub mod cli;
 pub mod core;

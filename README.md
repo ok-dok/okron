@@ -85,6 +85,8 @@ okron config set alert_command 'cat >> ~/okron-alerts.jsonl'  # 统一告警钩�
 okron metrics                                        # Prometheus 文本指标（gates/jobs/webhook/OAuth/MCP/告警队列）
 okron doctor                                         # 体检：告警/OAuth 缓存、runs、服务单元、Webhook 积压与 Provider 可用性
 okron doctor --probe                                 # 额外探测每个 MCP 上游（3s 超时）并输出工具/资源/prompt 数量
+okron audit export --since 24h --kind alert          # 导出过滤后的审计日志（JSON Lines，含轮转文件）
+okron audit export --code circuit_open --limit 50 --pretty
 ```
 
 - 告警钩子接收 `kind=alert` 的 JSON 行（stdin）与 `OKRON_ALERT_CODE` 环境变量；断路器打开、任务失败、Webhook 失败、配置缺陷都会触发。钩子由有界后台队列异步执行（上限 64 条，单次超时 10s，失败不影响主流程），钩子内部再次调用 `okron` 通过 `OKRON_IN_ALERT_HOOK` 防止递归。
@@ -204,6 +206,11 @@ okron job add pr-review \
   --schedule webhook --webhook-source github --agent opencode-acp --prompt "审查 PR" \
   --filter-event pull_request --filter-action 'opened,synchronize' \
   --filter-branch main --filter-label 'needs-review'
+
+# 也可叠加排除规则（任一命中即过滤）：--exclude-event/action/branch/path/label/comment
+okron job add pr-review \
+  --schedule webhook --webhook-source github --agent opencode-acp --prompt "审查 PR" \
+  --exclude-branch 'release/*' --exclude-label 'skip-ci' --exclude-comment '/skip'
 
 # 失败事件自动指数退避重试（默认最多重试 2 次、退避 30s；耗尽后进入 dead 死信）
 okron job add pr-review \

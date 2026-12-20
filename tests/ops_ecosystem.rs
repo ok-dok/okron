@@ -225,6 +225,44 @@ fn job_retry_notify_env_and_auto_prune_runs() {
         "job add failed: {}",
         String::from_utf8_lossy(&add.stderr)
     );
+    let excluded = run_cmd(
+        &home,
+        &[
+            "job",
+            "add",
+            "hookf",
+            "--schedule",
+            "webhook",
+            "--webhook-source",
+            "okron",
+            "--agent",
+            "flaky",
+            "--prompt",
+            "handle",
+            "--filter-branch",
+            "main",
+            "--exclude-branch",
+            "wip/*",
+            "--exclude-label",
+            "skip-ci",
+        ],
+    );
+    assert!(
+        excluded.status.success(),
+        "job add exclude flags failed: {}",
+        String::from_utf8_lossy(&excluded.stderr)
+    );
+    let shown: Value =
+        serde_json::from_slice(&run_cmd(&home, &["job", "show", "hookf"]).stdout).unwrap();
+    assert_eq!(
+        shown["webhook_filter"]["exclude_branches"],
+        serde_json::json!(["wip/*"])
+    );
+    assert_eq!(
+        shown["webhook_filter"]["exclude_labels"],
+        serde_json::json!(["skip-ci"])
+    );
+
     let run = run_cmd(&home, &["job", "run", "retryjob"]);
     assert!(
         run.status.success(),

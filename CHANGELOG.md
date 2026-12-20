@@ -28,6 +28,11 @@
 - **路径过滤扩展与文档**：递归提取 `commits[].added/modified/removed`、`files`、`changes`、`path/filename/new_path/old_path` 等字段；明确不含文件列表的平台事件应使用 gate 兜底。
 - **观测只读与 doctor 增强**：`okron metrics` 使用只读任务加载不产生告警写入；`okron doctor` 显示 Provider 版本以及 systemd/launchd 用户级/系统级服务单元状态。
 
+### 后续迭代（审计导出与排除过滤）
+
+- **审计日志导出**：新增 `okron audit export`，按 `--since/--until`（相对时长或本地/RFC3339）、`--kind`、`--job`、`--gate`、`--code` 过滤，按时间先后读取 `log.jsonl` 与轮转备份，支持 `--limit` 与 `--pretty` JSON 数组输出。
+- **Webhook 排除过滤**：过滤规则新增 `exclude_events` / `exclude_actions` / `exclude_branches` / `exclude_paths` / `exclude_labels` / `exclude_comment_contains` 六类排除字段及对应 CLI `--exclude-*` 参数；正向与排除规则可叠加，任一排除命中即返回 `202 filtered` 且不入队。
+
 ### 稳定打磨（v1.0.x）
 
 - **MCP 重连一致性**：上游断线重连后重建工具/resources/templates/prompts 全局索引，重连后新增或改名的工具可立即出现在 `tools/list` 并正确路由；上游不支持的 `resources/templates/list` 不再产生噪声告警日志。

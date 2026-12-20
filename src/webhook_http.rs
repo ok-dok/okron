@@ -156,144 +156,152 @@ pub fn event_matches_filter(
             })
             .unwrap_or_default()
     };
-    let any_glob = |candidates: &[String], pats: &[String]| -> bool {
-        if pats.is_empty() {
-            return true;
-        }
+    let hit_glob = |candidates: &[String], pats: &[String]| -> bool {
         candidates.iter().any(|cand| {
             let lower = cand.to_lowercase();
             pats.iter().any(|p| fnmatchcase(&lower, p))
         })
     };
-
-    let events = patterns("events");
-    if !events.is_empty() {
-        let candidates: Vec<String> = event_type
-            .into_iter()
-            .chain(payload.get("event").and_then(Value::as_str))
-            .map(|s| s.to_string())
-            .collect();
-        if !any_glob(&candidates, &events) {
+    let check_glob = |positive_key: &str, exclude_key: &str, candidates: &[String]| -> bool {
+        let positive = patterns(positive_key);
+        if !positive.is_empty() && !hit_glob(candidates, &positive) {
             return false;
         }
-    }
-
-    let actions = patterns("actions");
-    if !actions.is_empty() {
-        let mut candidates = Vec::new();
-        for v in [
-            payload.get("action"),
-            payload
-                .get("object_attributes")
-                .and_then(|o| o.get("action")),
-            payload
-                .get("object_attributes")
-                .and_then(|o| o.get("state")),
-        ]
-        .into_iter()
-        .flatten()
+        let excluded = patterns(exclude_key);
+        if !excluded.is_empty() && hit_glob(candidates, &excluded) {
+            return false;
+        }
+        true
+    };
+    let check_contains = |positive_key: &str, exclude_key: &str, candidates: &[String]| -> bool {
+        let positive = patterns(positive_key);
+        if !positive.is_empty()
+            && !candidates.iter().any(|cand| {
+                let lower = cand.to_lowercase();
+                positive.iter().any(|needle| lower.contains(needle))
+            })
         {
-            collect_string_field(v, &mut candidates);
-        }
-        if !any_glob(&candidates, &actions) {
             return false;
         }
-    }
-
-    let branches = patterns("branches");
-    if !branches.is_empty() {
-        let mut candidates = Vec::new();
-        for v in [
-            payload.get("ref"),
-            payload.get("branch"),
-            payload.get("object_attributes").and_then(|o| o.get("ref")),
-            payload
-                .get("object_attributes")
-                .and_then(|o| o.get("source_branch")),
-            payload
-                .get("object_attributes")
-                .and_then(|o| o.get("target_branch")),
-            payload.get("merge_request"),
-            payload.get("pull_request"),
-        ]
-        .into_iter()
-        .flatten()
+        let excluded = patterns(exclude_key);
+        if !excluded.is_empty()
+            && candidates.iter().any(|cand| {
+                let lower = cand.to_lowercase();
+                excluded.iter().any(|needle| lower.contains(needle))
+            })
         {
-            collect_string_field(v, &mut candidates);
-        }
-        let stripped: Vec<String> = candidates
-            .iter()
-            .map(|s| s.strip_prefix("refs/heads/").unwrap_or(s).to_string())
-            .collect();
-        let mut all = candidates.clone();
-        all.extend(stripped);
-        if !any_glob(&all, &branches) {
             return false;
         }
-    }
+        true
+    };
 
-    let paths = patterns("paths");
-    if !paths.is_empty() {
-        let mut candidates = Vec::new();
-        for value in payload.values() {
-            collect_paths_rec(value, &mut candidates);
-        }
-        if !any_glob(&candidates, &paths) {
-            return false;
-        }
-    }
-
-    let labels = patterns("labels");
-    if !labels.is_empty() {
-        let mut candidates = Vec::new();
-        for v in [
-            payload.get("label"),
-            payload.get("labels"),
-            payload.get("pull_request").and_then(|p| p.get("labels")),
-            payload.get("issue").and_then(|p| p.get("labels")),
-            payload
-                .get("object_attributes")
-                .and_then(|o| o.get("labels")),
-            payload.get("merge_request").and_then(|p| p.get("labels")),
-        ]
+    let event_candidates: Vec<String> = event_type
         .into_iter()
-        .flatten()
-        {
-            collect_string_field(v, &mut candidates);
-        }
-        if !any_glob(&candidates, &labels) {
-            return false;
-        }
+        .chain(payload.get("event").and_then(Value::as_str))
+        .map(ToString::to_string)
+        .collect();
+    if !check_glob("events", "exclude_events", &event_candidates) {
+        return false;
     }
 
-    let comments = patterns("comment_contains");
-    if !comments.is_empty() {
-        let mut candidates = Vec::new();
-        for v in [
-            payload.get("comment"),
-            payload.get("note"),
-            payload.get("comment_body"),
-            payload.get("object_attributes").and_then(|o| o.get("note")),
-            payload
-                .get("object_attributes")
-                .and_then(|o| o.get("description")),
-            payload.get("pull_request").and_then(|p| p.get("body")),
-            payload.get("issue").and_then(|p| p.get("body")),
-            payload.get("issue").and_then(|p| p.get("title")),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            collect_string_field(v, &mut candidates);
-        }
-        if !candidates.iter().any(|cand| {
-            let lower = cand.to_lowercase();
-            comments.iter().any(|needle| lower.contains(needle))
-        }) {
-            return false;
-        }
+    let mut action_candidates = Vec::new();
+    for v in [
+        payload.get("action"),
+        payload
+            .get("object_attributes")
+            .and_then(|o| o.get("action")),
+        payload
+            .get("object_attributes")
+            .and_then(|o| o.get("state")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        collect_string_field(v, &mut action_candidates);
     }
-    true
+    if !check_glob("actions", "exclude_actions", &action_candidates) {
+        return false;
+    }
+
+    let mut branch_candidates = Vec::new();
+    for v in [
+        payload.get("ref"),
+        payload.get("branch"),
+        payload.get("object_attributes").and_then(|o| o.get("ref")),
+        payload
+            .get("object_attributes")
+            .and_then(|o| o.get("source_branch")),
+        payload
+            .get("object_attributes")
+            .and_then(|o| o.get("target_branch")),
+        payload.get("merge_request"),
+        payload.get("pull_request"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        collect_string_field(v, &mut branch_candidates);
+    }
+    let stripped: Vec<String> = branch_candidates
+        .iter()
+        .map(|s| s.strip_prefix("refs/heads/").unwrap_or(s).to_string())
+        .collect();
+    branch_candidates.extend(stripped);
+    if !check_glob("branches", "exclude_branches", &branch_candidates) {
+        return false;
+    }
+
+    let mut path_candidates = Vec::new();
+    for value in payload.values() {
+        collect_paths_rec(value, &mut path_candidates);
+    }
+    if !check_glob("paths", "exclude_paths", &path_candidates) {
+        return false;
+    }
+
+    let mut label_candidates = Vec::new();
+    for v in [
+        payload.get("label"),
+        payload.get("labels"),
+        payload.get("pull_request").and_then(|p| p.get("labels")),
+        payload.get("issue").and_then(|p| p.get("labels")),
+        payload
+            .get("object_attributes")
+            .and_then(|o| o.get("labels")),
+        payload.get("merge_request").and_then(|p| p.get("labels")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        collect_string_field(v, &mut label_candidates);
+    }
+    if !check_glob("labels", "exclude_labels", &label_candidates) {
+        return false;
+    }
+
+    let mut comment_candidates = Vec::new();
+    for v in [
+        payload.get("comment"),
+        payload.get("note"),
+        payload.get("comment_body"),
+        payload.get("object_attributes").and_then(|o| o.get("note")),
+        payload
+            .get("object_attributes")
+            .and_then(|o| o.get("description")),
+        payload.get("pull_request").and_then(|p| p.get("body")),
+        payload.get("issue").and_then(|p| p.get("body")),
+        payload.get("issue").and_then(|p| p.get("title")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        collect_string_field(v, &mut comment_candidates);
+    }
+    check_contains(
+        "comment_contains",
+        "exclude_comment_contains",
+        &comment_candidates,
+    )
 }
 
 fn digits_re() -> &'static Regex {

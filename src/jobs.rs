@@ -167,13 +167,19 @@ fn validate_webhook_filter(value: &Value) -> Option<String> {
     let Some(obj) = value.as_object() else {
         return Some("webhook_filter must be an object".to_string());
     };
-    const KEYS: [&str; 6] = [
+    const KEYS: [&str; 12] = [
         "events",
         "actions",
         "branches",
         "paths",
         "labels",
         "comment_contains",
+        "exclude_events",
+        "exclude_actions",
+        "exclude_branches",
+        "exclude_paths",
+        "exclude_labels",
+        "exclude_comment_contains",
     ];
     for (key, val) in obj {
         if !KEYS.contains(&key.as_str()) {

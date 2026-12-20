@@ -148,6 +148,15 @@ pub enum Commands {
     )]
     Metrics,
 
+    /// 导出与过滤审计日志（log.jsonl 及轮转备份）
+    #[command(
+        after_help = "示例:\n  okron audit export --since 24h --kind alert\n  okron audit export --code circuit_open --gate inbox --limit 50\n  okron audit export --since 2026-12-01T00:00 --pretty"
+    )]
+    Audit {
+        #[command(subcommand)]
+        cmd: AuditCommands,
+    },
+
     /// 单次调用已注册的 MCP 工具（专为门控脚本设计：默认强制只读、自动截断超大输出并审计）
     #[command(
         after_help = "退出码说明:\n  0 = 调用成功  1 = 参数或上游错误  2 = 写操作被安全策略拒绝  3 = 调用超时\n\n示例:\n  okron call github search_issues --args '{\"q\":\"is:open label:bug\"}' --timeout 15"
@@ -488,6 +497,24 @@ pub enum JobCommands {
         /// Webhook 评论/描述/正文包含指定关键字（可多次传入，任一命中）
         #[arg(long = "filter-comment", action = clap::ArgAction::Append)]
         filter_comment: Option<Vec<String>>,
+        /// 排除匹配的事件名（任一命中即过滤）
+        #[arg(long = "exclude-event", action = clap::ArgAction::Append)]
+        exclude_event: Option<Vec<String>>,
+        /// 排除匹配的动作（任一命中即过滤）
+        #[arg(long = "exclude-action", action = clap::ArgAction::Append)]
+        exclude_action: Option<Vec<String>>,
+        /// 排除匹配的分支（任一命中即过滤）
+        #[arg(long = "exclude-branch", action = clap::ArgAction::Append)]
+        exclude_branch: Option<Vec<String>>,
+        /// 排除匹配的变更路径（任一命中即过滤）
+        #[arg(long = "exclude-path", action = clap::ArgAction::Append)]
+        exclude_path: Option<Vec<String>>,
+        /// 排除匹配的标签（任一命中即过滤）
+        #[arg(long = "exclude-label", action = clap::ArgAction::Append)]
+        exclude_label: Option<Vec<String>>,
+        /// 排除评论/描述/正文包含指定关键字（任一命中即过滤）
+        #[arg(long = "exclude-comment", action = clap::ArgAction::Append)]
+        exclude_comment: Option<Vec<String>>,
         /// Webhook 事件失败后的自动重试次数（0..10，默认 2；到达上限进入 dead 死信）
         #[arg(long = "webhook-max-retries", allow_hyphen_values = true)]
         webhook_max_retries: Option<i64>,
@@ -617,6 +644,37 @@ pub enum ConfigCommands {
     Unset {
         /// 配置键
         key: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AuditCommands {
+    /// 输出过滤后的审计日志（默认 JSON Lines，按时间先后顺序）
+    Export {
+        /// 起始时间：相对时长（30s/15m/2h/7d）或本地/RFC3339 时间
+        #[arg(long)]
+        since: Option<String>,
+        /// 结束时间：本地/RFC3339 时间
+        #[arg(long)]
+        until: Option<String>,
+        /// 仅导出指定 kind（如 gate / run / alert / call / hub / oauth）
+        #[arg(long)]
+        kind: Option<String>,
+        /// 仅导出指定任务（job 字段）
+        #[arg(long)]
+        job: Option<String>,
+        /// 仅导出门控（gate 字段）
+        #[arg(long)]
+        gate: Option<String>,
+        /// 仅导出指定告警/错误码（code 字段）
+        #[arg(long)]
+        code: Option<String>,
+        /// 最多输出最近 N 条（0=不限制）
+        #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+        limit: i64,
+        /// 输出格式化 JSON 数组而不是 JSON Lines
+        #[arg(long)]
+        pretty: bool,
     },
 }
 
@@ -2088,6 +2146,12 @@ where
                 filter_path,
                 filter_label,
                 filter_comment,
+                exclude_event,
+                exclude_action,
+                exclude_branch,
+                exclude_path,
+                exclude_label,
+                exclude_comment,
                 webhook_max_retries,
                 webhook_retry_backoff,
             } => {
@@ -2108,6 +2172,12 @@ where
                     ("paths", filter_path),
                     ("labels", filter_label),
                     ("comment_contains", filter_comment),
+                    ("exclude_events", exclude_event),
+                    ("exclude_actions", exclude_action),
+                    ("exclude_branches", exclude_branch),
+                    ("exclude_paths", exclude_path),
+                    ("exclude_labels", exclude_label),
+                    ("exclude_comment_contains", exclude_comment),
                 ] {
                     if let Some(vals) = values {
                         if !vals.is_empty() {
@@ -2492,6 +2562,83 @@ where
             print!("{}", metrics::render_prometheus());
             0
         }
+        Commands::Audit { cmd } => match cmd {
+            AuditCommands::Export {
+                since,
+                until,
+                kind,
+                job,
+                gate,
+                code,
+                limit,
+                pretty,
+            } => {
+                if limit < 0 {
+                    eprintln!("okron: --limit must be >= 0");
+                    return 2;
+                }
+                let now = Local::now();
+                let since_dt = match since {
+                    Some(raw) => match crate::audit::parse_time_bound(&raw, now) {
+                        Ok(dt) => Some(dt),
+                        Err(err) => {
+                            eprintln!("okron: {err}");
+                            return 2;
+                        }
+                    },
+                    None => None,
+                };
+                let until_dt = match until {
+                    Some(raw) => match crate::audit::parse_time_bound(&raw, now) {
+                        Ok(dt) => Some(dt),
+                        Err(err) => {
+                            eprintln!("okron: {err}");
+                            return 2;
+                        }
+                    },
+                    None => None,
+                };
+                if let Some(ref j) = job {
+                    if !agents::name_re().is_match(j) {
+                        eprintln!("okron: bad job name {j:?}");
+                        return 2;
+                    }
+                }
+                let filter = crate::audit::AuditFilter {
+                    since: since_dt,
+                    until: until_dt,
+                    kind: kind.filter(|s| !s.is_empty()),
+                    job: job.filter(|s| !s.is_empty()),
+                    gate: gate.filter(|s| !s.is_empty()),
+                    code: code.filter(|s| !s.is_empty()),
+                    limit: if limit > 0 {
+                        Some(limit as usize)
+                    } else {
+                        None
+                    },
+                };
+                match crate::audit::export(&filter) {
+                    Ok(rows) => {
+                        if pretty {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&Value::Array(rows))
+                                    .unwrap_or_default()
+                            );
+                        } else {
+                            for row in rows {
+                                println!("{}", serde_json::to_string(&row).unwrap_or_default());
+                            }
+                        }
+                        0
+                    }
+                    Err(err) => {
+                        eprintln!("okron: {err}");
+                        1
+                    }
+                }
+            }
+        },
         Commands::Doctor { probe } => cmd_doctor(probe),
     }
 }
