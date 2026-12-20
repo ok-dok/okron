@@ -2,11 +2,14 @@
 
 use crate::core;
 use reqwest::blocking::Client;
+use reqwest::redirect::Policy;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
@@ -118,6 +121,7 @@ pub fn clear_cache(server: &str) -> Result<(), String> {
 fn http_client() -> Result<Client, String> {
     Client::builder()
         .timeout(Duration::from_secs(20))
+        .redirect(Policy::none())
         .build()
         .map_err(|e| format!("cannot build HTTP client: {e}"))
 }
@@ -166,6 +170,202 @@ fn discover(issuer: &str) -> Result<(String, Option<String>), String> {
     ))
 }
 
+type DiscoveredEndpoints = (String, Option<String>);
+
+fn discovery_cache() -> &'static Mutex<HashMap<String, (Instant, DiscoveredEndpoints)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, DiscoveredEndpoints)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_get(key: &str) -> Option<DiscoveredEndpoints> {
+    let guard = discovery_cache().lock().ok()?;
+    let (at, value) = guard.get(key)?;
+    if at.elapsed() <= Duration::from_secs(3600) {
+        Some(value.clone())
+    } else {
+        None
+    }
+}
+
+fn cache_put(key: &str, value: &DiscoveredEndpoints) {
+    if let Ok(mut guard) = discovery_cache().lock() {
+        guard.insert(key.to_string(), (Instant::now(), value.clone()));
+    }
+}
+
+fn cached_discover(issuer: &str) -> Result<DiscoveredEndpoints, String> {
+    let key = format!("issuer:{issuer}");
+    if let Some(v) = cache_get(&key) {
+        return Ok(v);
+    }
+    let v = discover(issuer)?;
+    cache_put(&key, &v);
+    Ok(v)
+}
+
+fn url_origin(server_url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(server_url).ok()?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return None;
+    }
+    let mut base = parsed;
+    base.set_path("");
+    base.set_query(None);
+    base.set_fragment(None);
+    Some(base.as_str().trim_end_matches('/').to_string())
+}
+
+/// 从 `WWW-Authenticate: Bearer resource_metadata="..."` 提取参数（支持引号转义/token）。
+fn auth_param(header: &str, key: &str) -> Option<String> {
+    let lower = header.to_ascii_lowercase();
+    let key_lower = key.to_ascii_lowercase();
+    let mut search = 0usize;
+    while let Some(rel) = lower[search..].find(&key_lower) {
+        let idx = search + rel;
+        let before_ok = idx == 0 || !lower.as_bytes()[idx - 1].is_ascii_alphanumeric();
+        let after_key = idx + key_lower.len();
+        let rest = header[after_key..].trim_start();
+        if before_ok && rest.starts_with('=') {
+            let val = rest[1..].trim_start();
+            if let Some(stripped) = val.strip_prefix('"') {
+                let mut out = String::new();
+                let mut esc = false;
+                for ch in stripped.chars() {
+                    if esc {
+                        out.push(ch);
+                        esc = false;
+                    } else if ch == '\\' {
+                        esc = true;
+                    } else if ch == '"' {
+                        return Some(out);
+                    } else {
+                        out.push(ch);
+                    }
+                }
+            } else {
+                let token: String = val
+                    .chars()
+                    .take_while(|c| !c.is_whitespace() && *c != ',')
+                    .collect();
+                if !token.is_empty() {
+                    return Some(token);
+                }
+            }
+        }
+        search = after_key;
+    }
+    None
+}
+
+fn resource_metadata_from_header(server_url: &str) -> Option<String> {
+    let client = Client::builder()
+        .timeout(Duration::from_secs(5))
+        .redirect(Policy::none())
+        .build()
+        .ok()?;
+    let resp = client
+        .get(server_url)
+        .header("Accept", "application/json")
+        .send()
+        .ok()?;
+    let header = resp
+        .headers()
+        .get("www-authenticate")
+        .and_then(|v| v.to_str().ok())?;
+    let raw = auth_param(header, "resource_metadata")?;
+    let base = reqwest::Url::parse(server_url).ok()?;
+    let resolved = base.join(&raw).ok()?;
+    if resolved.scheme() == "http" || resolved.scheme() == "https" {
+        Some(resolved.to_string())
+    } else {
+        None
+    }
+}
+
+fn discover_resource_issuer(server_url: &str) -> Result<String, String> {
+    let origin =
+        url_origin(server_url).ok_or_else(|| format!("invalid HTTP MCP url {server_url:?}"))?;
+    let parsed = reqwest::Url::parse(server_url).map_err(|e| e.to_string())?;
+    let path = parsed.path().trim_end_matches('/');
+    let mut candidates = Vec::new();
+    if let Some(meta_url) = resource_metadata_from_header(server_url) {
+        candidates.push(meta_url);
+    }
+    if !path.is_empty() && path != "/" {
+        candidates.push(format!(
+            "{origin}/.well-known/oauth-protected-resource{path}"
+        ));
+    }
+    candidates.push(format!("{origin}/.well-known/oauth-protected-resource"));
+    candidates.dedup();
+    let mut last_err = String::new();
+    for url in candidates {
+        match fetch_json(&url) {
+            Ok(meta) => {
+                let issuer = meta
+                    .get("authorization_servers")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.iter().find_map(Value::as_str))
+                    .or_else(|| meta.get("authorization_server").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(issuer) = issuer {
+                    return Ok(issuer.to_string());
+                }
+                last_err = format!("resource metadata {url} missing authorization_servers");
+            }
+            Err(err) => last_err = err,
+        }
+    }
+    Err(format!(
+        "OAuth protected resource metadata discovery failed for {server_url}: {last_err}"
+    ))
+}
+
+fn auto_discover(server: &str, server_url: &str) -> Result<DiscoveredEndpoints, String> {
+    if !(server_url.starts_with("http://") || server_url.starts_with("https://")) {
+        return Err(format!(
+            "server {server:?} url must start with http:// or https:// for OAuth discovery"
+        ));
+    }
+    let key = format!("auto:{server}:{server_url}");
+    if let Some(v) = cache_get(&key) {
+        return Ok(v);
+    }
+    let mut errors = Vec::new();
+    let mut issuers = Vec::new();
+    match discover_resource_issuer(server_url) {
+        Ok(issuer) => issuers.push(issuer),
+        Err(err) => errors.push(err),
+    }
+    if let Some(origin) = url_origin(server_url) {
+        if !issuers.contains(&origin) {
+            issuers.push(origin);
+        }
+    }
+    for issuer in issuers {
+        match cached_discover(&issuer) {
+            Ok(value) => {
+                cache_put(&key, &value);
+                core::append_log(json!({
+                    "kind": "oauth",
+                    "action": "discovered",
+                    "server": server,
+                    "issuer": issuer,
+                    "has_authorization_endpoint": value.1.is_some(),
+                }));
+                return Ok(value);
+            }
+            Err(err) => errors.push(err),
+        }
+    }
+    Err(format!(
+        "OAuth metadata auto-discovery failed for server {server:?}: {}",
+        errors.join("; ")
+    ))
+}
+
 struct OAuthSettings {
     token_url: String,
     authorization_url: Option<String>,
@@ -179,7 +379,11 @@ fn settings(server: &str, spec: &Map<String, Value>) -> Result<OAuthSettings, St
         .get("oauth")
         .and_then(Value::as_object)
         .ok_or_else(|| format!("server {server:?} has no oauth config"))?;
-    let issuer = oauth.get("issuer").and_then(Value::as_str);
+    let issuer = oauth
+        .get("issuer")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let mut token_url = oauth
         .get("token_url")
         .and_then(Value::as_str)
@@ -188,18 +392,36 @@ fn settings(server: &str, spec: &Map<String, Value>) -> Result<OAuthSettings, St
         .get("authorization_url")
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    if (token_url.is_none() || authorization_url.is_none()) && issuer.is_some() {
-        if let Ok((t, a)) = discover(issuer.unwrap_or("")) {
-            if token_url.is_none() {
-                token_url = Some(t);
+    if token_url.is_none() || (authorization_url.is_none() && oauth.get("issuer").is_some()) {
+        let discovered = if let Some(issuer_url) = issuer {
+            cached_discover(issuer_url)
+        } else if let Some(server_url) = spec.get("url").and_then(Value::as_str) {
+            auto_discover(server, server_url)
+        } else {
+            Err(format!(
+                "server {server:?} oauth config missing token_url and issuer/url for discovery"
+            ))
+        };
+        match discovered {
+            Ok((t, a)) => {
+                if token_url.is_none() {
+                    token_url = Some(t);
+                }
+                if authorization_url.is_none() {
+                    authorization_url = a;
+                }
             }
-            if authorization_url.is_none() {
-                authorization_url = a;
+            Err(err) => {
+                if token_url.is_none() {
+                    return Err(format!(
+                        "server {server:?} oauth config missing token_url ({err})"
+                    ));
+                }
             }
         }
     }
     let token_url = token_url.ok_or_else(|| {
-        format!("server {server:?} oauth config missing token_url (or issuer discovery failed)")
+        format!("server {server:?} oauth config missing token_url (or discovery failed)")
     })?;
     let client_id = oauth
         .get("client_id")
@@ -342,7 +564,6 @@ fn refresh(
 
 /// 返回可用于 HTTP MCP 上游的 Bearer access token；过期时自动 refresh。
 pub fn bearer_token(server: &str, spec: &Map<String, Value>) -> Result<String, String> {
-    let settings = settings(server, spec)?;
     // 多个 Hub 进程共享同一缓存时，用文件锁串行化“检查过期 -> refresh -> 写回”。
     let _guard = core::file_lock(&format!("oauth-{server}"));
     let cache = load_cache(server);
@@ -357,7 +578,12 @@ pub fn bearer_token(server: &str, spec: &Map<String, Value>) -> Result<String, S
             return Ok(token);
         }
     }
-    if cache.get("refresh_token").and_then(Value::as_str).is_some() {
+    let settings = settings(server, spec)?;
+    if cache
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
         return refresh(server, &settings, &cache);
     }
     Err(format!(

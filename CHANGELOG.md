@@ -38,6 +38,11 @@
 - **批量死信重放**：`okron webhook retry --all-dead [--job <name>] [--limit N]` 按 seq 顺序批量将 `dead` 事件重新入队（默认上限 100，1..10000），单事件 `okron webhook retry <id>` 保持兼容。
 - **重试抖动**：任务新增 `webhook_retry_jitter_s`（0..3600，默认 0）及 `--webhook-retry-jitter`；失败重试延迟为 `backoff * 2^(attempt-1) + random(0..jitter)`，避免多任务同时重试造成惊群。事件记录新增 `next_retry_at` 便于排查。
 
+### MCP HTTP OAuth 自动发现（P2 生态）
+
+- **无 issuer 自动发现**：`okron mcp add <name> --url <http(s) url> --oauth-client-id <id>` 现可省略 `--oauth-token-url` / `--oauth-issuer`；`okron mcp oauth` / Broker 刷新时自动探测：GET MCP 端点解析 `WWW-Authenticate: Bearer resource_metadata=...`，否则尝试 `/.well-known/oauth-protected-resource<path>` 与 `/.well-known/oauth-protected-resource`，按 `authorization_servers` 拉取授权服务器元数据（OAuth/OIDC discovery），并用进程内 1 小时缓存避免重复探测；发现成功写 `kind=oauth action=discovered` 审计。
+- **安全与兼容**：发现与令牌请求禁用 HTTP 重定向；`bearer_token` 在检查缓存前不触发发现，有效缓存命中零额外请求；`mcp add --oauth-issuer` 与显式 token/authorization URL 行为保持兼容。新增 `oauth_auto_discovery` 端到端测试覆盖 WWW-Authenticate、path-aware well-known 回退、client_credentials 登录、缓存 0600、审计与自动发现失败无缓存。
+
 ### Webhook 任务级限流与反代模板（P2 运维）
 
 - **令牌桶限流**：任务新增 `webhook_rate_per_min`（CLI `--webhook-rate-per-min`，0..60000，默认 0 不限）；Webhook 服务对验签通过且启用的请求按任务扣减令牌，超出返回 `429 {"status":"rate_limited"}` 与 `Retry-After: 1`，写 `webhook.rate_limited` 审计；未通过验签的请求不消耗配额。令牌桶支持按时间补充，含时间注入单元测试。

@@ -228,8 +228,15 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
                     }
                 }
             }
-            if obj.get("token_url").is_none() && obj.get("issuer").is_none() {
-                return Err("okron: oauth requires token_url (or issuer for discovery)".to_string());
+            let has_http_url = spec
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"));
+            if obj.get("token_url").is_none() && obj.get("issuer").is_none() && !has_http_url {
+                return Err(
+                    "okron: oauth requires token_url, issuer, or http(s) url for automatic discovery"
+                        .to_string(),
+                );
             }
             if obj.get("client_id").is_none() {
                 return Err("okron: oauth requires client_id".to_string());
