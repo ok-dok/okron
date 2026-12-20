@@ -472,6 +472,9 @@ pub enum JobCommands {
         /// 触发方式：5 段 Cron（如 '*/30 * * * *'）、Cron 宏（@hourly/@daily/@weekly/@monthly/@yearly）、固定间隔（如 'every 15m'）或 'webhook'
         #[arg(long)]
         schedule: String,
+        /// Cron 调度使用的 IANA 时区（如 Asia/Shanghai、America/New_York、UTC；缺省跟随系统本地时区）
+        #[arg(long, value_name = "IANA")]
+        timezone: Option<String>,
         /// Webhook 并发到达策略：queue（逐条排队）| merge（合并批次）| replace（取消旧轮次，需 ACP）
         #[arg(long = "after-agent", value_parser = ["queue", "merge", "replace"])]
         after_agent: Option<String>,
@@ -2261,6 +2264,7 @@ where
             JobCommands::Add {
                 name,
                 schedule,
+                timezone,
                 after_agent,
                 webhook_source,
                 gate: gate_name,
@@ -2299,6 +2303,9 @@ where
                 }
                 if let Some(ws) = webhook_source {
                     spec.insert("webhook_source".to_string(), json!(ws));
+                }
+                if let Some(tz) = timezone {
+                    spec.insert("timezone".to_string(), json!(tz));
                 }
                 let mut filter = Map::new();
                 for (key, values) in [

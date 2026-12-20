@@ -1038,7 +1038,7 @@ pub fn parse_cron(expr: &str) -> Result<ParsedCron, String> {
     })
 }
 
-pub fn cron_matches(parsed: &ParsedCron, dt: &DateTime<Local>) -> bool {
+fn cron_matches_dt<T: TimeZone>(parsed: &ParsedCron, dt: &DateTime<T>) -> bool {
     if !parsed.minutes.contains(&dt.minute())
         || !parsed.hours.contains(&dt.hour())
         || !parsed.months.contains(&dt.month())
@@ -1052,6 +1052,38 @@ pub fn cron_matches(parsed: &ParsedCron, dt: &DateTime<Local>) -> bool {
         dom_ok || dow_ok
     } else {
         dom_ok && dow_ok
+    }
+}
+
+pub fn cron_matches(parsed: &ParsedCron, dt: &DateTime<Local>) -> bool {
+    cron_matches_dt(parsed, dt)
+}
+
+pub fn cron_matches_tz(parsed: &ParsedCron, dt: &DateTime<chrono_tz::Tz>) -> bool {
+    cron_matches_dt(parsed, dt)
+}
+
+pub fn parse_timezone(name: &str) -> Result<chrono_tz::Tz, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(char::is_whitespace) {
+        return Err(format!("invalid IANA timezone {name:?}"));
+    }
+    trimmed
+        .parse::<chrono_tz::Tz>()
+        .map_err(|_| format!("unknown IANA timezone {name:?}"))
+}
+
+/// 任务调度槽位（按任务时区计算到分钟）；用于 last_slot 去重。
+pub fn schedule_slot(job: &Map<String, Value>, now: &DateTime<Local>) -> Result<String, String> {
+    if let Some(tz_name) = job
+        .get("timezone")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let tz = parse_timezone(tz_name)?;
+        Ok(now.with_timezone(&tz).format("%Y-%m-%dT%H:%M").to_string())
+    } else {
+        Ok(now.format("%Y-%m-%dT%H:%M").to_string())
     }
 }
 
@@ -1138,12 +1170,30 @@ pub fn job_is_due(job: &Map<String, Value>, now: &DateTime<Local>) -> Result<boo
         let now_ts = now.timestamp() as f64 + (now.timestamp_subsec_millis() as f64 / 1000.0);
         return Ok((now_ts - last) >= secs);
     }
-    let slot = now.format("%Y-%m-%dT%H:%M").to_string();
+    let slot = schedule_slot(job, now)?;
     if job.get("last_slot").and_then(Value::as_str) == Some(slot.as_str()) {
-        return Ok(false);
+        // 常规同一分钟重复 tick 应跳过；DST 回拨时同一墙上时间第二次出现相隔一小时，
+        // 允许再次触发（last_run_at 超出 120s 窗口）。
+        let now_ts = now.timestamp() as f64 + (now.timestamp_subsec_millis() as f64 / 1000.0);
+        let recently_ran = job
+            .get("last_run_at")
+            .and_then(Value::as_f64)
+            .is_some_and(|last| (now_ts - last).abs() < 120.0);
+        if recently_ran || job.get("last_run_at").and_then(Value::as_f64).is_none() {
+            return Ok(false);
+        }
     }
     let expr = sched.get("expr").and_then(Value::as_str).unwrap_or("");
     let parsed = parse_cron(expr)?;
+    if let Some(tz_name) = job
+        .get("timezone")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let tz = parse_timezone(tz_name)?;
+        let local_in_tz = now.with_timezone(&tz);
+        return Ok(cron_matches_tz(&parsed, &local_in_tz));
+    }
     Ok(cron_matches(&parsed, now))
 }
 

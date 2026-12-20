@@ -111,7 +111,7 @@ okron check my-check
 okron check feed-watch --env FEED_URL=file:///tmp/feed.xml  # 试跑时注入环境变量
 ```
 
-调度支持 Cron 宏 `@hourly` / `@daily` / `@weekly` / `@monthly` / `@yearly`；`notify_command` 失败会自动重试至多 3 次，全部失败记录 `notify_failed` 告警；`runs prune --max-age-days N` 可按文件年龄裁剪旧记录。
+调度支持 Cron 宏 `@hourly` / `@daily` / `@weekly` / `@monthly` / `@yearly`；Cron 任务可用 `--timezone <IANA>`（如 `Asia/Shanghai`、`America/New_York`、`UTC`）按指定时区求值，缺省跟随系统本地时区；DST 春季前跳不存在的时间不会触发，秋季回拨同一墙上时间两次出现按真实时间各触发一次（同分钟重复 tick 仍由 `last_slot` 去重），`--timezone` 仅适用于 cron 任务并在注册/定义加载时校验。`okron job add digest --schedule '0 9 * * 1-5' --timezone Asia/Shanghai --agent claude --prompt '早报'`。`notify_command` 失败会自动重试至多 3 次，全部失败记录 `notify_failed` 告警；`runs prune --max-age-days N` 可按文件年龄裁剪旧记录。
 
 内置 harness preset，等价的原始命令如下：
 

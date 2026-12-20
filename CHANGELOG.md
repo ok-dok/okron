@@ -38,6 +38,12 @@
 - **批量死信重放**：`okron webhook retry --all-dead [--job <name>] [--limit N]` 按 seq 顺序批量将 `dead` 事件重新入队（默认上限 100，1..10000），单事件 `okron webhook retry <id>` 保持兼容。
 - **重试抖动**：任务新增 `webhook_retry_jitter_s`（0..3600，默认 0）及 `--webhook-retry-jitter`；失败重试延迟为 `backoff * 2^(attempt-1) + random(0..jitter)`，避免多任务同时重试造成惊群。事件记录新增 `next_retry_at` 便于排查。
 
+### 调度时区与 DST（P2 调度）
+
+- **Cron 任务级时区**：`okron job add ... --timezone <IANA>`（`timezone` 字段，IANA 名称最长 128 字符，仅适用于 cron 任务）按指定时区计算 Cron 字段与 `last_slot`，缺省保持系统本地时区；`job add` 与加载定义时校验非法/非 cron 时区。
+- **DST 语义**：春季前跳被跳过的不存在墙上时间不触发；秋季回拨时同一墙上分钟在两次真实时间（相隔一小时）分别触发，同分钟重复 tick 仍通过 `last_slot` + 120 秒 `last_run_at` 窗口去重，兼容历史 `last_slot` 格式。
+- **测试与依赖**：引入编译期 `chrono-tz` 时区库（无额外运行时依赖）；新增 `schedule_timezone` 测试覆盖配置/字段校验、Asia/Shanghai 跨日 tick、America/New_York 春季前跳/秋季回拨端到端 tick、核心 DST 去重窗口与 `cron_matches_tz` 星期字段。
+
 ### MCP HTTP Sampling（P2 生态）
 
 - **HTTP POST SSE 采样请求**：HTTP MCP 上游在工具调用的 `text/event-stream` 响应流中发起 `sampling/createMessage` 时，Hub 按事件流读取服务端请求，调用本地 `sampling_command`，并通过独立 POST（携带协议头、会话 ID 与 secrets/OAuth）回传 JSON-RPC 应答，再继续读取直到匹配的最终响应；未配置 sampling command 时回传 `-32601` 错误而非挂起。

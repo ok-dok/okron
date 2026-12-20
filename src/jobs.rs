@@ -306,6 +306,17 @@ pub fn definition_problem(job: &Map<String, Value>) -> Option<String> {
             );
         }
     }
+    if let Some(v) = job.get("timezone").filter(|v| !v.is_null()) {
+        if kind != "cron" {
+            return Some("timezone only applies to cron jobs".to_string());
+        }
+        let Some(name) = v.as_str() else {
+            return Some("timezone must be an IANA timezone string".to_string());
+        };
+        if core::parse_timezone(name).is_err() {
+            return Some(format!("unknown IANA timezone {name:?}"));
+        }
+    }
     for (key, max) in [
         ("webhook_max_retries", 10i64),
         ("webhook_retry_backoff_s", 3600i64),
@@ -414,6 +425,7 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
     let webhook_api_token_env = spec.get("webhook_api_token_env");
     let webhook_api_base = spec.get("webhook_api_base");
     let webhook_rate_per_min = spec.get("webhook_rate_per_min");
+    let timezone = spec.get("timezone");
 
     if let Some(problem) = after_agent_problem(sched_kind, after_agent, agent_val, webhook_source) {
         return Err(format!("okron: {problem}"));
@@ -426,6 +438,19 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
             return Err(format!("okron: {problem}"));
         }
     }
+    let timezone_val = match timezone {
+        Some(v) if !v.is_null() => {
+            if sched_kind != "cron" {
+                return Err("okron: timezone only applies to cron jobs".to_string());
+            }
+            let name = v
+                .as_str()
+                .ok_or_else(|| "okron: timezone must be an IANA timezone string".to_string())?;
+            let tz = core::parse_timezone(name).map_err(|e| format!("okron: {e}"))?;
+            Some(tz.name().to_string())
+        }
+        _ => None,
+    };
     let fetch_files_val = match webhook_fetch_files {
         Some(v) if !v.is_null() => {
             if sched_kind != "webhook" {
@@ -574,6 +599,9 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
     .cloned()
     .unwrap();
 
+    if let Some(tz) = timezone_val {
+        out.insert("timezone".to_string(), json!(tz));
+    }
     if sched_kind == "webhook" {
         out.insert(
             "after_agent".to_string(),
@@ -826,7 +854,8 @@ fn save_run_state(
         .unwrap_or("")
         .to_string();
     let ts = now.timestamp() as f64 + (now.timestamp_subsec_millis() as f64 / 1000.0);
-    let slot = now.format("%Y-%m-%dT%H:%M").to_string();
+    let slot =
+        core::schedule_slot(job, now).unwrap_or_else(|_| now.format("%Y-%m-%dT%H:%M").to_string());
     let status = record
         .get("status")
         .cloned()
