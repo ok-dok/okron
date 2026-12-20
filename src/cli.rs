@@ -545,6 +545,9 @@ pub enum JobCommands {
         /// Webhook 事件失败后的自动重试次数（0..10，默认 2；到达上限进入 dead 死信）
         #[arg(long = "webhook-max-retries", allow_hyphen_values = true)]
         webhook_max_retries: Option<i64>,
+        /// 每个任务每分钟允许的 Webhook 请求数（0 表示不限；默认 0，超出返回 429 rate_limited）
+        #[arg(long = "webhook-rate-per-min", allow_hyphen_values = true)]
+        webhook_rate_per_min: Option<i64>,
         /// PR/MR payload 未携带变更文件列表时，经平台 API 拉取 changed files 后再匹配路径过滤（github / gitlab）
         #[arg(long = "webhook-fetch-files")]
         webhook_fetch_files: bool,
@@ -2286,6 +2289,7 @@ where
                 webhook_fetch_files,
                 webhook_api_token_env,
                 webhook_api_base,
+                webhook_rate_per_min,
             } => {
                 let mut spec = Map::new();
                 spec.insert("name".to_string(), json!(name));
@@ -2353,6 +2357,9 @@ where
                 }
                 if let Some(base) = webhook_api_base {
                     spec.insert("webhook_api_base".to_string(), json!(base));
+                }
+                if let Some(n) = webhook_rate_per_min {
+                    spec.insert("webhook_rate_per_min".to_string(), json!(n));
                 }
 
                 match jobs::add(&spec) {

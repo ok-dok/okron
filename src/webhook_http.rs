@@ -8,10 +8,11 @@ use hmac::{Hmac, Mac};
 use regex::Regex;
 use serde_json::{Map, Value};
 use sha2::Sha256;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -417,6 +418,7 @@ fn status_phrase(code: u16) -> &'static str {
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         503 => "Service Unavailable",
         _ => "Error",
     }
@@ -444,6 +446,66 @@ fn write_raw_response(stream: &mut TcpStream, code: u16, content_type: &str, bod
 fn write_json_response(stream: &mut TcpStream, code: u16, status: &str) {
     let body = format!("{{\"status\":\"{status}\"}}");
     write_raw_response(stream, code, "application/json", &body);
+}
+
+fn write_rate_limited(stream: &mut TcpStream) {
+    let body = "{\"status\":\"rate_limited\"}";
+    let resp = format!(
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+#[derive(Clone, Copy)]
+pub struct RateBucket {
+    tokens: f64,
+    last: Instant,
+}
+
+impl RateBucket {
+    pub fn full(rate: f64, now: Instant) -> Self {
+        Self {
+            tokens: rate,
+            last: now,
+        }
+    }
+}
+
+/// 固定容量令牌桶：容量与每分钟补充速率均为 `rate`；测试可直接注入 `now`。
+pub fn take_rate_token(bucket: &mut RateBucket, rate: f64, now: Instant) -> bool {
+    if rate <= 0.0 {
+        return true;
+    }
+    let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
+    bucket.tokens = (bucket.tokens + elapsed * rate / 60.0).min(rate);
+    bucket.last = now;
+    if bucket.tokens >= 1.0 {
+        bucket.tokens -= 1.0;
+        true
+    } else {
+        false
+    }
+}
+
+fn rate_limit_exceeded(
+    limiter: &Arc<Mutex<HashMap<String, RateBucket>>>,
+    job: &str,
+    rate: f64,
+) -> bool {
+    let now = Instant::now();
+    match limiter.lock() {
+        Ok(mut guard) => {
+            let bucket = guard
+                .entry(job.to_string())
+                .or_insert_with(|| RateBucket::full(rate, now));
+            !take_rate_token(bucket, rate, now)
+        }
+        Err(_) => false,
+    }
 }
 
 type PrecheckOk = (String, Option<String>, String, String);
@@ -580,6 +642,7 @@ fn handle_connection(
     resolve_auth: &ResolveAuthFn,
     resolve_spec: &ResolveSpecFn,
     resolve_filter: &ResolveFilterFn,
+    limiter: &Arc<Mutex<HashMap<String, RateBucket>>>,
 ) {
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     let mut raw = Vec::with_capacity(2048);
@@ -794,6 +857,22 @@ fn handle_connection(
         return;
     }
 
+    let job_spec = resolve_spec(job);
+    let rate = job_spec
+        .as_ref()
+        .and_then(|s| s.get("webhook_rate_per_min"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if rate > 0 && rate_limit_exceeded(limiter, job, rate as f64) {
+        crate::core::append_log(serde_json::json!({
+            "kind": "webhook",
+            "action": "rate_limited",
+            "job": job,
+        }));
+        write_rate_limited(&mut stream);
+        return;
+    }
+
     let Ok(body_str) = std::str::from_utf8(&body) else {
         write_json_response(&mut stream, 400, "invalid_payload");
         return;
@@ -804,7 +883,6 @@ fn handle_connection(
     };
 
     let job_filter = resolve_filter(job);
-    let job_spec = resolve_spec(job);
     let mut fetched_paths = Vec::new();
     let existing_paths = payload_changed_paths(&payload_obj);
     if webhook_files::should_fetch(job_filter.as_ref(), job_spec.as_ref(), &existing_paths) {
@@ -873,6 +951,7 @@ pub struct WebhookHttpServer {
     resolve_auth: ResolveAuthFn,
     resolve_spec: ResolveSpecFn,
     resolve_filter: ResolveFilterFn,
+    limiter: Arc<Mutex<HashMap<String, RateBucket>>>,
     active_conns: Arc<AtomicUsize>,
 }
 
@@ -900,6 +979,7 @@ impl WebhookHttpServer {
             resolve_auth,
             resolve_spec,
             resolve_filter,
+            limiter: Arc::new(Mutex::new(HashMap::new())),
             active_conns: Arc::new(AtomicUsize::new(0)),
         })
     }
@@ -942,6 +1022,7 @@ impl WebhookHttpServer {
                     let resolver = self.resolve_auth.clone();
                     let spec_resolver = self.resolve_spec.clone();
                     let filter_resolver = self.resolve_filter.clone();
+                    let limiter = self.limiter.clone();
                     let counter = self.active_conns.clone();
                     thread::spawn(move || {
                         handle_connection(
@@ -950,6 +1031,7 @@ impl WebhookHttpServer {
                             &resolver,
                             &spec_resolver,
                             &filter_resolver,
+                            &limiter,
                         );
                         counter.fetch_sub(1, Ordering::SeqCst);
                     });

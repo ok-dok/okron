@@ -25,6 +25,6 @@
 ## 已知兼容性边界
 
 - ACP 客户端当前仅实现文本 prompt、工具权限审批、会话取消与 `session/load`；不向 Provider 暴露客户端文件系统（`fs.readTextFile=false`）与终端代理（`terminal=false`）。
-- ACP 运行结果在轮次结束后一次性汇总；不提供流式 UI。
+- ACP 运行结果默认在轮次结束后汇总；`okron agent test --exec --stream` 可把 `session/update` 精简进度行实时输出到 stderr，附件以元数据写入 `attachments`（不保存原始 base64/blob）。
 - 不发送 `session/request_permission` 的 Provider 无法被客户端白名单拦截，需依赖 Provider 自身审批模式或系统级隔离，详见 [SECURITY.md](../SECURITY.md)。
 - 平台：macOS / Linux（systemd）已支持；Windows 计划在后续版本评估。

@@ -310,6 +310,7 @@ pub fn definition_problem(job: &Map<String, Value>) -> Option<String> {
         ("webhook_max_retries", 10i64),
         ("webhook_retry_backoff_s", 3600i64),
         ("webhook_retry_jitter_s", 3600i64),
+        ("webhook_rate_per_min", 60_000i64),
     ] {
         if let Some(v) = job.get(key).filter(|v| !v.is_null()) {
             if kind != "webhook" {
@@ -412,6 +413,7 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
     let webhook_fetch_files = spec.get("webhook_fetch_files");
     let webhook_api_token_env = spec.get("webhook_api_token_env");
     let webhook_api_base = spec.get("webhook_api_base");
+    let webhook_rate_per_min = spec.get("webhook_rate_per_min");
 
     if let Some(problem) = after_agent_problem(sched_kind, after_agent, agent_val, webhook_source) {
         return Err(format!("okron: {problem}"));
@@ -501,6 +503,8 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
         parse_bounded(webhook_retry_backoff_s, "webhook_retry_backoff_s", 3600, 30)?;
     let webhook_retry_jitter_val =
         parse_bounded(webhook_retry_jitter_s, "webhook_retry_jitter_s", 3600, 0)?;
+    let webhook_rate_per_min_val =
+        parse_bounded(webhook_rate_per_min, "webhook_rate_per_min", 60_000, 0)?;
 
     let agent_name = agent_val.and_then(Value::as_str);
     if let Some(ag_name) = agent_name {
@@ -599,6 +603,10 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
         out.insert(
             "webhook_retry_jitter_s".to_string(),
             json!(webhook_retry_jitter_val),
+        );
+        out.insert(
+            "webhook_rate_per_min".to_string(),
+            json!(webhook_rate_per_min_val),
         );
         out.insert("webhook_fetch_files".to_string(), json!(fetch_files_val));
         if let Some(env_name) = token_env_val {

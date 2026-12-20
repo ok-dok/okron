@@ -38,6 +38,11 @@
 - **批量死信重放**：`okron webhook retry --all-dead [--job <name>] [--limit N]` 按 seq 顺序批量将 `dead` 事件重新入队（默认上限 100，1..10000），单事件 `okron webhook retry <id>` 保持兼容。
 - **重试抖动**：任务新增 `webhook_retry_jitter_s`（0..3600，默认 0）及 `--webhook-retry-jitter`；失败重试延迟为 `backoff * 2^(attempt-1) + random(0..jitter)`，避免多任务同时重试造成惊群。事件记录新增 `next_retry_at` 便于排查。
 
+### Webhook 任务级限流与反代模板（P2 运维）
+
+- **令牌桶限流**：任务新增 `webhook_rate_per_min`（CLI `--webhook-rate-per-min`，0..60000，默认 0 不限）；Webhook 服务对验签通过且启用的请求按任务扣减令牌，超出返回 `429 {"status":"rate_limited"}` 与 `Retry-After: 1`，写 `webhook.rate_limited` 审计；未通过验签的请求不消耗配额。令牌桶支持按时间补充，含时间注入单元测试。
+- **反向代理模板**：`docs/install.md` 新增 Nginx（`limit_req` + 32k 体积限制 + 签名头透传）与 Caddy 2 模板及部署注意事项；README 补充限流参数与 429 响应契约。新增 `webhook_rate_limit` 测试覆盖参数校验、无效签名不扣配额、超限 429、事件不落库与令牌桶补充。
+
 ### ACP 流式进度与附件元数据（P2 生态）
 
 - **流式进度**：`okron agent test <name> --exec --stream` 在 stderr 实时输出 ACP `session/update` 精简进度行（`[message]` / `[thought]` / `[tool]`），stdout 仍只输出最终 JSON 摘要；`AcpRunner::call_with_sink` 提供增量回调，不改变默认调用行为。

@@ -118,6 +118,54 @@ ENTRYPOINT ["okron"]
 - `notify_command` 与 `config alert_command` 由 `/bin/sh -c` 执行（JSON 从 stdin 传入），只应填写受信任的本地命令，切勿拼接外部不受控输入。
 - 完整安全模型（同 UID 策略边界、Webhook 回环部署建议）见 [SECURITY.md](../SECURITY.md)。
 
+### 反向代理与限流模板
+
+内置限流按任务维度生效：`okron job add ... --webhook-rate-per-min 120`（`webhook_rate_per_min`，0..60000，默认 0 不限）。令牌桶容量与每分钟补充量均为该值，验签失败/未启用任务不消耗配额，超限返回 `429 {"status":"rate_limited"}` 与 `Retry-After: 1` 并写 `webhook.rate_limited` 审计。
+
+公网入口仍建议置于 TLS 反向代理之后，下面的 Nginx 模板按来源 IP 做外围限流并限制请求体大小，转发时保留原始签名头：
+
+```nginx
+# /etc/nginx/conf.d/okron-hook.conf
+limit_req_zone $binary_remote_addr zone=okron_hook:10m rate=60r/m;
+
+server {
+    listen 443 ssl;
+    server_name hook.example.com;
+    ssl_certificate     /etc/letsencrypt/live/hook.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/hook.example.com/privkey.pem;
+
+    location /webhook/ {
+        limit_req zone=okron_hook burst=20 nodelay;
+        limit_req_status 429;
+        client_max_body_size 32k;
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        # 默认透传 X-Okron-* / X-GitHub-* / X-Gitlab-* / X-Codeup-* 请求头，切勿改写或剥离签名头
+        proxy_read_timeout 15s;
+    }
+}
+```
+
+Caddy 2 简版（自动 TLS + 请求体限制）：
+
+```caddyfile
+hook.example.com {
+    handle /webhook/* {
+        request_body {
+            max_size 32KB
+        }
+        reverse_proxy 127.0.0.1:8787
+    }
+    respond 404
+}
+```
+
+- 反向代理只应转发到 `127.0.0.1:8787`，不要直接暴露 Webhook 端口到公网。
+- 若代理与 okron 不在同一主机，请通过防火墙/内网与代理鉴权限制来源；内置 HMAC/Token 验签仍然是最终校验。
+- 任务级 `webhook_rate_per_min` 与代理层 `limit_req` 可叠加：前者防单任务被刷爆队列，后者防来源泛洪与连接耗尽。
+
 ## 运维配置与观测
 
 `$OKRON_HOME/config.json`（0600）保存运维配置，可用 `okron config show|set|unset` 管理：
