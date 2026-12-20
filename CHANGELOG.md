@@ -38,6 +38,11 @@
 - **批量死信重放**：`okron webhook retry --all-dead [--job <name>] [--limit N]` 按 seq 顺序批量将 `dead` 事件重新入队（默认上限 100，1..10000），单事件 `okron webhook retry <id>` 保持兼容。
 - **重试抖动**：任务新增 `webhook_retry_jitter_s`（0..3600，默认 0）及 `--webhook-retry-jitter`；失败重试延迟为 `backoff * 2^(attempt-1) + random(0..jitter)`，避免多任务同时重试造成惊群。事件记录新增 `next_retry_at` 便于排查。
 
+### Webhook PR/MR 变更文件 API 回退（P1 生态）
+
+- **changed files 自动拉取**：任务新增 `--webhook-fetch-files`、`--webhook-api-token-env`、`--webhook-api-base`（`webhook_fetch_files` / `webhook_api_token_env` / `webhook_api_base`）。当 `github` / `gitlab` PR/MR payload 不含变更文件且过滤规则包含 `paths` 或 `exclude_paths` 时，Webhook 服务经平台 API 拉取 changed files 再过滤：GitHub 分页最多 1000 条并校验响应结构，GitLab `/changes` 校验 changes 数组；token 仅从环境变量读取，不落日志。
+- **fail-closed 与可观测性**：API 失败、token 缺失、响应过大/畸形或 GitHub 超过 1000 个文件时返回 `503 file_fetch_failed` 不入队，记录 `webhook.files_fetch_failed` 审计与 `webhook_file_fetch_failed` 告警；成功记录 `files_fetched` 计数。仅支持 `github` / `gitlab` 源，其他源或非法 env 名/base 在 `job add` 时拒绝。新增 `webhook_files_api` 测试覆盖参数校验、GitHub/GitLab 端到端回退、路径过滤、API 失败 fail-closed 与解析器。
+
 ### 门控执行沙箱（P0 安全边界）
 
 - **可选系统沙箱**：新增配置 `gate_sandbox`（`off`/`auto`/`sandbox-exec`/`bwrap`，环境变量 `OKRON_GATE_SANDBOX` 可覆盖）与 `okron sandbox status`。启用后 `okron check`/`tick`/Webhook 唤醒的门控脚本在 macOS `sandbox-exec` 或 Linux `bwrap` 中执行：禁止读取 `$OKRON_HOME/secrets` 与改写任务/门控/MCP 定义和配置，仅允许写 `state/`、`locks/`、`run/`、`log.jsonl` 与临时目录；保留网络与子进程，门控内仍可调用 `okron call`。

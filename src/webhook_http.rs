@@ -2,6 +2,7 @@
 
 use crate::agents;
 use crate::permissions::fnmatchcase;
+use crate::webhook_files;
 use crate::webhook_queue::{event_id_re, WebhookQueue, WebhookQueueError, MAX_EVENT_BYTES};
 use hmac::{Hmac, Mac};
 use regex::Regex;
@@ -25,6 +26,7 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub type TargetAuth = (String, Option<Vec<u8>>, bool);
 pub type ResolveAuthFn = Arc<dyn Fn(&str) -> TargetAuth + Send + Sync>;
 pub type ResolveFilterFn = Arc<dyn Fn(&str) -> Option<Value> + Send + Sync>;
+pub type ResolveSpecFn = Arc<dyn Fn(&str) -> Option<Map<String, Value>> + Send + Sync>;
 
 fn collect_string_field(v: &Value, out: &mut Vec<String>) {
     match v {
@@ -135,10 +137,27 @@ fn collect_paths_rec(v: &Value, out: &mut Vec<String>) {
     }
 }
 
+pub fn payload_changed_paths(payload: &Map<String, Value>) -> Vec<String> {
+    let mut path_candidates = Vec::new();
+    for value in payload.values() {
+        collect_paths_rec(value, &mut path_candidates);
+    }
+    path_candidates
+}
+
 pub fn event_matches_filter(
     filter: Option<&Value>,
     event_type: Option<&str>,
     payload: &Map<String, Value>,
+) -> bool {
+    event_matches_filter_with_paths(filter, event_type, payload, &[])
+}
+
+pub fn event_matches_filter_with_paths(
+    filter: Option<&Value>,
+    event_type: Option<&str>,
+    payload: &Map<String, Value>,
+    extra_paths: &[String],
 ) -> bool {
     let Some(Value::Object(filter)) = filter else {
         return true;
@@ -251,10 +270,8 @@ pub fn event_matches_filter(
         return false;
     }
 
-    let mut path_candidates = Vec::new();
-    for value in payload.values() {
-        collect_paths_rec(value, &mut path_candidates);
-    }
+    let mut path_candidates = payload_changed_paths(payload);
+    path_candidates.extend(extra_paths.iter().cloned());
     if !check_glob("paths", "exclude_paths", &path_candidates) {
         return false;
     }
@@ -561,6 +578,7 @@ fn handle_connection(
     mut stream: TcpStream,
     queue: &WebhookQueue,
     resolve_auth: &ResolveAuthFn,
+    resolve_spec: &ResolveSpecFn,
     resolve_filter: &ResolveFilterFn,
 ) {
     let deadline = Instant::now() + REQUEST_TIMEOUT;
@@ -786,7 +804,52 @@ fn handle_connection(
     };
 
     let job_filter = resolve_filter(job);
-    if !event_matches_filter(job_filter.as_ref(), event_type.as_deref(), &payload_obj) {
+    let job_spec = resolve_spec(job);
+    let mut fetched_paths = Vec::new();
+    let existing_paths = payload_changed_paths(&payload_obj);
+    if webhook_files::should_fetch(job_filter.as_ref(), job_spec.as_ref(), &existing_paths) {
+        let Some(spec) = job_spec.as_ref() else {
+            write_json_response(&mut stream, 503, "file_fetch_failed");
+            return;
+        };
+        match webhook_files::fetch_changed_paths(&source, &payload_obj, spec) {
+            Ok(paths) => {
+                crate::core::append_log(serde_json::json!({
+                    "kind": "webhook",
+                    "action": "files_fetched",
+                    "job": job,
+                    "source": source,
+                    "count": paths.len(),
+                }));
+                fetched_paths = paths;
+            }
+            Err(err) => {
+                crate::core::append_log(serde_json::json!({
+                    "kind": "webhook",
+                    "action": "files_fetch_failed",
+                    "job": job,
+                    "source": source,
+                    "error": crate::core::truncate_head_chars(&err, 200),
+                }));
+                crate::core::emit_alert(
+                    "webhook_file_fetch_failed",
+                    serde_json::json!({
+                        "job": job,
+                        "source": source,
+                        "error": crate::core::truncate_head_chars(&err, 200),
+                    }),
+                );
+                write_json_response(&mut stream, 503, "file_fetch_failed");
+                return;
+            }
+        }
+    }
+    if !event_matches_filter_with_paths(
+        job_filter.as_ref(),
+        event_type.as_deref(),
+        &payload_obj,
+        &fetched_paths,
+    ) {
         write_json_response(&mut stream, 202, "filtered");
         return;
     }
@@ -808,6 +871,7 @@ pub struct WebhookHttpServer {
     port: u16,
     queue: WebhookQueue,
     resolve_auth: ResolveAuthFn,
+    resolve_spec: ResolveSpecFn,
     resolve_filter: ResolveFilterFn,
     active_conns: Arc<AtomicUsize>,
 }
@@ -817,6 +881,7 @@ impl WebhookHttpServer {
         addr: (&str, u16),
         queue: WebhookQueue,
         resolve_auth: ResolveAuthFn,
+        resolve_spec: ResolveSpecFn,
         resolve_filter: ResolveFilterFn,
     ) -> Result<Self, String> {
         let listener = TcpListener::bind(addr)
@@ -833,6 +898,7 @@ impl WebhookHttpServer {
             port,
             queue,
             resolve_auth,
+            resolve_spec,
             resolve_filter,
             active_conns: Arc::new(AtomicUsize::new(0)),
         })
@@ -874,10 +940,17 @@ impl WebhookHttpServer {
                     }
                     let queue = self.queue.clone();
                     let resolver = self.resolve_auth.clone();
+                    let spec_resolver = self.resolve_spec.clone();
                     let filter_resolver = self.resolve_filter.clone();
                     let counter = self.active_conns.clone();
                     thread::spawn(move || {
-                        handle_connection(stream, &queue, &resolver, &filter_resolver);
+                        handle_connection(
+                            stream,
+                            &queue,
+                            &resolver,
+                            &spec_resolver,
+                            &filter_resolver,
+                        );
                         counter.fetch_sub(1, Ordering::SeqCst);
                     });
                     if accepted >= 32 {

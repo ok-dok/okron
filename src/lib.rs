@@ -17,5 +17,6 @@ pub mod permissions;
 pub mod sandbox;
 pub mod service;
 pub mod webhook;
+pub mod webhook_files;
 pub mod webhook_http;
 pub mod webhook_queue;

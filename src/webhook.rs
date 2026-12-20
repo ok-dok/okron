@@ -631,11 +631,14 @@ pub fn serve(port: i64, workers: i64, secret_file: Option<&str>) -> Result<(), S
     let resolve_filter = Arc::new(move |name: &str| -> Option<Value> {
         load_webhook_job(name).and_then(|job| job.get("webhook_filter").cloned())
     });
+    let resolve_spec =
+        Arc::new(|name: &str| -> Option<Map<String, Value>> { load_webhook_job(name) });
 
     let server = WebhookHttpServer::bind(
         ("127.0.0.1", port as u16),
         queue.clone(),
         resolve_auth,
+        resolve_spec,
         resolve_filter,
     )?;
     let stopping = Arc::new(AtomicBool::new(false));

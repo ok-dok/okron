@@ -54,6 +54,7 @@ pub struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum Commands {
     /// 执行指定门控（Gate）并写入状态与日志，按调度器协议输出放行/跳过结果
     #[command(
@@ -541,6 +542,15 @@ pub enum JobCommands {
         /// Webhook 事件失败后的自动重试次数（0..10，默认 2；到达上限进入 dead 死信）
         #[arg(long = "webhook-max-retries", allow_hyphen_values = true)]
         webhook_max_retries: Option<i64>,
+        /// PR/MR payload 未携带变更文件列表时，经平台 API 拉取 changed files 后再匹配路径过滤（github / gitlab）
+        #[arg(long = "webhook-fetch-files")]
+        webhook_fetch_files: bool,
+        /// 读取平台 API token 的环境变量名（默认 OKRON_WEBHOOK_API_TOKEN）
+        #[arg(long = "webhook-api-token-env", value_name = "ENV")]
+        webhook_api_token_env: Option<String>,
+        /// 平台 API base URL（默认 github: https://api.github.com，gitlab: https://gitlab.com/api/v4；也可用 OKRON_WEBHOOK_API_BASE）
+        #[arg(long = "webhook-api-base", value_name = "URL")]
+        webhook_api_base: Option<String>,
         /// Webhook 事件失败重试退避秒数（0..3600，默认 30，指数退避）
         #[arg(long = "webhook-retry-backoff", allow_hyphen_values = true)]
         webhook_retry_backoff: Option<i64>,
@@ -2251,6 +2261,9 @@ where
                 webhook_max_retries,
                 webhook_retry_backoff,
                 webhook_retry_jitter,
+                webhook_fetch_files,
+                webhook_api_token_env,
+                webhook_api_base,
             } => {
                 let mut spec = Map::new();
                 spec.insert("name".to_string(), json!(name));
@@ -2309,6 +2322,15 @@ where
                 }
                 if let Some(n) = webhook_retry_jitter {
                     spec.insert("webhook_retry_jitter_s".to_string(), json!(n));
+                }
+                if webhook_fetch_files {
+                    spec.insert("webhook_fetch_files".to_string(), json!(true));
+                }
+                if let Some(env_name) = webhook_api_token_env {
+                    spec.insert("webhook_api_token_env".to_string(), json!(env_name));
+                }
+                if let Some(base) = webhook_api_base {
+                    spec.insert("webhook_api_base".to_string(), json!(base));
                 }
 
                 match jobs::add(&spec) {

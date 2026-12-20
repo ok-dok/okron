@@ -203,6 +203,25 @@ fn validate_webhook_filter(value: &Value) -> Option<String> {
     None
 }
 
+fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    name.len() <= 128 && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn valid_api_base(base: &str) -> bool {
+    let trimmed = base.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 512
+        && !trimmed.chars().any(char::is_whitespace)
+        && (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+}
+
 pub fn definition_problem(job: &Map<String, Value>) -> Option<String> {
     let Some(name) = job.get("name").and_then(Value::as_str) else {
         return Some("name missing or invalid".to_string());
@@ -244,6 +263,47 @@ pub fn definition_problem(job: &Map<String, Value>) -> Option<String> {
         }
         if let Some(problem) = validate_webhook_filter(filter) {
             return Some(problem);
+        }
+    }
+    if let Some(v) = job.get("webhook_fetch_files").filter(|v| !v.is_null()) {
+        if kind != "webhook" {
+            return Some("webhook_fetch_files only applies to webhook jobs".to_string());
+        }
+        if !v.is_boolean() {
+            return Some("webhook_fetch_files must be a boolean".to_string());
+        }
+    }
+    if let Some(v) = job.get("webhook_api_token_env").filter(|v| !v.is_null()) {
+        if kind != "webhook" {
+            return Some("webhook_api_token_env only applies to webhook jobs".to_string());
+        }
+        let Some(name) = v.as_str() else {
+            return Some("webhook_api_token_env must be a string".to_string());
+        };
+        if !valid_env_name(name) {
+            return Some("webhook_api_token_env must be a valid env var name".to_string());
+        }
+    }
+    if let Some(v) = job.get("webhook_api_base").filter(|v| !v.is_null()) {
+        if kind != "webhook" {
+            return Some("webhook_api_base only applies to webhook jobs".to_string());
+        }
+        let Some(base) = v.as_str() else {
+            return Some("webhook_api_base must be a string".to_string());
+        };
+        if !valid_api_base(base) {
+            return Some("webhook_api_base must be an http:// or https:// URL".to_string());
+        }
+    }
+    if kind == "webhook" && job.get("webhook_fetch_files").and_then(Value::as_bool) == Some(true) {
+        let source = job
+            .get("webhook_source")
+            .and_then(Value::as_str)
+            .unwrap_or("okron");
+        if source != "github" && source != "gitlab" {
+            return Some(
+                "webhook_fetch_files only supports github or gitlab webhook_source".to_string(),
+            );
         }
     }
     for (key, max) in [
@@ -349,6 +409,9 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
     let webhook_max_retries = spec.get("webhook_max_retries");
     let webhook_retry_backoff_s = spec.get("webhook_retry_backoff_s");
     let webhook_retry_jitter_s = spec.get("webhook_retry_jitter_s");
+    let webhook_fetch_files = spec.get("webhook_fetch_files");
+    let webhook_api_token_env = spec.get("webhook_api_token_env");
+    let webhook_api_base = spec.get("webhook_api_base");
 
     if let Some(problem) = after_agent_problem(sched_kind, after_agent, agent_val, webhook_source) {
         return Err(format!("okron: {problem}"));
@@ -359,6 +422,60 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
         }
         if let Some(problem) = validate_webhook_filter(filter) {
             return Err(format!("okron: {problem}"));
+        }
+    }
+    let fetch_files_val = match webhook_fetch_files {
+        Some(v) if !v.is_null() => {
+            if sched_kind != "webhook" {
+                return Err("okron: webhook_fetch_files only applies to webhook jobs".to_string());
+            }
+            v.as_bool()
+                .ok_or_else(|| "okron: webhook_fetch_files must be a boolean".to_string())?
+        }
+        _ => false,
+    };
+    let token_env_val = match webhook_api_token_env {
+        Some(v) if !v.is_null() => {
+            if sched_kind != "webhook" {
+                return Err("okron: webhook_api_token_env only applies to webhook jobs".to_string());
+            }
+            let name = v
+                .as_str()
+                .ok_or_else(|| "okron: webhook_api_token_env must be a string".to_string())?;
+            if !valid_env_name(name) {
+                return Err("okron: webhook_api_token_env must be a valid env var name".to_string());
+            }
+            Some(name.to_string())
+        }
+        _ => None,
+    };
+    let api_base_val = match webhook_api_base {
+        Some(v) if !v.is_null() => {
+            if sched_kind != "webhook" {
+                return Err("okron: webhook_api_base only applies to webhook jobs".to_string());
+            }
+            let base = v
+                .as_str()
+                .ok_or_else(|| "okron: webhook_api_base must be a string".to_string())?;
+            if !valid_api_base(base) {
+                return Err(
+                    "okron: webhook_api_base must be an http:// or https:// URL".to_string()
+                );
+            }
+            Some(base.trim().to_string())
+        }
+        _ => None,
+    };
+    if fetch_files_val {
+        let source = webhook_source
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("okron");
+        if source != "github" && source != "gitlab" {
+            return Err(
+                "okron: webhook_fetch_files only supports github or gitlab webhook_source"
+                    .to_string(),
+            );
         }
     }
     let parse_bounded =
@@ -483,6 +600,13 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
             "webhook_retry_jitter_s".to_string(),
             json!(webhook_retry_jitter_val),
         );
+        out.insert("webhook_fetch_files".to_string(), json!(fetch_files_val));
+        if let Some(env_name) = token_env_val {
+            out.insert("webhook_api_token_env".to_string(), json!(env_name));
+        }
+        if let Some(base) = api_base_val {
+            out.insert("webhook_api_base".to_string(), json!(base));
+        }
     }
     if let Some(problem) = definition_problem(&out) {
         return Err(format!("okron: {problem}"));

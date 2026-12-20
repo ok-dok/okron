@@ -228,6 +228,14 @@ okron job add pr-review \
   --schedule webhook --webhook-source github --agent opencode-acp --prompt "审查 PR" \
   --webhook-max-retries 2 --webhook-retry-backoff 30 --webhook-retry-jitter 10
 
+# PR/MR payload 不含变更文件列表时，经平台 API 拉取 changed files 再匹配 --filter-path/--exclude-path
+okron job add pr-review \
+  --schedule webhook --webhook-source github --agent opencode-acp --prompt "审查 PR" \
+  --filter-path 'src/*.rs' --webhook-fetch-files \
+  --webhook-api-token-env GITHUB_TOKEN --webhook-api-base https://api.github.com
+# 默认 token 环境变量为 OKRON_WEBHOOK_API_TOKEN；base 默认 GitHub https://api.github.com、GitLab https://gitlab.com/api/v4
+# 也可用环境变量 OKRON_WEBHOOK_API_BASE 设置默认 base（任务级 --webhook-api-base 优先）
+
 # 3. 启动本机监听与调度器（默认 127.0.0.1:8787，4 workers）
 okron webhook serve --port 8787 --workers 4
 
@@ -239,7 +247,7 @@ okron webhook retry --all-dead --job pr-review --limit 50
 okron webhook prune --keep 500
 ```
 
-请求契约：`POST /webhook/<job>`，JSON 对象不超 32 KiB。默认 `okron` 源校验 `X-Okron-Id`、`X-Okron-Timestamp`（±300s）与 `X-Okron-Signature: sha256=<hex>`（对 `<timestamp>.<job>.<event_id>.<raw_body>` 计算 HMAC-SHA256）；`github` 源原生校验 `X-GitHub-Delivery` 与 `X-Hub-Signature-256`；`gitlab` / `codeup` 源原生校验 `X-Codeup-Token` / `X-Gitlab-Token` 与投递 ID 头，并自动透传 `X-*-Event` 事件类型。首次入队返回 `202 queued`，同 `(job, id)` 重投返回 `200 duplicate`（去重记录独立保存在 `webhook_dedupe` 表，不随终态事件裁剪而丢失），被过滤事件返回 `202 filtered`；执行失败（`error`/`timeout`）按任务配置自动退避重试，耗尽后进入 `dead` 死信状态并保留 payload、`attempts` 与 `last_error`，可用 `okron webhook retry` 手动重放。门控可通过 `OKRON_EVENT_FILE` 读取当前批次事件并决定 `run` 或 `skip`。路径过滤支持从 `commits[].added/modified/removed`、`files`、`changes` 及 `path/filename/new_path/old_path` 等常见字段提取；若代码平台事件 payload 不含变更文件列表，请使用门控脚本补充过滤。
+请求契约：`POST /webhook/<job>`，JSON 对象不超 32 KiB。默认 `okron` 源校验 `X-Okron-Id`、`X-Okron-Timestamp`（±300s）与 `X-Okron-Signature: sha256=<hex>`（对 `<timestamp>.<job>.<event_id>.<raw_body>` 计算 HMAC-SHA256）；`github` 源原生校验 `X-GitHub-Delivery` 与 `X-Hub-Signature-256`；`gitlab` / `codeup` 源原生校验 `X-Codeup-Token` / `X-Gitlab-Token` 与投递 ID 头，并自动透传 `X-*-Event` 事件类型。首次入队返回 `202 queued`，同 `(job, id)` 重投返回 `200 duplicate`（去重记录独立保存在 `webhook_dedupe` 表，不随终态事件裁剪而丢失），被过滤事件返回 `202 filtered`；执行失败（`error`/`timeout`）按任务配置自动退避重试，耗尽后进入 `dead` 死信状态并保留 payload、`attempts` 与 `last_error`，可用 `okron webhook retry` 手动重放。门控可通过 `OKRON_EVENT_FILE` 读取当前批次事件并决定 `run` 或 `skip`。路径过滤支持从 `commits[].added/modified/removed`、`files`、`changes` 及 `path/filename/new_path/old_path` 等常见字段提取。若 `github` / `gitlab` PR/MR payload 本身不含变更文件列表且任务启用了 `--webhook-fetch-files`，Webhook 服务会在匹配 `paths`/`exclude_paths` 前通过平台 API 拉取 changed files（GitHub `/repos/{owner}/{repo}/pulls/{number}/files` 分页最多 1000 条，GitLab `/projects/{project}/merge_requests/{iid}/changes`），token 从 `--webhook-api-token-env` 指定的环境变量读取（默认 `OKRON_WEBHOOK_API_TOKEN`），仅用于请求头且不写日志；API 失败、token 缺失或 GitHub 超过 1000 个文件时返回 `503 file_fetch_failed` 且拒绝入队（fail-closed），并记录 `webhook_file_fetch_failed` 告警。`codeup` / `okron` 源不支持该回退，可在门控脚本中补充过滤。
 
 Webhook 服务同时提供回环观测端点：`GET /healthz`（JSON：`ok`/`queued`/`running`/`terminal`）与 `GET /metrics`（Prometheus 文本指标）。服务仅绑定 `127.0.0.1`；公网接入请置于 TLS 反向代理之后。
 
