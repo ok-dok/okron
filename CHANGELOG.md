@@ -38,6 +38,11 @@
 - **批量死信重放**：`okron webhook retry --all-dead [--job <name>] [--limit N]` 按 seq 顺序批量将 `dead` 事件重新入队（默认上限 100，1..10000），单事件 `okron webhook retry <id>` 保持兼容。
 - **重试抖动**：任务新增 `webhook_retry_jitter_s`（0..3600，默认 0）及 `--webhook-retry-jitter`；失败重试延迟为 `backoff * 2^(attempt-1) + random(0..jitter)`，避免多任务同时重试造成惊群。事件记录新增 `next_retry_at` 便于排查。
 
+### 实机 CLI Provider 矩阵（Claude / Codex，P2 生态）
+
+- **可门控实机 CLI E2E**：新增 `tests/real_cli_providers.rs`，设置 `OKRON_REAL_CLI_TESTS=1` 且本机存在 `claude`/`codex` 时，通过 `okron agent add --preset ...` 与 `okron agent test --exec` 真实拉起 Claude Code 与 Codex CLI：本地 mock Anthropic/OpenAI Responses SSE 服务、隔离临时 `HOME`/`CLAUDE_CONFIG_DIR`/`CODEX_HOME`、dummy API key，不读取宿主登录态、不发起付费调用；验证 argv 提示词投递、stdout 采集、退出码与请求体。未设置环境变量或缺少二进制时自动跳过。
+- **矩阵更新**：`docs/providers.md` 将 `claude`（Claude Code v2.1.352）与 `codex`（Codex CLI v0.179.0）标记为实机 CLI 端到端已验证，`hermes-acp` 版本更新为 `v1.0.4+1498.ge84079c`，`qoder-acp` 标注本机未安装 `qodercli` 的环境阻塞；说明与 ACP 本地 mock 测试的边界。
+
 ### 调度时区与 DST（P2 调度）
 
 - **Cron 任务级时区**：`okron job add ... --timezone <IANA>`（`timezone` 字段，IANA 名称最长 128 字符，仅适用于 cron 任务）按指定时区计算 Cron 字段与 `last_slot`，缺省保持系统本地时区；`job add` 与加载定义时校验非法/非 cron 时区。

@@ -7,14 +7,17 @@
 | 预设 | 协议 | 启动命令 | 验证状态 | 说明 |
 |---|---|---|---|---|
 | `opencode-acp` | ACP | `opencode acp` | ✅ 实机端到端已验证（OpenCode v2.5.1） | 权限请求、`--mcp-hub gate` 只读工具、`session/cancel`、`session/load` 均已通过本机真实进程测试 |
-| `hermes-acp` | ACP | `hermes acp` | ✅ 实机端到端已验证（Hermes v1.0.5，commit `e84079c`） | 通过 `tool_search` / `tool_call` 桥接 MCP Hub；会话复用、取消替换与跨进程 `session/load` 已通过。宿主自身仍有 5s editor MCP `connect_timeout`，okron 已通过即时 `initialize` 缓解握手超时 |
-| `qoder-acp` | ACP | `qodercli --acp` | ⚠️ 仅内置预设，尚未实机验证 | 欢迎提交兼容性反馈 |
-| `claude` | CLI | `claude -p "{{prompt}}"` | ⚠️ 仅内置预设，未纳入真实环境 E2E | CLI 模式不经过 `session/request_permission`；权限边界由 CLI 自身负责 |
-| `codex` | CLI | `codex exec "{{prompt}}"` | ⚠️ 仅内置预设，未纳入真实环境 E2E | 同上 |
-| `hermes` | CLI | `hermes chat -q "{{prompt}}"` | ⚠️ 仅内置预设，未纳入真实环境 E2E | 同上 |
+| `hermes-acp` | ACP | `hermes acp` | ✅ 实机端到端已验证（Hermes v1.0.4+1498.ge84079c，commit `e84079c`） | 通过 `tool_search` / `tool_call` 桥接 MCP Hub；会话复用、取消替换与跨进程 `session/load` 已通过。宿主自身仍有 5s editor MCP `connect_timeout`，okron 已通过即时 `initialize` 缓解握手超时 |
+| `qoder-acp` | ACP | `qodercli --acp` | ⚠️ 环境阻塞：本机未安装 `qodercli`，尚未实机验证 | 安装并登录后可按同一测试方式补充矩阵 |
+| `claude` | CLI | `claude -p "{{prompt}}"` | ✅ 实机 CLI 端到端已验证（Claude Code v2.1.352，本地 mock Anthropic API） | 通过 `okron agent add --preset claude` 注册（测试附加 `--bare --model mock-model`）并执行 `okron agent test --exec`；隔离 `HOME`/`CLAUDE_CONFIG_DIR` 与 `ANTHROPIC_BASE_URL`，验证 argv 提示词投递、stdout 采集与进程退出。CLI 模式不经过 `session/request_permission`，权限边界由 CLI 自身负责；测试不读取宿主登录态、不发起付费调用 |
+| `codex` | CLI | `codex exec "{{prompt}}"` | ✅ 实机 CLI 端到端已验证（Codex CLI v0.179.0，本地 mock Responses API） | 通过 `okron agent add --preset codex` 注册并执行 `okron agent test --exec`；使用临时 `CODEX_HOME` 配置 mock provider（`wire_api="responses"`）与本地 `base_url`，验证 argv 提示词投递与 stdout 采集；不读取宿主配置、不发起付费调用 |
+| `hermes` | CLI | `hermes chat -q "{{prompt}}"` | ⚠️ 仅内置预设，未纳入真实环境 E2E | 本轮仅验证 `hermes acp` 真实链路；CLI 模式权限边界由 CLI 自身负责 |
 | `echo` | CLI | `/bin/cat` | ✅ 自动化测试夹具 | 测试用 |
 
-> 实机 ACP 测试位于 `tests/real_acp_providers.rs`：本机存在 `opencode` / `hermes` 二进制时会真实运行，精简 CI 容器中自动跳过；当前 CI 矩阵覆盖 Linux 与 macOS 的基础测试。
+> 实机测试说明：
+> - ACP：`tests/real_acp_providers.rs` 在本机存在 `opencode` / `hermes` 二进制时会真实运行（模型端点使用本地 mock HTTP 服务），精简 CI 容器中自动跳过；当前 CI 矩阵覆盖 Linux 与 macOS 的基础测试。
+> - 实机 CLI：`tests/real_cli_providers.rs` 覆盖 `claude` 与 `codex`，默认跳过；执行 `OKRON_REAL_CLI_TESTS=1 cargo test --test real_cli_providers -- --nocapture` 时，若本机存在对应二进制则用隔离配置 + 本地 mock API 真实拉起 CLI 并验证 `okron agent test --exec`。测试不读取或修改宿主登录态，不产生外部付费调用。
+> - `qodercli` 当前未安装，待环境具备后再补充实机矩阵。
 
 ## 接入自定义 Provider
 
