@@ -29,7 +29,10 @@ fn help_version_and_completions_install_work() {
     let ver = run_cmd(&home, &["--version"], &[]);
     assert!(ver.status.success());
     let ver_out = String::from_utf8_lossy(&ver.stdout);
-    assert!(ver_out.contains("okron 1.0.0"), "got: {ver_out}");
+    assert!(
+        ver_out.contains(concat!("okron ", env!("CARGO_PKG_VERSION"))),
+        "got: {ver_out}"
+    );
 
     let help = run_cmd(&home, &["-h"], &[]);
     assert!(help.status.success());

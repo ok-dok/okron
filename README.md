@@ -25,10 +25,10 @@ cron + Agent 的常见形态是"到点就起一整轮会话"：system prompt、�
 
 ## 状态
 
-- **架构**：Rust 单二进制（`v1.0.0`，零 Python / Node 运行时依赖，内置 MCP Hub、ACP JSON-RPC 运行时与 SQLite Webhook 队列）。
+- **架构**：Rust 单二进制（`v1.0.1`，零 Python / Node 运行时依赖，内置 MCP Hub、ACP JSON-RPC 运行时与 SQLite Webhook 队列）。
 - **平台**：当前正式支持 **macOS 与 Linux（systemd）**；Windows 不在 v1.0 支持范围，后续版本另行评估。
 - **规格与验证**：规格见 `openspec/specs/`（`openspec validate --all --strict`）；自动化测试见 `tests/*.rs`（`cargo test`，含本机真实 OpenCode ACP 与 Hermes ACP 端到端验收）。
-- **开源仓库**：GitHub `https://github.com/ok-dok/okron`（Apache-2.0）；安全边界与漏洞报告见 [SECURITY.md](SECURITY.md)，Provider 兼容矩阵见 [docs/providers.md](docs/providers.md)，v1.0.0 发布说明见 [docs/release-v1.0.0.md](docs/release-v1.0.0.md)。
+- **开源仓库**：GitHub `https://github.com/ok-dok/okron`（Apache-2.0）；安全边界与漏洞报告见 [SECURITY.md](SECURITY.md)，Provider 兼容矩阵见 [docs/providers.md](docs/providers.md)，v1.0.1 发布说明见 [docs/release-v1.0.1.md](docs/release-v1.0.1.md)，v1.0.0 发布说明见 [docs/release-v1.0.0.md](docs/release-v1.0.0.md)。
 
 ## 快速开始
 
@@ -356,6 +356,7 @@ okron call inbox list_new --args '{"limit":10}'
 - 安全边界：`SECURITY.md`
 - 门控编写指南：`docs/gate-authoring.md`
 - 安装与目录结构：`docs/install.md`
+- v1.0.1 发布说明：`docs/release-v1.0.1.md`
 - v1.0.0 发布说明：`docs/release-v1.0.0.md`
 - 评审记录：`docs/reviews/`
 

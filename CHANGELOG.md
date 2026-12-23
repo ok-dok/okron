@@ -1,32 +1,6 @@
 # Changelog
 
-## 1.0.0 — 2026-12-17
-
-### 生产运维与可观测性
-
-- **配置与统一告警**：新增 `okron config show|set|unset`（`$OKRON_HOME/config.json`，0600，支持 `alert_command`、`runs_keep`，环境变量 `OKRON_ALERT_COMMAND` / `OKRON_RUNS_KEEP` 可覆盖）；断路器打开、任务失败、Webhook 失败与配置缺陷统一写 `kind=alert` 日志，并在配置 `alert_command` 时以 JSON 行调用本地钩子（10s 超时，失败不影响主流程）。
-- **指标与健康**：新增 `okron metrics`（Prometheus 文本，覆盖 gate 计数/断路器、job 状态、Webhook 队列与服务状态）；Webhook 服务新增回环 `GET /healthz` 与 `GET /metrics`；`doctor` 新增告警配置、runs 占用、服务单元与 Provider 可用性检查。
-- **调度运维**：任务新增 `max_retries` / `retry_backoff_s`（`--max-retries` / `--retry-backoff`）对 `error`/`timeout` 重试并在 run record 记录 `attempts`；`tick` 与 Webhook 分发后按 `runs_keep` 自动裁剪运行记录；`notify_command` 现在真正传入 `OKRON_JOB` / `OKRON_RUN_ID` / `OKRON_STATUS` / `OKRON_EXIT` 环境变量。
-- **门控模板**：新增 `okron gate init basic|git-changes|http-json [--name <gate>] [--force]` 内置模板库。
-
-### Webhook 生产化
-
-- **入队前事件过滤**：`job add` 支持 `--filter-event` / `--filter-action` / `--filter-branch` / `--filter-path` / `--filter-label` / `--filter-comment`（支持 glob）；未命中返回 `202 {"status":"filtered"}` 且不落库、不唤醒 Agent。
-- **死信与重放**：失败事件（`error`/`timeout`）进入 `dead` 终态，SQLite 自动迁移新增 `attempts` / `last_error` 列并保留 payload；新增 `okron webhook retry <event_id> [--job <name>]` 重新入队。
-
-### MCP Hub / Agent 生态与 v1 收口
-
-- **MCP 按上游超时**：`okron mcp add` 新增 `--connect-timeout` / `--call-timeout`，Hub 优先使用 server 级配置并回退全局环境变量；`okron mcp serve` 的 `initialize` 非阻塞与后台发现作为正式行为写入规格。
-- **Provider 兼容矩阵与安全边界文档**：新增 [docs/providers.md](docs/providers.md) 与 [SECURITY.md](SECURITY.md)，明确已实机验证的 OpenCode / Hermes ACP 与预设矩阵、同 UID 策略边界、Webhook 公网反代建议。
-- **v1 清理与发布**：移除已弃用的 `okron mcp export` 子命令与初始 `generated/` 目录创建；新增 GitHub Actions Linux/macOS CI 与 Release 构建工作流、发布说明 [docs/release-v1.0.0.md](docs/release-v1.0.0.md)，发布 `v1.0.0`（仅支持 macOS/Linux，Windows 留待后续）。
-
-### 后续加固（review 修复）
-
-- **异步告警队列**：告警钩子改为有界后台队列（上限 64，单次超时 10s，丢弃最旧积压），CLI 退出前有限时间 flush，不再在门控/任务锁内阻塞主流程；钩子注入 `OKRON_IN_ALERT_HOOK=1` 防递归。
-- **独立 Webhook 去重表**：新增 `webhook_dedupe` 表并回填历史事件；终态事件裁剪后旧 `(job, id)` 仍拒绝重放。
-- **Webhook 自动退避重试**：任务新增 `webhook_max_retries`（默认 2）与 `webhook_retry_backoff_s`（默认 30），失败事件按指数退避自动重排，耗尽进入 `dead`，仍可 `okron webhook retry` 手动重放；队列新增 `next_retry_at` 调度列。
-- **路径过滤扩展与文档**：递归提取 `commits[].added/modified/removed`、`files`、`changes`、`path/filename/new_path/old_path` 等字段；明确不含文件列表的平台事件应使用 gate 兜底。
-- **观测只读与 doctor 增强**：`okron metrics` 使用只读任务加载不产生告警写入；`okron doctor` 显示 Provider 版本以及 systemd/launchd 用户级/系统级服务单元状态。
+## 1.0.1 — 2026-12-24
 
 ### 审计汇总（后续迭代）
 
@@ -102,6 +76,34 @@
 
 - **审计日志导出**：新增 `okron audit export`，按 `--since/--until`（相对时长或本地/RFC3339）、`--kind`、`--job`、`--gate`、`--code` 过滤，按时间先后读取 `log.jsonl` 与轮转备份，支持 `--limit` 与 `--pretty` JSON 数组输出。
 - **Webhook 排除过滤**：过滤规则新增 `exclude_events` / `exclude_actions` / `exclude_branches` / `exclude_paths` / `exclude_labels` / `exclude_comment_contains` 六类排除字段及对应 CLI `--exclude-*` 参数；正向与排除规则可叠加，任一排除命中即返回 `202 filtered` 且不入队。
+
+## 1.0.0 — 2026-12-17
+
+### 生产运维与可观测性
+
+- **配置与统一告警**：新增 `okron config show|set|unset`（`$OKRON_HOME/config.json`，0600，支持 `alert_command`、`runs_keep`，环境变量 `OKRON_ALERT_COMMAND` / `OKRON_RUNS_KEEP` 可覆盖）；断路器打开、任务失败、Webhook 失败与配置缺陷统一写 `kind=alert` 日志，并在配置 `alert_command` 时以 JSON 行调用本地钩子（10s 超时，失败不影响主流程）。
+- **指标与健康**：新增 `okron metrics`（Prometheus 文本，覆盖 gate 计数/断路器、job 状态、Webhook 队列与服务状态）；Webhook 服务新增回环 `GET /healthz` 与 `GET /metrics`；`doctor` 新增告警配置、runs 占用、服务单元与 Provider 可用性检查。
+- **调度运维**：任务新增 `max_retries` / `retry_backoff_s`（`--max-retries` / `--retry-backoff`）对 `error`/`timeout` 重试并在 run record 记录 `attempts`；`tick` 与 Webhook 分发后按 `runs_keep` 自动裁剪运行记录；`notify_command` 现在真正传入 `OKRON_JOB` / `OKRON_RUN_ID` / `OKRON_STATUS` / `OKRON_EXIT` 环境变量。
+- **门控模板**：新增 `okron gate init basic|git-changes|http-json [--name <gate>] [--force]` 内置模板库。
+
+### Webhook 生产化
+
+- **入队前事件过滤**：`job add` 支持 `--filter-event` / `--filter-action` / `--filter-branch` / `--filter-path` / `--filter-label` / `--filter-comment`（支持 glob）；未命中返回 `202 {"status":"filtered"}` 且不落库、不唤醒 Agent。
+- **死信与重放**：失败事件（`error`/`timeout`）进入 `dead` 终态，SQLite 自动迁移新增 `attempts` / `last_error` 列并保留 payload；新增 `okron webhook retry <event_id> [--job <name>]` 重新入队。
+
+### MCP Hub / Agent 生态与 v1 收口
+
+- **MCP 按上游超时**：`okron mcp add` 新增 `--connect-timeout` / `--call-timeout`，Hub 优先使用 server 级配置并回退全局环境变量；`okron mcp serve` 的 `initialize` 非阻塞与后台发现作为正式行为写入规格。
+- **Provider 兼容矩阵与安全边界文档**：新增 [docs/providers.md](docs/providers.md) 与 [SECURITY.md](SECURITY.md)，明确已实机验证的 OpenCode / Hermes ACP 与预设矩阵、同 UID 策略边界、Webhook 公网反代建议。
+- **v1 清理与发布**：移除已弃用的 `okron mcp export` 子命令与初始 `generated/` 目录创建；新增 GitHub Actions Linux/macOS CI 与 Release 构建工作流、发布说明 [docs/release-v1.0.0.md](docs/release-v1.0.0.md)，发布 `v1.0.0`（仅支持 macOS/Linux，Windows 留待后续）。
+
+### 后续加固（review 修复）
+
+- **异步告警队列**：告警钩子改为有界后台队列（上限 64，单次超时 10s，丢弃最旧积压），CLI 退出前有限时间 flush，不再在门控/任务锁内阻塞主流程；钩子注入 `OKRON_IN_ALERT_HOOK=1` 防递归。
+- **独立 Webhook 去重表**：新增 `webhook_dedupe` 表并回填历史事件；终态事件裁剪后旧 `(job, id)` 仍拒绝重放。
+- **Webhook 自动退避重试**：任务新增 `webhook_max_retries`（默认 2）与 `webhook_retry_backoff_s`（默认 30），失败事件按指数退避自动重排，耗尽进入 `dead`，仍可 `okron webhook retry` 手动重放；队列新增 `next_retry_at` 调度列。
+- **路径过滤扩展与文档**：递归提取 `commits[].added/modified/removed`、`files`、`changes`、`path/filename/new_path/old_path` 等字段；明确不含文件列表的平台事件应使用 gate 兜底。
+- **观测只读与 doctor 增强**：`okron metrics` 使用只读任务加载不产生告警写入；`okron doctor` 显示 Provider 版本以及 systemd/launchd 用户级/系统级服务单元状态。
 
 ### 稳定打磨（v1.0.x）
 

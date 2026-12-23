@@ -1,12 +1,12 @@
 # 安装与服务管理
 
-`v1.0.0` 起，`okron` 为**零外部运行时依赖的 Rust 原生单二进制**——内置 ACP 运行时、MCP Hub（`stdio` + Streamable `http`）与 SQLite Webhook 队列，无需安装 Python、`pipx` 或 `mcp` SDK。
+`v1.0.1`（自 `v1.0.0` 起），`okron` 为**零外部运行时依赖的 Rust 原生单二进制**——内置 ACP 运行时、MCP Hub（`stdio` + Streamable `http`）与 SQLite Webhook 队列，无需安装 Python、`pipx` 或 `mcp` SDK。
 
 > 从 `0.x` Python 版或更早的 `okcron` / `okdokit` 升级：状态目录 `~/.okron`（以及回退目录 `~/.okcron`、`~/.okdokit`）下的 `agents/`、`mcp/`、`jobs/`、`gates/`、`secrets/`、`state/`、`runs/`、`webhook.sqlite3` 与 `OKRON_*` / `OKCRON_*` / `OKDO_*` 环境变量 **100% 原地兼容**，无需迁移任何 JSON 或数据库。若此前通过 `uv tool` 或 `pipx` 安装过旧版，先执行 `uv tool uninstall okron`（或 `pipx uninstall okron`），再安装 Rust 二进制即可。
 
 ## 源码编译与全局安装（推荐）
 
-v1.0.0 支持 **macOS 与 Linux（systemd）**，需要 Rust 工具链（`rustc >= 1.88`；尚未支持 Windows）：
+v1.0.1 支持 **macOS 与 Linux（systemd）**，需要 Rust 工具链（`rustc >= 1.88`；尚未支持 Windows）：
 
 ```bash
 git clone https://github.com/ok-dok/okron.git
