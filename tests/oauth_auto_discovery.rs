@@ -438,4 +438,9 @@ fn oauth_auto_discovery_failure_is_reported_without_cache() {
         "unexpected error: {err}"
     );
     assert!(!home.join("secrets/remote.oauth.json").exists());
+    let log = fs::read_to_string(home.join("log.jsonl")).unwrap_or_default();
+    assert!(
+        log.contains("\"kind\":\"oauth\",\"action\":\"discovery_failed\""),
+        "discovery failure audit missing: {log}"
+    );
 }

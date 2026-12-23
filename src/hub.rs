@@ -256,6 +256,16 @@ fn run_command_input(command: &str, input: &str, timeout: Duration) -> Result<St
 }
 
 pub(crate) fn handle_sampling_request(method: &str, params: &Value) -> Result<Value, String> {
+    let result = handle_sampling_request_inner(method, params);
+    core::append_log(json!({
+        "kind": "hub",
+        "action": "sampling",
+        "ok": result.is_ok(),
+    }));
+    result
+}
+
+fn handle_sampling_request_inner(method: &str, params: &Value) -> Result<Value, String> {
     if method != "sampling/createMessage" {
         return Err(format!("unsupported client request method {method:?}"));
     }

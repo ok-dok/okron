@@ -170,6 +170,47 @@ pub fn render_prometheus() -> String {
         if webhook::is_service_running() { 1 } else { 0 }
     ));
 
+    out.push_str("# HELP okron_gate_sandbox_active Whether gate script sandboxing is active.\n");
+    out.push_str("# TYPE okron_gate_sandbox_active gauge\n");
+    out.push_str("# HELP okron_gate_sandbox_available Whether a configured gate sandbox backend is available.\n");
+    out.push_str("# TYPE okron_gate_sandbox_available gauge\n");
+    out.push_str("# HELP okron_gate_sandbox_configured Whether gate_sandbox is configured to a non-off mode.\n");
+    out.push_str("# TYPE okron_gate_sandbox_configured gauge\n");
+    let sbx = crate::sandbox::status_json();
+    let sbx_setting = sbx.get("setting").and_then(Value::as_str).unwrap_or("off");
+    let sbx_ok = sbx.get("ok").and_then(Value::as_bool) == Some(true);
+    let sbx_active = sbx.get("active").and_then(Value::as_bool).unwrap_or(false);
+    let sbx_available = sbx
+        .get("available")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    out.push_str(&format!(
+        "okron_gate_sandbox_active {}\n",
+        if sbx_active { 1 } else { 0 }
+    ));
+    out.push_str(&format!(
+        "okron_gate_sandbox_available {}\n",
+        if sbx_available { 1 } else { 0 }
+    ));
+    out.push_str(&format!(
+        "okron_gate_sandbox_configured {}\n",
+        if !sbx_ok || sbx_setting != "off" {
+            1
+        } else {
+            0
+        }
+    ));
+    out.push_str("# HELP okron_broker_configured Whether broker_socket is configured.\n");
+    out.push_str("# TYPE okron_broker_configured gauge\n");
+    out.push_str(&format!(
+        "okron_broker_configured {}\n",
+        if core::broker_socket().is_some() {
+            1
+        } else {
+            0
+        }
+    ));
+
     for (metric, help, kind, action) in [
         (
             "okron_alert_hook_dropped_total",
@@ -207,8 +248,73 @@ pub fn render_prometheus() -> String {
             "alert",
             "webhook_failed",
         ),
+        (
+            "okron_webhook_rate_limited_total",
+            "Webhook requests rejected by per-job rate limiting.",
+            "webhook",
+            "rate_limited",
+        ),
+        (
+            "okron_webhook_files_fetched_total",
+            "Successful changed-files API fallback fetches.",
+            "webhook",
+            "files_fetched",
+        ),
+        (
+            "okron_webhook_file_fetch_failures_total",
+            "Failed changed-files API fallback fetches.",
+            "webhook",
+            "files_fetch_failed",
+        ),
+        (
+            "okron_oauth_discoveries_total",
+            "Successful automatic OAuth metadata discoveries.",
+            "oauth",
+            "discovered",
+        ),
+        (
+            "okron_oauth_discovery_failures_total",
+            "Failed automatic OAuth metadata discoveries.",
+            "oauth",
+            "discovery_failed",
+        ),
     ] {
         let value = log_counter(&core::home(), kind, action);
+        out.push_str(&format!(
+            "# HELP {metric} {help}\n# TYPE {metric} counter\n{metric} {value}\n"
+        ));
+    }
+    for (metric, help, kind, action, want_ok) in [
+        (
+            "okron_broker_http_mcp_requests_total",
+            "Successful broker HTTP MCP proxy requests.",
+            "broker",
+            "http_mcp",
+            true,
+        ),
+        (
+            "okron_broker_http_mcp_failures_total",
+            "Failed broker HTTP MCP proxy requests.",
+            "broker",
+            "http_mcp",
+            false,
+        ),
+        (
+            "okron_mcp_sampling_requests_total",
+            "Successful MCP sampling/createMessage local responses.",
+            "hub",
+            "sampling",
+            true,
+        ),
+        (
+            "okron_mcp_sampling_failures_total",
+            "Failed MCP sampling/createMessage local responses.",
+            "hub",
+            "sampling",
+            false,
+        ),
+    ] {
+        let value = log_bool_counter(&core::home(), kind, action, want_ok);
         out.push_str(&format!(
             "# HELP {metric} {help}\n# TYPE {metric} counter\n{metric} {value}\n"
         ));
@@ -218,6 +324,29 @@ pub fn render_prometheus() -> String {
 }
 
 fn log_counter(home: &std::path::Path, kind: &str, action: &str) -> u64 {
+    log_matching_count(home, |row| {
+        if kind == "alert" {
+            row.get("kind").and_then(Value::as_str) == Some("alert")
+                && row.get("code").and_then(Value::as_str) == Some(action)
+        } else {
+            row.get("kind").and_then(Value::as_str) == Some(kind)
+                && row.get("action").and_then(Value::as_str) == Some(action)
+        }
+    })
+}
+
+fn log_bool_counter(home: &std::path::Path, kind: &str, action: &str, want_ok: bool) -> u64 {
+    log_matching_count(home, |row| {
+        row.get("kind").and_then(Value::as_str) == Some(kind)
+            && row.get("action").and_then(Value::as_str) == Some(action)
+            && row.get("ok").and_then(Value::as_bool) == Some(want_ok)
+    })
+}
+
+fn log_matching_count<F>(home: &std::path::Path, mut pred: F) -> u64
+where
+    F: FnMut(&serde_json::Map<String, Value>) -> bool,
+{
     let backups = core::env_int("OKRON_LOG_BACKUPS", 3).max(0);
     let mut files: Vec<PathBuf> = Vec::new();
     for i in 1..=backups {
@@ -239,14 +368,7 @@ fn log_counter(home: &std::path::Path, kind: &str, action: &str) -> u64 {
             let Ok(Value::Object(row)) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            let matches = if kind == "alert" {
-                row.get("kind").and_then(Value::as_str) == Some("alert")
-                    && row.get("code").and_then(Value::as_str) == Some(action)
-            } else {
-                row.get("kind").and_then(Value::as_str) == Some(kind)
-                    && row.get("action").and_then(Value::as_str) == Some(action)
-            };
-            if matches {
+            if pred(&row) {
                 count += 1;
             }
         }

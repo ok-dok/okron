@@ -1463,6 +1463,52 @@ fn oauth_cache_summary(home: &Path) -> String {
     parts.join(", ")
 }
 
+fn broker_doctor_summary() -> String {
+    match core::broker_socket() {
+        None => "not configured (HTTP MCP credentials read directly)".to_string(),
+        Some(path) => match crate::broker::ping(&path) {
+            Ok(info) => format!(
+                "ok (unix://{} version {})",
+                path.display(),
+                info.get("version").and_then(Value::as_str).unwrap_or("?")
+            ),
+            Err(err) => format!(
+                "⚠ configured but unreachable: {}",
+                core::truncate_head_chars(&err, 180)
+            ),
+        },
+    }
+}
+
+fn sandbox_doctor_summary() -> String {
+    let info = crate::sandbox::status_json();
+    let setting = info.get("setting").and_then(Value::as_str).unwrap_or("?");
+    if info.get("ok").and_then(Value::as_bool) != Some(true) {
+        return format!(
+            "⚠ {}",
+            info.get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("invalid configuration")
+        );
+    }
+    if setting == "off" {
+        return "off (gate scripts not sandboxed)".to_string();
+    }
+    if info.get("active").and_then(Value::as_bool) == Some(true) {
+        format!(
+            "{setting} via {}",
+            info.get("backend").and_then(Value::as_str).unwrap_or("?")
+        )
+    } else {
+        format!(
+            "⚠ {setting} unavailable: {}",
+            info.get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("no sandbox backend")
+        )
+    }
+}
+
 fn cmd_doctor(probe_mcp: bool) -> i32 {
     let _ = core::ensure_dirs();
     let home = core::home();
@@ -1479,7 +1525,16 @@ fn cmd_doctor(probe_mcp: bool) -> i32 {
     println!("gates   : {}", gate_paths.join(", "));
     println!("agents  : {}", agents::load_all().len());
     println!("mcp     : {}", mcp::load_all(false).len());
-    println!("jobs    : {}", jobs::load_all(false).len());
+    let all_jobs = jobs::load_all(false);
+    let tz_jobs = all_jobs
+        .iter()
+        .filter(|j| {
+            j.get("timezone")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+        .count();
+    println!("jobs    : {} (timezone={})", all_jobs.len(), tz_jobs);
 
     let probe = home.join(".doctor-write");
     match fs::write(&probe, "ok").and_then(|_| fs::remove_file(&probe)) {
@@ -1547,6 +1602,8 @@ fn cmd_doctor(probe_mcp: bool) -> i32 {
 
     println!("webhook : {}", webhook::doctor_summary());
     println!("oauth   : {}", oauth_cache_summary(&home));
+    println!("broker  : {}", broker_doctor_summary());
+    println!("sandbox : {}", sandbox_doctor_summary());
     if probe_mcp {
         for spec in mcp::load_all(false) {
             let Some(name) = spec.get("name").and_then(Value::as_str) else {

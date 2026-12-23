@@ -83,8 +83,8 @@ okron config show                                    # 查看 $OKRON_HOME/config
 okron config set runs_keep 200                       # 每个任务自动保留最近 200 条 run record（0=关闭）
 okron config set runs_max_age_days 30                # 同时删除超过 30 天的旧 run record（0=关闭）
 okron config set alert_command 'cat >> ~/okron-alerts.jsonl'  # 统一告警钩子（JSON 行写入 stdin）
-okron metrics                                        # Prometheus 文本指标（gates/jobs/webhook/OAuth/MCP/告警队列）
-okron doctor                                         # 体检：告警/OAuth 缓存、runs、服务单元、Webhook 积压与 Provider 可用性
+okron metrics                                        # Prometheus 指标（gates/jobs/webhook/OAuth/MCP/限流/Broker/Sampling/告警队列）
+okron doctor                                         # 体检：Broker/门控沙箱/带时区任务、告警/OAuth、runs、服务单元、Webhook 与 Provider
 okron doctor --probe                                 # 额外探测每个 MCP 上游（3s 超时）并输出工具/资源/prompt 数量
 okron audit export --since 24h --kind alert          # 导出过滤后的审计日志（JSON Lines，含轮转文件）
 okron audit export --code circuit_open --limit 50 --pretty

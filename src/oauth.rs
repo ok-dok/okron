@@ -360,9 +360,15 @@ fn auto_discover(server: &str, server_url: &str) -> Result<DiscoveredEndpoints, 
             Err(err) => errors.push(err),
         }
     }
+    let joined = errors.join("; ");
+    core::append_log(json!({
+        "kind": "oauth",
+        "action": "discovery_failed",
+        "server": server,
+        "error": core::truncate_head_chars(&joined, 200),
+    }));
     Err(format!(
-        "OAuth metadata auto-discovery failed for server {server:?}: {}",
-        errors.join("; ")
+        "OAuth metadata auto-discovery failed for server {server:?}: {joined}"
     ))
 }
 

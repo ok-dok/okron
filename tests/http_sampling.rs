@@ -516,6 +516,13 @@ fn http_mcp_sampling_roundtrip_over_sse_and_error_reply() {
             .contains("no sampling command"));
     }
 
+    let log = fs::read_to_string(home.join("log.jsonl")).unwrap_or_default();
+    assert!(
+        log.contains("\"kind\":\"hub\",\"action\":\"sampling\",\"ok\":true")
+            && log.contains("\"kind\":\"hub\",\"action\":\"sampling\",\"ok\":false"),
+        "sampling metrics log missing: {log}"
+    );
+
     drop(stdin);
     let status = wait_child_timeout(&mut child, Duration::from_secs(8));
     assert!(status.success());

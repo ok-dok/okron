@@ -38,6 +38,12 @@
 - **批量死信重放**：`okron webhook retry --all-dead [--job <name>] [--limit N]` 按 seq 顺序批量将 `dead` 事件重新入队（默认上限 100，1..10000），单事件 `okron webhook retry <id>` 保持兼容。
 - **重试抖动**：任务新增 `webhook_retry_jitter_s`（0..3600，默认 0）及 `--webhook-retry-jitter`；失败重试延迟为 `backoff * 2^(attempt-1) + random(0..jitter)`，避免多任务同时重试造成惊群。事件记录新增 `next_retry_at` 便于排查。
 
+### 新能力可观测性（P2 运维）
+
+- **Doctor 扩展**：`okron doctor` 新增 `broker` 行（未配置/可达版本/不可达告警，5s 探测）、`sandbox` 行（off/生效后端/后端不可用或配置非法告警），`jobs` 行追加 `timezone=N` 展示使用 IANA 时区的任务数。
+- **Metrics 扩展**：`okron metrics` 新增 gauge `okron_gate_sandbox_active|available|configured` 与 `okron_broker_configured`；新增日志计数器 `okron_webhook_rate_limited_total`、`okron_webhook_files_fetched_total`、`okron_webhook_file_fetch_failures_total`、`okron_oauth_discoveries_total`、`okron_oauth_discovery_failures_total`，以及按 `ok=true/false` 拆分的 `okron_broker_http_mcp_requests_total|failures_total` 与 `okron_mcp_sampling_requests_total|failures_total`。
+- **审计与测试**：采样应答新增 `hub.sampling`（`ok=true/false`）审计，OAuth 自动发现失败新增 `oauth.discovery_failed` 审计；新增 `observability_new_features` 测试覆盖 doctor Broker 可达/不可达、sandbox、timezone 计数与 metrics 全部新计数/ gauge，并扩展 sampling/oauth 测试验证审计落盘。
+
 ### 实机 CLI Provider 矩阵（Claude / Codex，P2 生态）
 
 - **可门控实机 CLI E2E**：新增 `tests/real_cli_providers.rs`，设置 `OKRON_REAL_CLI_TESTS=1` 且本机存在 `claude`/`codex` 时，通过 `okron agent add --preset ...` 与 `okron agent test --exec` 真实拉起 Claude Code 与 Codex CLI：本地 mock Anthropic/OpenAI Responses SSE 服务、隔离临时 `HOME`/`CLAUDE_CONFIG_DIR`/`CODEX_HOME`、dummy API key，不读取宿主登录态、不发起付费调用；验证 argv 提示词投递、stdout 采集、退出码与请求体。未设置环境变量或缺少二进制时自动跳过。
