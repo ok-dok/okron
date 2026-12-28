@@ -119,7 +119,12 @@ pub fn load_all(only_enabled: bool) -> Vec<Map<String, Value>> {
             core::note_problem("job", &key, &problem);
             continue;
         }
+        if data.get("name").and_then(Value::as_str) != Some(stem.as_str()) {
+            core::note_problem("job", &stem, "job file name must match job.name");
+            continue;
+        }
         core::clear_problem("job", &key);
+        core::clear_problem("job", &stem);
         out.push(data);
     }
     out
@@ -815,8 +820,18 @@ fn notify(job: &Map<String, Value>, record: &Map<String, Value>) {
     }
 }
 
+struct GrantFileGuard(Option<PathBuf>);
+impl Drop for GrantFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
 fn evaluate_job_gate(
     job_name: &str,
+    allow_write: bool,
     gate_name: &str,
     run_id: &str,
     event_json: Option<&str>,
@@ -828,6 +843,25 @@ fn evaluate_job_gate(
     for k in ["OKRON_RUN_ID", "OKCRON_RUN_ID", "OKDO_RUN_ID"] {
         env_extra.insert(k.to_string(), run_id.to_string());
     }
+    env_extra.insert("OKRON_IN_GATE".to_string(), "1".to_string());
+
+    let mut _grant_guard = GrantFileGuard(None);
+    if allow_write {
+        let mut rnd = [0u8; 32];
+        getrandom::getrandom(&mut rnd).map_err(|e| format!("RNG error: {e}"))?;
+        let grant_id = hex::encode(rnd);
+        let grant_path = crate::broker::grant_path(&grant_id);
+        let payload = json!({
+            "job": job_name,
+            "run_id": run_id,
+            "expires_at": core::now_epoch_f64() + 3600.0,
+        });
+        core::write_json(&grant_path, &payload)
+            .map_err(|e| format!("failed to create write grant: {e}"))?;
+        env_extra.insert("OKRON_WRITE_GRANT".to_string(), grant_id);
+        _grant_guard = GrantFileGuard(Some(grant_path));
+    }
+
     let Some(ev_json) = event_json else {
         return gate::evaluate_gate(gate_name, Some(&env_extra));
     };
@@ -868,6 +902,7 @@ fn save_run_state(
     job: &mut Map<String, Value>,
     record: &Map<String, Value>,
     now: &DateTime<Local>,
+    scheduled: bool,
 ) {
     let job_name = job
         .get("name")
@@ -875,6 +910,13 @@ fn save_run_state(
         .unwrap_or("")
         .to_string();
     let ts = now.timestamp() as f64 + (now.timestamp_subsec_millis() as f64 / 1000.0);
+    let kind = job
+        .get("schedule")
+        .and_then(Value::as_object)
+        .and_then(|s| s.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let update_slot = scheduled || kind != "cron";
     let slot =
         core::schedule_slot(job, now).unwrap_or_else(|_| now.format("%Y-%m-%dT%H:%M").to_string());
     let status = record
@@ -883,7 +925,9 @@ fn save_run_state(
         .unwrap_or_else(|| json!("error"));
 
     job.insert("last_run_at".to_string(), json!(ts));
-    job.insert("last_slot".to_string(), json!(slot));
+    if update_slot {
+        job.insert("last_slot".to_string(), json!(slot));
+    }
     job.insert("last_status".to_string(), status.clone());
 
     let path = job_path(&job_name);
@@ -891,7 +935,9 @@ fn save_run_state(
     if let Ok(mut current) = core::load_definition(&path) {
         if current.get("created_at") == job.get("created_at") {
             current.insert("last_run_at".to_string(), json!(ts));
-            current.insert("last_slot".to_string(), json!(slot));
+            if update_slot {
+                current.insert("last_slot".to_string(), json!(slot));
+            }
             current.insert("last_status".to_string(), status);
             let _ = core::write_json(&path, &current);
         }
@@ -902,8 +948,9 @@ fn finish_run(
     job: &mut Map<String, Value>,
     mut record: Map<String, Value>,
     now: &DateTime<Local>,
+    scheduled: bool,
 ) -> Map<String, Value> {
-    save_run_state(job, &record, now);
+    save_run_state(job, &record, now, scheduled);
     let run_id = record
         .get("run_id")
         .and_then(Value::as_str)
@@ -969,7 +1016,7 @@ pub fn record_failure(
     .as_object()
     .cloned()
     .unwrap();
-    save_run_state(job, &record, now);
+    save_run_state(job, &record, now, true);
     let _ = core::write_json(
         &core::home()
             .join("runs")
@@ -996,6 +1043,17 @@ pub fn run_job(
     now_opt: Option<DateTime<Local>>,
     events: Option<&[Value]>,
     runner: Option<CustomRunner<'_>>,
+) -> Result<Map<String, Value>, String> {
+    run_job_with_mode(job_in, force, now_opt, events, runner, false)
+}
+
+fn run_job_with_mode(
+    job_in: &Map<String, Value>,
+    force: bool,
+    now_opt: Option<DateTime<Local>>,
+    events: Option<&[Value]>,
+    runner: Option<CustomRunner<'_>>,
+    scheduled: bool,
 ) -> Result<Map<String, Value>, String> {
     let _ = core::ensure_dirs();
     let mut job = job_in.clone();
@@ -1048,7 +1106,24 @@ pub fn run_job(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        match evaluate_job_gate(&job_name, gate_name, &run_id, event_json.as_deref()) {
+        let allow_write = job
+            .get("allow_write")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let prev_skips = if force {
+            gate::load_gate_state(gate_name)
+                .get("consecutive_skips")
+                .and_then(Value::as_i64)
+        } else {
+            None
+        };
+        match evaluate_job_gate(
+            &job_name,
+            allow_write,
+            gate_name,
+            &run_id,
+            event_json.as_deref(),
+        ) {
             Ok(mut v) => {
                 let summary = json!({
                     "gate": v.get("gate"),
@@ -1066,7 +1141,13 @@ pub fn run_job(
                             "ms".to_string(),
                             json!(started.elapsed().as_millis() as u64),
                         );
-                        return Ok(finish_run(&mut job, record, &now));
+                        return Ok(finish_run(&mut job, record, &now, scheduled));
+                    }
+                    if let Some(orig) = prev_skips {
+                        let _guard = core::file_lock(&format!("gate-{gate_name}"));
+                        let mut st = gate::load_gate_state(gate_name);
+                        st.insert("consecutive_skips".to_string(), json!(orig));
+                        gate::save_gate_state(gate_name, &st);
                     }
                     v.insert("reason".to_string(), json!("forced by operator"));
                 }
@@ -1086,7 +1167,7 @@ pub fn run_job(
                     "stderr_tail".to_string(),
                     json!(core::truncate_head_chars(&err, 4000)),
                 );
-                return Ok(finish_run(&mut job, record, &now));
+                return Ok(finish_run(&mut job, record, &now, scheduled));
             }
         }
     }
@@ -1098,7 +1179,7 @@ pub fn run_job(
     else {
         record.insert("status".to_string(), json!("error"));
         record.insert("stderr_tail".to_string(), json!("job has no agent"));
-        return Ok(finish_run(&mut job, record, &now));
+        return Ok(finish_run(&mut job, record, &now, scheduled));
     };
 
     let agent = match agents::load(agent_name) {
@@ -1111,7 +1192,7 @@ pub fn run_job(
                 json!(started.elapsed().as_millis() as u64),
             );
             record.insert("stderr_tail".to_string(), json!(err));
-            return Ok(finish_run(&mut job, record, &now));
+            return Ok(finish_run(&mut job, record, &now, scheduled));
         }
     };
 
@@ -1245,7 +1326,7 @@ pub fn run_job(
         );
     }
 
-    Ok(finish_run(&mut job, record, &now))
+    Ok(finish_run(&mut job, record, &now, scheduled))
 }
 
 pub fn run_job_locked(
@@ -1255,6 +1336,17 @@ pub fn run_job_locked(
     events: Option<&[Value]>,
     runner: Option<CustomRunner<'_>>,
 ) -> Result<Option<Map<String, Value>>, String> {
+    run_job_locked_with_mode(job, force, now_opt, events, runner, false)
+}
+
+fn run_job_locked_with_mode(
+    job: &Map<String, Value>,
+    force: bool,
+    now_opt: Option<DateTime<Local>>,
+    events: Option<&[Value]>,
+    runner: Option<CustomRunner<'_>>,
+    scheduled: bool,
+) -> Result<Option<Map<String, Value>>, String> {
     let job_name = job.get("name").and_then(Value::as_str).unwrap_or("unknown");
     validate_job_name(job_name)?;
     let stale_s = lock_stale_seconds(job);
@@ -1262,7 +1354,7 @@ pub fn run_job_locked(
         core::append_log(json!({"kind": "job", "action": "locked", "job": job_name}));
         return Ok(None);
     };
-    let res = run_job(job, force, now_opt, events, runner);
+    let res = run_job_with_mode(job, force, now_opt, events, runner, scheduled);
     core::release_lock(Some(&lock_path));
     res.map(Some)
 }
@@ -1303,9 +1395,14 @@ pub fn tick(
             core::note_problem("job", &key, &problem);
             continue;
         }
+        if job.get("name").and_then(Value::as_str) != Some(stem.as_str()) {
+            core::note_problem("job", &stem, "job file name must match job.name");
+            continue;
+        }
         match core::job_is_due(&job, &now) {
             Ok(is_due) => {
                 core::clear_problem("job", &key);
+                core::clear_problem("job", &stem);
                 if is_due {
                     due.push(job);
                 }
@@ -1346,7 +1443,7 @@ pub fn tick(
             let Some((idx, mut job)) = next_item else {
                 break;
             };
-            let rec = match run_job_locked(&job, false, Some(now), None, None) {
+            let rec = match run_job_locked_with_mode(&job, false, Some(now), None, None, true) {
                 Ok(r) => r,
                 Err(err) => Some(record_failure(&mut job, &err, &now)),
             };

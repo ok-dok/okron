@@ -8,44 +8,199 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 const WRITE_TOKENS: &[&str] = &[
-    "write", "create", "update", "delete", "remove", "set", "add", "put", "patch", "post",
-    "import", "upload", "send", "publish", "exec", "execute", "run", "apply", "approve", "reject",
-    "cancel", "close", "drop", "move", "rename", "grant", "revoke", "enable", "disable", "reset",
-    "submit", "commit", "push", "merge", "deploy", "start", "stop", "restart", "kill", "assign",
-    "archive", "restore", "sync", "save", "insert", "upsert", "modify", "edit", "replace", "clear",
-    "purge", "trigger", "invoke", "mark",
+    "write",
+    "create",
+    "update",
+    "delete",
+    "remove",
+    "set",
+    "add",
+    "put",
+    "patch",
+    "post",
+    "import",
+    "upload",
+    "send",
+    "publish",
+    "exec",
+    "execute",
+    "run",
+    "eval",
+    "shell",
+    "bash",
+    "sh",
+    "cmd",
+    "sql",
+    "apply",
+    "approve",
+    "reject",
+    "cancel",
+    "close",
+    "reopen",
+    "drop",
+    "truncate",
+    "move",
+    "rename",
+    "copy",
+    "fork",
+    "clone",
+    "grant",
+    "revoke",
+    "enable",
+    "disable",
+    "reset",
+    "submit",
+    "commit",
+    "push",
+    "merge",
+    "rebase",
+    "revert",
+    "deploy",
+    "rollback",
+    "start",
+    "stop",
+    "restart",
+    "kill",
+    "terminate",
+    "reboot",
+    "assign",
+    "unassign",
+    "lock",
+    "unlock",
+    "ban",
+    "unban",
+    "archive",
+    "unarchive",
+    "restore",
+    "sync",
+    "save",
+    "insert",
+    "upsert",
+    "modify",
+    "edit",
+    "replace",
+    "clear",
+    "purge",
+    "flush",
+    "wipe",
+    "destroy",
+    "trigger",
+    "invoke",
+    "dispatch",
+    "mark",
+    "append",
+    "attach",
+    "detach",
+    "unlink",
+    "install",
+    "uninstall",
+    "upgrade",
 ];
 
-const WRITE_SUFFIX_TOKENS: &[&str] = &["write", "update", "delete", "create", "remove", "upsert"];
+const READ_TOKENS: &[&str] = &[
+    "get",
+    "list",
+    "read",
+    "search",
+    "find",
+    "query",
+    "fetch",
+    "view",
+    "show",
+    "describe",
+    "inspect",
+    "count",
+    "check",
+    "status",
+    "ping",
+    "health",
+    "lookup",
+    "grep",
+    "stat",
+    "exists",
+    "diff",
+    "log",
+    "logs",
+    "history",
+    "version",
+    "help",
+    "info",
+    "whoami",
+    "me",
+    "echo",
+    "cat",
+    "head",
+    "tail",
+    "ls",
+    "tree",
+    "parse",
+    "validate",
+    "verify",
+    "explain",
+    "analyze",
+    "summary",
+    "summarize",
+    "metrics",
+    "audit",
+    "browse",
+    "watch",
+    "poll",
+];
 
 pub fn name_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9_.-]{0,63}$").unwrap())
 }
 
+fn tokenize_tool_name(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if !ch.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if !cur.is_empty() && ch.is_ascii_uppercase() {
+            let prev = chars[i - 1];
+            let next_is_lower = chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
+            if prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase() && next_is_lower)
+            {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        }
+        cur.push(ch.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
 pub fn tool_is_read_only(name: &str, annotations: Option<&Value>) -> bool {
     if let Some(Value::Object(ann)) = annotations {
-        if let Some(hint) = ann.get("readOnlyHint").and_then(Value::as_bool) {
-            return hint;
-        }
         if ann.get("destructiveHint").and_then(Value::as_bool) == Some(true) {
             return false;
         }
+        if let Some(hint) = ann.get("readOnlyHint").and_then(Value::as_bool) {
+            return hint;
+        }
     }
-    let base = name
-        .rsplit_once("__")
-        .map(|(_, r)| r)
-        .unwrap_or(name)
-        .to_lowercase();
-    static SPLIT_RE: OnceLock<Regex> = OnceLock::new();
-    let re = SPLIT_RE.get_or_init(|| Regex::new(r"[^a-z0-9]+").unwrap());
-    let tokens: Vec<&str> = re.split(&base).filter(|t| !t.is_empty()).collect();
+    let tokens = tokenize_tool_name(name);
     if tokens.is_empty() {
-        return true;
+        return false;
     }
-    let first = tokens[0];
-    let last = *tokens.last().unwrap();
-    !(WRITE_TOKENS.contains(&first) || WRITE_SUFFIX_TOKENS.contains(&last))
+    if tokens.iter().any(|t| WRITE_TOKENS.contains(&t.as_str())) {
+        return false;
+    }
+    let first = tokens[0].as_str();
+    let last = tokens[tokens.len() - 1].as_str();
+    READ_TOKENS.contains(&first) || READ_TOKENS.contains(&last)
 }
 
 pub fn server_path(name: &str) -> PathBuf {

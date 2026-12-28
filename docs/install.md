@@ -57,7 +57,7 @@ okron completions zsh
 
 ## 系统服务自启与生命周期管理（`okron service`）
 
-`okron` 内置跨平台服务管理命令，在 **Linux** 上原生生成并调用 `systemd`（`okron-tick.service` + `okron-tick.timer` + `okron-webhook.service`），在 **macOS** 上原生生成并调用 `launchd`（`com.okron.tick.plist` + `com.okron.webhook.plist`）：
+`okron` 内置跨平台服务管理命令，在 **Linux** 上原生生成并调用 `systemd`（`okron-tick.service` + `okron-tick.timer` + `okron-webhook.service`，转义 `%`/`$`/`"`/`\`），在 **macOS** 上原生生成并调用 `launchd`（`com.okron.tick.plist` 使用 `StartCalendarInterval` `Second=0` 整分对齐 + `com.okron.webhook.plist`）：
 
 ```bash
 # 1. 生成服务单元、注册开机/登录自启并立即启动
@@ -175,7 +175,7 @@ hook.example.com {
 - `alert_command`：统一告警钩子命令（环境变量 `OKRON_ALERT_COMMAND` 可覆盖），接收 `log.jsonl` 中 `kind=alert` 的 JSON 行与 `OKRON_ALERT_CODE`，由有界后台队列异步执行。
 - `sampling_command`：MCP Hub 应答上游 `sampling/createMessage` 请求的本地命令（环境变量 `OKRON_HUB_SAMPLING_COMMAND` 可覆盖），JSON 从 stdin 输入并从 stdout 返回结果；支持 stdio 上游以及 HTTP 上游在 POST SSE 响应流内发起的采样请求（启用凭据 Broker 时由 Broker 处理 SSE 采样并代发应答）。
 - `broker_socket`：本地凭据 Broker 的 Unix socket 路径（环境变量 `OKRON_BROKER_SOCKET` 可覆盖；默认 socket 路径 `$OKRON_HOME/run/broker.sock`）。设置后 Hub 将 HTTP MCP 请求经 Broker 转发，由 Broker 注入 secrets/OAuth 并刷新令牌；未设置时回退为 Hub 直接读取凭据。
-- `gate_sandbox`：门控执行沙箱模式：`off`（默认）| `auto` | `sandbox-exec` | `bwrap`（环境变量 `OKRON_GATE_SANDBOX` 可覆盖）。启用后门控不能读取 `secrets/` 也不能写任务/门控/MCP 定义与配置，只能写 `state/`、`locks/`、`run/`、`log.jsonl` 与临时目录；后端不可用时 fail-closed。
+- `gate_sandbox`：门控执行沙箱模式：`off`（默认）| `auto` | `sandbox-exec` | `bwrap`（环境变量 `OKRON_GATE_SANDBOX` 可覆盖）。启用后拒绝软链组件，无法读写 `secrets/` 与引擎内部 `internal/`，无法改写定义、配置、`locks/`、`run/`，仅允许写 `state/`（`GATE_STATE`）、`log.jsonl`（及轮转副本）、临时目录与已存在的单个 `broker.sock`；后端不可用时 fail-closed。
 - `hook_sandbox`：钩子命令沙箱模式：`off`（默认）| `auto` | `sandbox-exec` | `bwrap`（环境变量 `OKRON_HOOK_SANDBOX` 可覆盖）。作用于 `alert_command`、`notify_command`、`sampling_command`，边界与 `gate_sandbox` 相同；后端不可用时 fail-closed 并记录 `sandbox.hook_failed` 审计。启用后 alert/notify 命令不能写 `$HOME` 其它路径，需写到 `$OKRON_HOME/state/` 或临时目录。
 
 ```bash

@@ -950,31 +950,37 @@ pub fn update_summary_line(update: &Map<String, Value>) -> Option<String> {
 
 pub fn choose_allow_option(options: Option<&Value>) -> Option<String> {
     let arr = options?.as_array()?;
-    let mut allows: Vec<&Map<String, Value>> = arr
-        .iter()
-        .filter_map(Value::as_object)
-        .filter(|item| {
-            item.get("kind")
+    arr.iter().filter_map(Value::as_object).find_map(|item| {
+        if item.get("kind").and_then(Value::as_str) == Some("allow_once") {
+            item.get("optionId")
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .starts_with("allow")
-        })
-        .collect();
-    if allows.is_empty() {
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        } else {
+            None
+        }
+    })
+}
+
+pub fn choose_allow_option_for_policy(options: Option<&Value>, policy: &str) -> Option<String> {
+    if let Some(once) = choose_allow_option(options) {
+        return Some(once);
+    }
+    if policy != "bypass" {
         return None;
     }
-    allows.sort_by_key(|item| {
-        if item.get("kind").and_then(Value::as_str) == Some("allow_once") {
-            0
+    let arr = options?.as_array()?;
+    arr.iter().filter_map(Value::as_object).find_map(|item| {
+        let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+        if kind.starts_with("allow") {
+            item.get("optionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
         } else {
-            1
+            None
         }
-    });
-    allows[0]
-        .get("optionId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
+    })
 }
 
 pub struct AcpProvider {
@@ -1086,7 +1092,7 @@ impl AcpProvider {
                 .unwrap_or((false, None));
                 let options = params.get("options");
                 let option_id = if allowed {
-                    choose_allow_option(options)
+                    choose_allow_option_for_policy(options, &policy)
                 } else {
                     None
                 };
@@ -1275,9 +1281,23 @@ impl AcpProvider {
             }),
         );
         let turn_done = turn.clone();
-        thread::spawn(move || match rx.recv() {
-            Ok(res) => turn_done.finish(res),
-            Err(_) => turn_done.finish(Err(AcpError::new("ACP process exited", "process_exit"))),
+        let turns_cleanup = self.turns.clone();
+        let sid_cleanup = session_id.to_string();
+        thread::spawn(move || {
+            match rx.recv() {
+                Ok(res) => turn_done.finish(res),
+                Err(_) => {
+                    turn_done.finish(Err(AcpError::new("ACP process exited", "process_exit")))
+                }
+            }
+            if let Ok(mut map) = turns_cleanup.lock() {
+                if map
+                    .get(&sid_cleanup)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &turn_done))
+                {
+                    map.remove(&sid_cleanup);
+                }
+            }
         });
         Ok(turn)
     }
@@ -1454,7 +1474,17 @@ impl AcpRunner {
         env_map: &HashMap<String, String>,
     ) -> Result<(String, String), AcpError> {
         let servers = hub_servers(config.get("mcp_hub").and_then(Value::as_str));
-        let identity = serde_json::to_vec(&json!([config, cwd, servers])).unwrap_or_default();
+        let mcp_digest: Vec<Map<String, Value>> = if config
+            .get("mcp_hub")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
+            crate::mcp::load_all(true)
+        } else {
+            Vec::new()
+        };
+        let identity =
+            serde_json::to_vec(&json!([config, cwd, servers, mcp_digest])).unwrap_or_default();
         let mut hasher = Sha256::new();
         hasher.update(&identity);
         let fp = hex::encode(hasher.finalize());
@@ -1548,6 +1578,10 @@ impl AcpRunner {
     ) -> Map<String, Value> {
         let mut fields = values.cloned().unwrap_or_default();
         fields.remove("prompt");
+        if self.state_path.is_some() {
+            fields.remove("run_id");
+            fields.remove("gate_context");
+        }
 
         let command = agents::expand(
             agent.get("command").and_then(Value::as_str).unwrap_or(""),
@@ -1631,6 +1665,26 @@ impl AcpRunner {
             stderr = format!("AcpError: {}", exc.message);
             if exc.code == "timeout" {
                 status = "timeout".to_string();
+            }
+            let dead = !self.provider.as_mut().is_some_and(|p| p.is_alive());
+            if dead
+                || matches!(
+                    exc.code,
+                    "process_exit" | "not_started" | "unsupported" | "timeout"
+                )
+            {
+                if let Some(ref sp) = self.state_path {
+                    let _ = fs::remove_file(sp);
+                }
+            }
+        }
+        if let (Some(ref prov), Some(ref sid), Some(ref turn)) =
+            (&self.provider, &session_id, &turn_opt)
+        {
+            if let Ok(mut map) = prov.turns.lock() {
+                if map.get(sid).is_some_and(|cur| Arc::ptr_eq(cur, turn)) {
+                    map.remove(sid);
+                }
             }
         }
 

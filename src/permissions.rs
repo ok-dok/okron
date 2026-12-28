@@ -181,6 +181,68 @@ pub fn fnmatchcase(text: &str, pattern: &str) -> bool {
     match_at(&t, &p)
 }
 
+const EXEC_TOOL_NAMES: &[&str] = &[
+    "bash",
+    "sh",
+    "zsh",
+    "shell",
+    "terminal",
+    "exec",
+    "execute",
+    "cmd",
+    "powershell",
+    "python",
+    "python3",
+    "node",
+    "ruby",
+    "perl",
+];
+
+fn is_exec_tool_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    EXEC_TOOL_NAMES.contains(&lower.as_str())
+}
+
+pub fn has_unsafe_shell_syntax(cmd: &str) -> bool {
+    if cmd.is_empty() || cmd.contains(['\n', '\r', '\0']) {
+        return true;
+    }
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in cmd.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '`' || ch == '$' {
+                return true;
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            ';' | '&' | '|' | '`' | '$' | '<' | '>' | '(' | ')' => return true,
+            _ => {}
+        }
+    }
+    escaped || in_single || in_double
+}
+
 pub fn decide_permission(
     policy: &str,
     kind: &str,
@@ -212,7 +274,14 @@ pub fn decide_permission(
         Vec::new()
     };
     let title_has_write = title_words.iter().any(|w| WRITE_WORDS.contains(w));
-    if !title_words.is_empty() && READ_WORDS.contains(&title_words[0]) && !title_has_write {
+    let tool_safe_for_title = tool.trim().is_empty()
+        || (!is_exec_tool_name(tool) && crate::mcp::tool_is_read_only(tool, None));
+    if !title_words.is_empty()
+        && command.trim().is_empty()
+        && tool_safe_for_title
+        && READ_WORDS.contains(&title_words[0])
+        && !title_has_write
+    {
         return Ok((true, Some("read:title".to_string())));
     }
 
@@ -249,11 +318,7 @@ pub fn allowlist_match(
     } else {
         vec![title_text]
     };
-    let command_text = if !command.trim().is_empty() {
-        command.trim()
-    } else {
-        title_text
-    };
+    let command_text = command.trim();
 
     for raw in entries {
         let entry = raw.trim();
@@ -284,6 +349,7 @@ pub fn allowlist_match(
                     }
                 } else if kind_text == "execute"
                     && !command_text.is_empty()
+                    && !has_unsafe_shell_syntax(command_text)
                     && fnmatchcase(command_text, pat)
                 {
                     return Some(entry.to_string());
@@ -337,11 +403,25 @@ pub fn extract_tool_facts(tool: &Value) -> (String, String, String, String) {
     (kind, title, tool_name, command)
 }
 
+fn value_is_nonempty(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => !m.is_empty(),
+        _ => true,
+    }
+}
+
 fn extract_command(obj: &serde_json::Map<String, Value>) -> String {
+    let mut saw_nonempty_raw_input = false;
     if let Some(v) = obj.get("rawInput") {
-        let c = command_value(v);
-        if !c.is_empty() {
-            return c;
+        if value_is_nonempty(v) {
+            saw_nonempty_raw_input = true;
+            let c = command_value(v);
+            if !c.is_empty() {
+                return c;
+            }
         }
     }
     for key in ["command", "cmd", "shellCommand", "input"] {
@@ -351,6 +431,9 @@ fn extract_command(obj: &serde_json::Map<String, Value>) -> String {
                 return c;
             }
         }
+    }
+    if saw_nonempty_raw_input {
+        return String::new();
     }
     if let Some(title) = obj.get("title").and_then(Value::as_str) {
         static CMD_RE: OnceLock<Regex> = OnceLock::new();
@@ -387,6 +470,14 @@ fn command_value(val: &Value) -> String {
                 if let Some(v) = map.get(key) {
                     let found = command_value(v);
                     if !found.is_empty() {
+                        if let Some(Value::Array(args)) =
+                            map.get("args").or_else(|| map.get("arguments"))
+                        {
+                            let rest = join_array(args);
+                            if !rest.trim().is_empty() {
+                                return format!("{found} {rest}");
+                            }
+                        }
                         return found;
                     }
                 }

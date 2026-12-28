@@ -85,6 +85,7 @@ fn cron_macros_and_gate_check_env_with_rss_template() {
     )
     .unwrap();
     let feed_arg = format!("FEED_URL=file://{}", feed.display());
+    // 连续两次 okron check（GATE_DRY_RUN=1）均不得写盘污染模板状态
     let first = run_cmd(&home, &["check", "feed-watch", "--env", &feed_arg]);
     assert!(first.status.success());
     let first_out = String::from_utf8_lossy(&first.stdout);
@@ -92,6 +93,23 @@ fn cron_macros_and_gate_check_env_with_rss_template() {
         first_out.contains("decision    : run"),
         "first check output: {first_out}"
     );
+    let second_dry = run_cmd(&home, &["check", "feed-watch", "--env", &feed_arg]);
+    assert!(second_dry.status.success());
+    let second_dry_out = String::from_utf8_lossy(&second_dry.stdout);
+    assert!(
+        second_dry_out.contains("decision    : run"),
+        "dry-run check should not write template digest: {second_dry_out}"
+    );
+    // 真实执行 okron run 推进模板摘要后，下次 check 应返回 skip
+    let real_run = Command::new(okron_bin())
+        .env("OKRON_HOME", &home)
+        .env_remove("OKCRON_HOME")
+        .env_remove("OKDO_HOME")
+        .env("FEED_URL", format!("file://{}", feed.display()))
+        .args(["run", "feed-watch", "-p", "json"])
+        .output()
+        .expect("failed to run okron run");
+    assert!(real_run.status.success());
     let second = run_cmd(&home, &["check", "feed-watch", "--env", &feed_arg]);
     assert!(second.status.success());
     let second_out = String::from_utf8_lossy(&second.stdout);

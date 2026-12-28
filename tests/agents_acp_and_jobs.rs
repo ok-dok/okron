@@ -261,7 +261,7 @@ fn jobs_cron_tick_isolation_and_runs_prune() {
     assert!(tick1.status.success());
     let tick1_out = String::from_utf8_lossy(&tick1.stdout);
     assert!(tick1_out.contains("hello: ok"), "got: {tick1_out}");
-    assert!(home.join("state/defects/job/corrupt.json").is_file());
+    assert!(home.join("internal/defects/job/corrupt.json").is_file());
 
     // Same minute slot is deduplicated
     let tick_dup = run_cmd(&home, &["tick", "--now", "2026-06-01T10:05:30"]);

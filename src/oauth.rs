@@ -126,6 +126,71 @@ fn http_client() -> Result<Client, String> {
         .map_err(|e| format!("cannot build HTTP client: {e}"))
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+        return true;
+    }
+    h.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_private_or_special_host(host: &str) -> bool {
+    let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if h == "localhost" {
+        return true;
+    }
+    let Ok(ip) = h.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn url_is_loopback(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(is_loopback_host))
+        .unwrap_or(false)
+}
+
+fn validate_oauth_endpoint(
+    raw_url: &str,
+    source_is_loopback: bool,
+    label: &str,
+) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(raw_url)
+        .map_err(|e| format!("invalid {label} URL {raw_url:?}: {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("{label} URL missing host: {raw_url:?}"))?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback_host(host) => {}
+        other => {
+            return Err(format!(
+                "{label} URL scheme {other:?} rejected (non-loopback OAuth endpoints must use https://)"
+            ));
+        }
+    }
+    if !source_is_loopback && is_private_or_special_host(host) {
+        return Err(format!(
+            "{label} URL {raw_url:?} rejected: non-loopback server cannot redirect OAuth discovery to private/loopback host"
+        ));
+    }
+    Ok(parsed)
+}
+
 fn fetch_json(url: &str) -> Result<Value, String> {
     let client = http_client()?;
     let resp = client
@@ -140,7 +205,8 @@ fn fetch_json(url: &str) -> Result<Value, String> {
         .map_err(|e| format!("invalid JSON from {url}: {e}"))
 }
 
-fn discover(issuer: &str) -> Result<(String, Option<String>), String> {
+fn discover(issuer: &str, source_is_loopback: bool) -> Result<(String, Option<String>), String> {
+    validate_oauth_endpoint(issuer, source_is_loopback, "OAuth issuer")?;
     let base = issuer.trim_end_matches('/');
     let candidates = [
         format!("{base}/.well-known/oauth-authorization-server"),
@@ -150,16 +216,36 @@ fn discover(issuer: &str) -> Result<(String, Option<String>), String> {
     for url in candidates {
         match fetch_json(&url) {
             Ok(meta) => {
+                if let Some(meta_issuer) = meta
+                    .get("issuer")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if meta_issuer.trim_end_matches('/') != base {
+                        last_err = format!(
+                            "OAuth metadata {url} issuer mismatch (got {meta_issuer:?}, expected {base:?})"
+                        );
+                        continue;
+                    }
+                }
                 let token_url = meta
                     .get("token_endpoint")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| format!("OAuth metadata {url} missing token_endpoint"))?;
-                let auth_url = meta
+                validate_oauth_endpoint(token_url, source_is_loopback, "token_endpoint")?;
+                let auth_url = match meta
                     .get("authorization_endpoint")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
+                {
+                    Some(a) => {
+                        validate_oauth_endpoint(a, source_is_loopback, "authorization_endpoint")?;
+                        Some(a.to_string())
+                    }
+                    None => None,
+                };
                 return Ok((token_url.to_string(), auth_url));
             }
             Err(err) => last_err = err,
@@ -194,12 +280,12 @@ fn cache_put(key: &str, value: &DiscoveredEndpoints) {
     }
 }
 
-fn cached_discover(issuer: &str) -> Result<DiscoveredEndpoints, String> {
-    let key = format!("issuer:{issuer}");
+fn cached_discover(issuer: &str, source_is_loopback: bool) -> Result<DiscoveredEndpoints, String> {
+    let key = format!("issuer:{issuer}:lb={source_is_loopback}");
     if let Some(v) = cache_get(&key) {
         return Ok(v);
     }
-    let v = discover(issuer)?;
+    let v = discover(issuer, source_is_loopback)?;
     cache_put(&key, &v);
     Ok(v)
 }
@@ -258,7 +344,7 @@ fn auth_param(header: &str, key: &str) -> Option<String> {
     None
 }
 
-fn resource_metadata_from_header(server_url: &str) -> Option<String> {
+fn resource_metadata_from_header(server_url: &str, source_is_loopback: bool) -> Option<String> {
     let client = Client::builder()
         .timeout(Duration::from_secs(5))
         .redirect(Policy::none())
@@ -276,20 +362,18 @@ fn resource_metadata_from_header(server_url: &str) -> Option<String> {
     let raw = auth_param(header, "resource_metadata")?;
     let base = reqwest::Url::parse(server_url).ok()?;
     let resolved = base.join(&raw).ok()?;
-    if resolved.scheme() == "http" || resolved.scheme() == "https" {
-        Some(resolved.to_string())
-    } else {
-        None
-    }
+    validate_oauth_endpoint(resolved.as_str(), source_is_loopback, "resource_metadata")
+        .ok()
+        .map(|u| u.to_string())
 }
 
-fn discover_resource_issuer(server_url: &str) -> Result<String, String> {
+fn discover_resource_issuer(server_url: &str, source_is_loopback: bool) -> Result<String, String> {
     let origin =
         url_origin(server_url).ok_or_else(|| format!("invalid HTTP MCP url {server_url:?}"))?;
     let parsed = reqwest::Url::parse(server_url).map_err(|e| e.to_string())?;
     let path = parsed.path().trim_end_matches('/');
     let mut candidates = Vec::new();
-    if let Some(meta_url) = resource_metadata_from_header(server_url) {
+    if let Some(meta_url) = resource_metadata_from_header(server_url, source_is_loopback) {
         candidates.push(meta_url);
     }
     if !path.is_empty() && path != "/" {
@@ -301,8 +385,27 @@ fn discover_resource_issuer(server_url: &str) -> Result<String, String> {
     candidates.dedup();
     let mut last_err = String::new();
     for url in candidates {
+        if let Err(err) = validate_oauth_endpoint(&url, source_is_loopback, "resource_metadata") {
+            last_err = err;
+            continue;
+        }
         match fetch_json(&url) {
             Ok(meta) => {
+                if let Some(resource) = meta
+                    .get("resource")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let norm_res = resource.trim_end_matches('/');
+                    if norm_res != server_url.trim_end_matches('/')
+                        && norm_res != origin.trim_end_matches('/')
+                    {
+                        last_err =
+                            format!("resource metadata {url} resource mismatch (got {norm_res:?})");
+                        continue;
+                    }
+                }
                 let issuer = meta
                     .get("authorization_servers")
                     .and_then(Value::as_array)
@@ -311,6 +414,7 @@ fn discover_resource_issuer(server_url: &str) -> Result<String, String> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 if let Some(issuer) = issuer {
+                    validate_oauth_endpoint(issuer, source_is_loopback, "authorization_server")?;
                     return Ok(issuer.to_string());
                 }
                 last_err = format!("resource metadata {url} missing authorization_servers");
@@ -324,18 +428,15 @@ fn discover_resource_issuer(server_url: &str) -> Result<String, String> {
 }
 
 fn auto_discover(server: &str, server_url: &str) -> Result<DiscoveredEndpoints, String> {
-    if !(server_url.starts_with("http://") || server_url.starts_with("https://")) {
-        return Err(format!(
-            "server {server:?} url must start with http:// or https:// for OAuth discovery"
-        ));
-    }
+    let source_is_loopback = url_is_loopback(server_url);
+    validate_oauth_endpoint(server_url, source_is_loopback, "MCP server")?;
     let key = format!("auto:{server}:{server_url}");
     if let Some(v) = cache_get(&key) {
         return Ok(v);
     }
     let mut errors = Vec::new();
     let mut issuers = Vec::new();
-    match discover_resource_issuer(server_url) {
+    match discover_resource_issuer(server_url, source_is_loopback) {
         Ok(issuer) => issuers.push(issuer),
         Err(err) => errors.push(err),
     }
@@ -345,7 +446,7 @@ fn auto_discover(server: &str, server_url: &str) -> Result<DiscoveredEndpoints, 
         }
     }
     for issuer in issuers {
-        match cached_discover(&issuer) {
+        match cached_discover(&issuer, source_is_loopback) {
             Ok(value) => {
                 cache_put(&key, &value);
                 core::append_log(json!({
@@ -400,7 +501,7 @@ fn settings(server: &str, spec: &Map<String, Value>) -> Result<OAuthSettings, St
         .map(ToString::to_string);
     if token_url.is_none() || (authorization_url.is_none() && oauth.get("issuer").is_some()) {
         let discovered = if let Some(issuer_url) = issuer {
-            cached_discover(issuer_url)
+            cached_discover(issuer_url, url_is_loopback(issuer_url))
         } else if let Some(server_url) = spec.get("url").and_then(Value::as_str) {
             auto_discover(server, server_url)
         } else {
@@ -584,12 +685,62 @@ pub fn bearer_token(server: &str, spec: &Map<String, Value>) -> Result<String, S
             return Ok(token);
         }
     }
-    let settings = settings(server, spec)?;
     if cache
         .get("refresh_token")
         .and_then(Value::as_str)
         .is_some_and(|s| !s.is_empty())
     {
+        // 刷新优先使用显式配置或已缓存的 token_url，避免过期时重跑未授信自动发现。
+        let oauth_obj = spec.get("oauth").and_then(Value::as_object);
+        let explicit_token_url = oauth_obj
+            .and_then(|o| o.get("token_url"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let cached_token_url = cache
+            .get("token_url")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        if let Some(pinned_token_url) = explicit_token_url.or(cached_token_url) {
+            let source_lb = spec
+                .get("url")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    oauth_obj
+                        .and_then(|o| o.get("issuer"))
+                        .and_then(Value::as_str)
+                })
+                .map(url_is_loopback)
+                .unwrap_or_else(|| url_is_loopback(pinned_token_url));
+            validate_oauth_endpoint(pinned_token_url, source_lb, "token_url")?;
+            let client_id = oauth_obj
+                .and_then(|o| o.get("client_id"))
+                .and_then(Value::as_str)
+                .or_else(|| cache.get("client_id").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("server {server:?} oauth config missing client_id"))?
+                .to_string();
+            let scopes = oauth_obj
+                .and_then(|o| o.get("scopes"))
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    Value::Array(arr) => arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    _ => String::new(),
+                })
+                .unwrap_or_default();
+            let pinned = OAuthSettings {
+                token_url: pinned_token_url.to_string(),
+                authorization_url: None,
+                client_id,
+                scopes,
+                redirect_uri: None,
+            };
+            return refresh(server, &pinned, &cache);
+        }
+        let settings = settings(server, spec)?;
         return refresh(server, &settings, &cache);
     }
     Err(format!(
@@ -597,21 +748,36 @@ pub fn bearer_token(server: &str, spec: &Map<String, Value>) -> Result<String, S
     ))
 }
 
-fn pkce_pair() -> (String, String) {
+fn pkce_pair() -> Result<(String, String), String> {
     let mut rnd = [0u8; 48];
-    let _ = getrandom::getrandom(&mut rnd);
+    getrandom::getrandom(&mut rnd)
+        .map_err(|e| format!("RNG error generating PKCE verifier: {e}"))?;
     let verifier = b64url(&rnd);
     let challenge = b64url(&Sha256::digest(verifier.as_bytes()));
-    (verifier, challenge)
+    Ok((verifier, challenge))
 }
 
-fn random_state() -> String {
+fn random_state() -> Result<String, String> {
     let mut rnd = [0u8; 16];
-    let _ = getrandom::getrandom(&mut rnd);
-    hex::encode(rnd)
+    getrandom::getrandom(&mut rnd).map_err(|e| format!("RNG error generating OAuth state: {e}"))?;
+    Ok(hex::encode(rnd))
 }
 
 fn open_browser(url: &str) {
+    if url.starts_with('-') {
+        return;
+    }
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return;
+    };
+    let ok_scheme = match parsed.scheme() {
+        "https" => true,
+        "http" => parsed.host_str().is_some_and(is_loopback_host),
+        _ => false,
+    };
+    if !ok_scheme {
+        return;
+    }
     let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
         &[("open", &[url])]
     } else {
@@ -639,8 +805,24 @@ fn wait_for_callback(
     loop {
         match listener.accept() {
             Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let mut buf = [0u8; 8192];
-                let n = stream.read(&mut buf).unwrap_or(0);
+                let n = match stream.read(&mut buf) {
+                    Ok(n) => n,
+                    Err(_) => {
+                        if Instant::now() >= deadline {
+                            return Err("timed out waiting for OAuth callback (300s)".to_string());
+                        }
+                        continue;
+                    }
+                };
+                if n == 0 {
+                    if Instant::now() >= deadline {
+                        return Err("timed out waiting for OAuth callback (300s)".to_string());
+                    }
+                    continue;
+                }
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let first_line = req.lines().next().unwrap_or("");
                 let target = first_line.split_whitespace().nth(1).unwrap_or("");
@@ -665,6 +847,16 @@ fn wait_for_callback(
                         }
                         _ => {}
                     }
+                }
+                if code.is_none() && state.is_none() && error.is_none() {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = stream.flush();
+                    if Instant::now() >= deadline {
+                        return Err("timed out waiting for OAuth callback (300s)".to_string());
+                    }
+                    continue;
                 }
                 let body = if error.is_some() {
                     "<html><body><h3>OAuth failed</h3>You can close this window.</body></html>"
@@ -730,17 +922,20 @@ pub fn login(
     }
 
     if let Some(auth_url) = settings.authorization_url.clone() {
-        let (verifier, challenge) = pkce_pair();
-        let state = random_state();
+        let (verifier, challenge) = pkce_pair()?;
+        let state = random_state()?;
         let (listener, redirect) = if let Some(uri) = settings.redirect_uri.clone() {
-            let after = uri.strip_prefix("http://").ok_or_else(|| {
-                "oauth redirect_uri must start with http://127.0.0.1:".to_string()
+            let parsed = reqwest::Url::parse(&uri)
+                .map_err(|e| format!("invalid oauth redirect_uri {uri:?}: {e}"))?;
+            if parsed.scheme() != "http" || !parsed.host_str().is_some_and(is_loopback_host) {
+                return Err(
+                    "oauth redirect_uri must be an http:// loopback URL (127.0.0.1, localhost, or ::1)"
+                        .to_string(),
+                );
+            }
+            let port = parsed.port().ok_or_else(|| {
+                "oauth redirect_uri must contain an explicit loopback port".to_string()
             })?;
-            let hostport = after.split('/').next().unwrap_or("");
-            let port: u16 = hostport
-                .rsplit_once(':')
-                .and_then(|(_, p)| p.parse::<u16>().ok())
-                .ok_or_else(|| "oauth redirect_uri must contain a loopback port".to_string())?;
             let listener = TcpListener::bind(("127.0.0.1", port))
                 .map_err(|e| format!("cannot bind OAuth callback listener on port {port}: {e}"))?;
             (listener, uri)

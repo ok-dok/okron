@@ -68,3 +68,8 @@ stages:
                 cargo fmt --all -- --check
                 cargo clippy --all-targets -- -D warnings
                 cargo test
+                if command -v openspec >/dev/null 2>&1; then
+                  openspec validate --all --strict
+                elif command -v npx >/dev/null 2>&1; then
+                  npx --yes @fission-ai/openspec@1.3.0 validate --all --strict
+                fi

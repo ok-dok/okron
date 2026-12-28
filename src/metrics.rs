@@ -14,17 +14,36 @@ fn escape_label(value: &str) -> String {
 }
 
 fn sorted_state_json_files() -> Vec<PathBuf> {
-    let state = core::home().join("state");
-    let Ok(entries) = fs::read_dir(state) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("json"))
-        .collect();
-    files.sort();
-    files
+    let mut by_stem: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let legacy = core::home().join("state");
+    if let Ok(entries) = fs::read_dir(legacy) {
+        for path in entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("json"))
+        {
+            if let Some(Value::Object(obj)) = core::read_json(&path) {
+                if obj.contains_key("last_decision") || obj.contains_key("consecutive_errors") {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        by_stem.insert(stem.to_string(), path);
+                    }
+                }
+            }
+        }
+    }
+    let gates = core::home().join("internal").join("gates");
+    if let Ok(entries) = fs::read_dir(gates) {
+        for path in entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("json"))
+        {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                by_stem.insert(stem.to_string(), path);
+            }
+        }
+    }
+    by_stem.into_values().collect()
 }
 
 pub fn render_prometheus() -> String {

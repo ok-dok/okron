@@ -70,12 +70,13 @@ fn check_section<'a>(
     match v.as_object() {
         Some(obj) => Some(obj),
         None => {
-            core::append_log(json!({
-                "kind": "alert",
-                "code": "secrets_bad_shape",
-                "server": server,
-                "error": format!("{label} is {}", core::json_type_name(v)),
-            }));
+            core::emit_alert(
+                "secrets_bad_shape",
+                json!({
+                    "server": server,
+                    "error": format!("{label} is {}", core::json_type_name(v)),
+                }),
+            );
             None
         }
     }
@@ -85,12 +86,13 @@ fn warn_permissions(path: &Path, server: &str) {
     if let Ok(meta) = fs::metadata(path) {
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
-            core::append_log(json!({
-                "kind": "alert",
-                "code": "secrets_permissions",
-                "server": server,
-                "message": format!("{} is 0o{:o}, should be 0o600", path.display(), mode),
-            }));
+            core::emit_alert(
+                "secrets_permissions",
+                json!({
+                    "server": server,
+                    "message": format!("{} is 0o{:o}, should be 0o600", path.display(), mode),
+                }),
+            );
         }
     }
 }
@@ -124,23 +126,25 @@ pub fn merge_secrets(spec: &Map<String, Value>) -> MergedSecrets {
 
     warn_permissions(&secret_path, name);
     let Some(data) = core::read_json(&secret_path) else {
-        core::append_log(json!({
-            "kind": "alert",
-            "code": "secrets_unreadable",
-            "server": name,
-        }));
+        core::emit_alert(
+            "secrets_unreadable",
+            json!({
+                "server": name,
+            }),
+        );
         return MergedSecrets {
             env: env_out,
             headers: hdr_out,
         };
     };
     let Some(obj) = data.as_object() else {
-        core::append_log(json!({
-            "kind": "alert",
-            "code": "secrets_bad_shape",
-            "server": name,
-            "error": core::json_type_name(&data),
-        }));
+        core::emit_alert(
+            "secrets_bad_shape",
+            json!({
+                "server": name,
+                "error": core::json_type_name(&data),
+            }),
+        );
         return MergedSecrets {
             env: env_out,
             headers: hdr_out,
@@ -201,7 +205,18 @@ fn write_stdin_message(stdin: &Arc<Mutex<Option<ChildStdin>>>, msg: &Value) -> R
 }
 
 fn run_command_input(command: &str, input: &str, timeout: Duration) -> Result<String, String> {
-    let mut cmd = crate::sandbox::hook_command("/bin/sh", &["-c", command])?;
+    let mut cmd = match crate::sandbox::hook_command("/bin/sh", &["-c", command]) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            core::append_log(json!({
+                "kind": "sandbox",
+                "action": "hook_failed",
+                "hook": "sampling",
+                "error": core::truncate_head_chars(&err, 200),
+            }));
+            return Err(err);
+        }
+    };
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -478,7 +493,7 @@ pub struct HttpMcpClient {
     session_id: Mutex<Option<String>>,
     next_id: AtomicI64,
     capabilities: Value,
-    broker: Option<(String, PathBuf)>,
+    broker: Option<(String, PathBuf, crate::broker::BrokerRole)>,
 }
 
 impl HttpMcpClient {
@@ -523,6 +538,7 @@ impl HttpMcpClient {
         socket: &Path,
         timeout: Duration,
         client_capabilities: &Value,
+        role: crate::broker::BrokerRole,
     ) -> Result<Self, String> {
         let client = HttpClient::builder()
             .build()
@@ -534,7 +550,7 @@ impl HttpMcpClient {
             session_id: Mutex::new(None),
             next_id: AtomicI64::new(1),
             capabilities: Value::Null,
-            broker: Some((server.to_string(), socket.to_path_buf())),
+            broker: Some((server.to_string(), socket.to_path_buf(), role)),
         };
         http.initialize(timeout, client_capabilities)?;
         Ok(http)
@@ -590,7 +606,7 @@ impl HttpMcpClient {
         payload: &Value,
         timeout: Duration,
     ) -> Result<(u16, Option<String>, String, String), String> {
-        if let Some((ref server, ref socket)) = self.broker {
+        if let Some((ref server, ref socket, ref role)) = self.broker {
             let mut headers = vec![
                 ("Content-Type".to_string(), "application/json".to_string()),
                 (
@@ -604,8 +620,9 @@ impl HttpMcpClient {
                 }
             }
             let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
-            let resp =
-                crate::broker::http_mcp_request(socket, server, "POST", &headers, &body, timeout)?;
+            let resp = crate::broker::http_mcp_request(
+                socket, server, "POST", &headers, &body, timeout, role,
+            )?;
             return Ok((resp.status, resp.session_id, resp.content_type, resp.body));
         }
         let mut req = self
@@ -770,6 +787,14 @@ impl HttpMcpClient {
 
 impl McpSession {
     pub fn connect(spec: &Map<String, Value>, timeout: Duration) -> Result<Self, String> {
+        Self::connect_with_role(spec, timeout, crate::broker::BrokerRole::ReadOnly)
+    }
+
+    pub fn connect_with_role(
+        spec: &Map<String, Value>,
+        timeout: Duration,
+        role: crate::broker::BrokerRole,
+    ) -> Result<Self, String> {
         let sname = spec.get("name").and_then(Value::as_str).unwrap_or("?");
         let default_tr = if spec
             .get("command")
@@ -786,12 +811,13 @@ impl McpSession {
             .filter(|s| !s.is_empty())
             .unwrap_or(default_tr);
         if transport != "stdio" && transport != "http" {
-            core::append_log(json!({
-                "kind": "alert",
-                "code": "mcp_transport_removed",
-                "server": sname,
-                "transport": transport,
-            }));
+            core::emit_alert(
+                "mcp_transport_removed",
+                json!({
+                    "server": sname,
+                    "transport": transport,
+                }),
+            );
             return Err(format!(
                 "transport {transport:?} was removed (HTTP+SSE deprecated 2025-03-26); re-add this server with --transport http"
             ));
@@ -829,6 +855,7 @@ impl McpSession {
                     &socket,
                     timeout,
                     &client_capabilities,
+                    role,
                 )?));
             }
             let merged = merge_secrets(spec);
@@ -1115,6 +1142,7 @@ fn build_catalog(
         for _ in 0..workers {
             let q = queue.clone();
             let res_vec = results.clone();
+            let prof_str = profile.to_string();
             handles.push(thread::spawn(move || loop {
                 let item = q.lock().ok().and_then(|mut g| {
                     if g.is_empty() {
@@ -1142,8 +1170,13 @@ fn build_catalog(
                 };
                 let connect_timeout = server_timeout("connect_timeout", default_connect_timeout);
                 let call_timeout = server_timeout("call_timeout", default_call_timeout);
+                let role = if prof_str == "agent" {
+                    crate::broker::BrokerRole::Agent
+                } else {
+                    crate::broker::BrokerRole::ReadOnly
+                };
                 let connected = (|| -> Result<UpstreamInit, String> {
-                    let sess = McpSession::connect(&spec, connect_timeout)?;
+                    let sess = McpSession::connect_with_role(&spec, connect_timeout, role)?;
                     let capabilities = sess.capabilities();
                     let tools = sess.list_tools(connect_timeout)?;
                     let (resources, resource_templates, prompts) =
@@ -1266,12 +1299,13 @@ fn aggregate_indexes(
             let qualified = format!("{}__{}", up.name, tool.name);
             if index.contains_key(&qualified) {
                 if log_warnings {
-                    core::append_log(json!({
-                        "kind": "alert",
-                        "code": "hub_duplicate_tool",
-                        "server": up.name,
-                        "tool": qualified,
-                    }));
+                    core::emit_alert(
+                        "hub_duplicate_tool",
+                        json!({
+                            "server": up.name,
+                            "tool": qualified,
+                        }),
+                    );
                 }
                 continue;
             }
@@ -1307,12 +1341,13 @@ fn aggregate_indexes(
         }
         if !write_tools_on_ro.is_empty() && log_warnings {
             write_tools_on_ro.truncate(10);
-            core::append_log(json!({
-                "kind": "alert",
-                "code": "read_only_server_has_write_tools",
-                "server": up.name,
-                "tools": write_tools_on_ro,
-            }));
+            core::emit_alert(
+                "read_only_server_has_write_tools",
+                json!({
+                    "server": up.name,
+                    "tools": write_tools_on_ro,
+                }),
+            );
         }
         for res in &up.resources {
             let Some(uri) = res
@@ -1394,8 +1429,13 @@ fn is_connection_error(err: &str) -> bool {
         || lower.contains("connection")
 }
 
-fn reconnect_upstream(up: &mut Upstream) -> Result<(), String> {
-    let sess = match McpSession::connect(&up.spec, up.connect_timeout) {
+fn reconnect_upstream(up: &mut Upstream, profile: &str) -> Result<(), String> {
+    let role = if profile == "agent" {
+        crate::broker::BrokerRole::Agent
+    } else {
+        crate::broker::BrokerRole::ReadOnly
+    };
+    let sess = match McpSession::connect_with_role(&up.spec, up.connect_timeout, role) {
         Ok(sess) => sess,
         Err(err) => {
             core::append_log(json!({
@@ -1442,12 +1482,22 @@ where
     match first {
         Ok(v) => Ok(v),
         Err(err) if is_connection_error(&err) => {
-            reconnect_upstream(&mut cat.upstreams[up_idx])?;
+            reconnect_upstream(&mut cat.upstreams[up_idx], profile)?;
             cat.rebuild_indexes(profile);
             call(&cat.upstreams[up_idx].session, timeout)
         }
         Err(err) => Err(err),
     }
+}
+
+fn upstream_matches_resource_template(up: &Upstream, uri: &str) -> bool {
+    up.resource_templates.iter().any(|tpl| {
+        let Some(raw) = tpl.get("uriTemplate").and_then(Value::as_str) else {
+            return false;
+        };
+        let prefix = raw.split('{').next().unwrap_or("");
+        !prefix.is_empty() && uri.starts_with(prefix)
+    })
 }
 
 fn ensure_catalog<'a>(
@@ -1571,9 +1621,38 @@ pub fn serve(profile: &str) -> i32 {
                 } else if let Some((up_idx, real_name)) = cat.index.get(tool_name).cloned() {
                     let up_name = cat.upstreams[up_idx].name.clone();
                     let timeout = cat.upstreams[up_idx].call_timeout;
-                    match invoke_upstream(cat, profile, up_idx, timeout, |sess, timeout| {
-                        sess.call_tool(&real_name, args, timeout)
-                    }) {
+                    let first = cat.upstreams[up_idx]
+                        .session
+                        .call_tool(&real_name, args, timeout);
+                    let outcome = match first {
+                        Ok(res) => Ok(res),
+                        Err(err) if is_connection_error(&err) => {
+                            match reconnect_upstream(&mut cat.upstreams[up_idx], profile) {
+                                Ok(()) => {
+                                    cat.rebuild_indexes(profile);
+                                    if let Some(reason) = cat.blocked.get(tool_name) {
+                                        Err(format!("refused: {reason}"))
+                                    } else if let Some((new_idx, new_name)) =
+                                        cat.index.get(tool_name).cloned()
+                                    {
+                                        let new_timeout = cat.upstreams[new_idx].call_timeout;
+                                        cat.upstreams[new_idx].session.call_tool(
+                                            &new_name,
+                                            args,
+                                            new_timeout,
+                                        )
+                                    } else {
+                                        Err(format!(
+                                            "tool {tool_name:?} no longer available after reconnect"
+                                        ))
+                                    }
+                                }
+                                Err(reconn_err) => Err(reconn_err),
+                            }
+                        }
+                        Err(err) => Err(err),
+                    };
+                    match outcome {
                         Ok(res) => res,
                         Err(err) if err == "timeout" => json!({
                             "content": [{"type": "text", "text": format!("upstream {up_name} timed out")}],
@@ -1646,7 +1725,10 @@ pub fn serve(profile: &str) -> i32 {
                             .upstreams
                             .iter()
                             .enumerate()
-                            .filter(|(_, up)| up.capabilities.get("resources").is_some())
+                            .filter(|(_, up)| {
+                                up.capabilities.get("resources").is_some()
+                                    && upstream_matches_resource_template(up, uri)
+                            })
                             .map(|(idx, _)| idx)
                             .collect();
                         for idx in candidates {

@@ -10,7 +10,28 @@ permissions:
   contents: write
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test
+      - name: Validate OpenSpec
+        run: npx --yes @fission-ai/openspec@1.3.0 validate --all --strict
+
   build-linux:
+    needs: [verify]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -35,6 +56,7 @@ jobs:
             okron-linux-x86_64.tar.gz.sha256
 
   build-macos:
+    needs: [verify]
     # 单 Intel runner 同时交叉构建 x86_64 与 aarch64，避免 arm64 runner 排队不稳定。
     runs-on: macos-15-intel
     steps:

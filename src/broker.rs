@@ -6,18 +6,242 @@ use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::redirect::Policy;
 use serde_json::{json, Map, Value};
-use std::fs;
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static STOP: AtomicBool = AtomicBool::new(false);
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+
+struct ActiveConnGuard(Arc<AtomicUsize>);
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum BrokerRole {
+    ReadOnly,
+    Agent,
+    WriteGrant(String),
+}
+
+pub fn broker_token_path() -> PathBuf {
+    core::home().join("internal").join("broker.token")
+}
+
+pub fn grant_path(grant_id: &str) -> PathBuf {
+    core::home()
+        .join("internal")
+        .join("grants")
+        .join(format!("{grant_id}.json"))
+}
+
+pub fn is_valid_grant_format(tok: &str) -> bool {
+    tok.len() == 64
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn read_private_file(path: &Path) -> Option<String> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let mut buf = String::new();
+    Read::take(&mut file, 4096).read_to_string(&mut buf).ok()?;
+    Some(buf)
+}
+
+pub fn read_broker_agent_token() -> Option<String> {
+    let tok = read_private_file(&broker_token_path())?.trim().to_string();
+    if is_valid_grant_format(&tok) {
+        Some(tok)
+    } else {
+        None
+    }
+}
+
+pub fn verify_write_grant(tok: &str) -> bool {
+    if !is_valid_grant_format(tok) {
+        return false;
+    }
+    let Some(text) = read_private_file(&grant_path(tok)) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    val.get("expires_at")
+        .and_then(Value::as_f64)
+        .is_some_and(|exp| exp > core::now_epoch_f64())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+type ToolAnnCache = HashMap<String, HashMap<String, Value>>;
+
+fn tool_ann_cache() -> &'static Mutex<ToolAnnCache> {
+    static CACHE: OnceLock<Mutex<ToolAnnCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_tools_list_annotations(server: &str, ctype: &str, body: &str) {
+    let msg_val: Option<Value> = if ctype.to_ascii_lowercase().contains("text/event-stream") {
+        body.lines().find_map(|line| {
+            let data = line.trim_start().strip_prefix("data:")?.trim();
+            if data.is_empty() || data == "[DONE]" {
+                return None;
+            }
+            let v = serde_json::from_str::<Value>(data).ok()?;
+            if v.get("method").is_none() {
+                Some(v)
+            } else {
+                None
+            }
+        })
+    } else {
+        serde_json::from_str::<Value>(body).ok()
+    };
+    let Some(tools) = msg_val
+        .as_ref()
+        .and_then(|v| v.get("result"))
+        .and_then(|r| r.get("tools"))
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    let mut map = HashMap::new();
+    for tool in tools {
+        if let Some(name) = tool.get("name").and_then(Value::as_str) {
+            let ann = tool.get("annotations").cloned().unwrap_or(Value::Null);
+            map.insert(name.to_string(), ann);
+        }
+    }
+    if let Ok(mut guard) = tool_ann_cache().lock() {
+        guard.insert(server.to_string(), map);
+    }
+}
+
+fn cached_tool_annotation(server: &str, tool_name: &str) -> Option<Value> {
+    let guard = tool_ann_cache().lock().ok()?;
+    let val = guard.get(server)?.get(tool_name)?.clone();
+    if val.is_null() {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+fn check_readonly_rpc_allowed(
+    server: &str,
+    spec: &Map<String, Value>,
+    body: &str,
+) -> Result<bool, String> {
+    let parsed: Value = serde_json::from_str(body)
+        .map_err(|e| format!("refused: invalid JSON-RPC payload ({e})"))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err("refused: JSON-RPC payload must be a single object".to_string());
+    };
+    let method = obj.get("method").and_then(Value::as_str).unwrap_or("");
+    match method {
+        "initialize"
+        | "ping"
+        | "tools/list"
+        | "resources/list"
+        | "resources/templates/list"
+        | "resources/read"
+        | "prompts/list"
+        | "prompts/get"
+        | "notifications/initialized"
+        | "notifications/cancelled" => Ok(method == "tools/list"),
+        "tools/call" => {
+            if !spec
+                .get("read_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+            {
+                return Err(format!(
+                    "refused: server {server:?} is read-write and caller has no write grant"
+                ));
+            }
+            let tool_name = obj
+                .get("params")
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if tool_name.is_empty() {
+                return Err("refused: tools/call missing tool name".to_string());
+            }
+            let ann = cached_tool_annotation(server, tool_name);
+            if !mcp::tool_is_read_only(tool_name, ann.as_ref()) {
+                return Err(format!(
+                    "refused: write tool {tool_name:?} is not permitted without write grant"
+                ));
+            }
+            Ok(false)
+        }
+        other => Err(format!(
+            "refused: RPC method {other:?} is not permitted without write grant"
+        )),
+    }
+}
+
+fn read_request_line_with_deadline(
+    stream: &mut UnixStream,
+    deadline: Instant,
+) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            buf.truncate(pos);
+            return String::from_utf8(buf)
+                .map_err(|e| format!("invalid UTF-8 broker request: {e}"));
+        }
+        if buf.len() >= MAX_REQUEST_BYTES {
+            return Err("broker request exceeds size limit".to_string());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("broker request timed out".to_string());
+        }
+        let _ = stream.set_read_timeout(Some(deadline - now));
+        match stream.read(&mut chunk) {
+            Ok(0) => return Ok(String::new()),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::TimedOut
+                    || err.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                return Err("broker request timed out".to_string());
+            }
+            Err(err) => return Err(format!("broker read failed: {err}")),
+        }
+    }
+}
 
 extern "C" fn handle_signal(_sig: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
@@ -79,15 +303,19 @@ fn handle_connection(mut stream: UnixStream) {
         let _ = stream.write_all(b"{\"ok\":false,\"error\":\"peer uid mismatch\"}\n");
         return;
     }
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(135)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(135)));
-    let Ok(read_stream) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::new(read_stream);
-    let mut line = String::new();
-    let mut limited = Read::take(&mut reader, 8 * 1024 * 1024);
-    if limited.read_line(&mut line).unwrap_or(0) == 0 {
+    let line =
+        match read_request_line_with_deadline(&mut stream, Instant::now() + REQUEST_READ_TIMEOUT) {
+            Ok(l) => l,
+            Err(err) => {
+                let msg = json!({"ok": false, "error": err}).to_string();
+                let _ = stream.write_all(msg.as_bytes());
+                let _ = stream.write_all(b"\n");
+                let _ = stream.flush();
+                return;
+            }
+        };
+    if line.trim().is_empty() {
         return;
     }
     let response = match serde_json::from_str::<Value>(line.trim()) {
@@ -101,6 +329,30 @@ fn handle_connection(mut stream: UnixStream) {
     let _ = stream.write_all(text.as_bytes());
     let _ = stream.write_all(b"\n");
     let _ = stream.flush();
+}
+
+fn caller_has_write_auth(req: &Map<String, Value>) -> bool {
+    if let Some(agent_tok) = req
+        .get("agent_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(expected) = read_broker_agent_token() {
+            if constant_time_eq(agent_tok.as_bytes(), expected.as_bytes()) {
+                return true;
+            }
+        }
+    }
+    if let Some(grant_tok) = req
+        .get("write_grant")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if verify_write_grant(grant_tok) {
+            return true;
+        }
+    }
+    false
 }
 
 fn handle_request(req: &Map<String, Value>) -> Value {
@@ -125,7 +377,9 @@ fn handle_request(req: &Map<String, Value>) -> Value {
                     }
                 }
             }
-            let result = handle_http_mcp(server, method, &headers, body, timeout_ms);
+            let has_write_auth = caller_has_write_auth(req);
+            let result =
+                handle_http_mcp(server, method, &headers, body, timeout_ms, has_write_auth);
             core::append_log(json!({
                 "kind": "broker",
                 "action": "http_mcp",
@@ -147,6 +401,7 @@ fn handle_http_mcp(
     req_headers: &[(String, String)],
     body: &str,
     timeout_ms: u64,
+    has_write_auth: bool,
 ) -> Result<Value, String> {
     if method != "POST" {
         return Err(format!(
@@ -154,9 +409,24 @@ fn handle_http_mcp(
         ));
     }
     let spec = mcp::load(server)?;
+    if !spec.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
+        return Err(format!("server {server:?} is disabled"));
+    }
     if mcp::check_transport(&spec)? != "http" {
         return Err(format!("server {server:?} is not an HTTP MCP server"));
     }
+    let is_tools_list = if !has_write_auth {
+        check_readonly_rpc_allowed(server, &spec, body)?
+    } else {
+        serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|v| {
+                v.get("method")
+                    .and_then(Value::as_str)
+                    .map(|m| m == "tools/list")
+            })
+            .unwrap_or(false)
+    };
     let url = spec
         .get("url")
         .and_then(Value::as_str)
@@ -329,6 +599,9 @@ fn handle_http_mcp(
         resp.text()
             .map_err(|e| format!("broker upstream body read failed: {e}"))?
     };
+    if is_tools_list && (200..300).contains(&status) {
+        cache_tools_list_annotations(server, &content_type, &text);
+    }
     Ok(json!({
         "ok": true,
         "status": status,
@@ -345,6 +618,9 @@ fn send_request(socket: &Path, req: &Value, timeout: Duration) -> Result<Value, 
             socket.display()
         )
     })?;
+    if peer_uid(&stream) != Some(unsafe { libc::geteuid() as u32 }) {
+        return Err("credential broker peer uid mismatch".to_string());
+    }
     let wait = timeout.saturating_add(Duration::from_secs(5));
     let _ = stream.set_read_timeout(Some(wait));
     let _ = stream.set_write_timeout(Some(wait));
@@ -385,24 +661,37 @@ pub fn http_mcp_request(
     headers: &[(String, String)],
     body: &str,
     timeout: Duration,
+    role: &BrokerRole,
 ) -> Result<BrokerHttpResponse, String> {
     let mut hdr_map = Map::new();
     for (k, v) in headers {
         hdr_map.insert(k.clone(), json!(v));
     }
     let timeout_ms = timeout.as_millis().min(130_000) as u64;
-    let resp = send_request(
-        socket,
-        &json!({
-            "op": "http_mcp",
-            "server": server,
-            "method": method,
-            "headers": Value::Object(hdr_map),
-            "body": body,
-            "timeout_ms": timeout_ms,
-        }),
-        timeout,
-    )?;
+    let mut payload = json!({
+        "op": "http_mcp",
+        "server": server,
+        "method": method,
+        "headers": Value::Object(hdr_map),
+        "body": body,
+        "timeout_ms": timeout_ms,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        match role {
+            BrokerRole::ReadOnly => {}
+            BrokerRole::Agent => {
+                if let Some(tok) = read_broker_agent_token() {
+                    obj.insert("agent_token".to_string(), json!(tok));
+                }
+            }
+            BrokerRole::WriteGrant(tok) => {
+                if !tok.is_empty() {
+                    obj.insert("write_grant".to_string(), json!(tok));
+                }
+            }
+        }
+    }
+    let resp = send_request(socket, &payload, timeout)?;
     if resp.get("ok").and_then(Value::as_bool) != Some(true) {
         return Err(resp
             .get("error")
@@ -490,6 +779,11 @@ fn serve_inner(socket: &Path) -> Result<(), String> {
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("cannot set broker socket nonblocking: {e}"))?;
+    let mut tok_bytes = [0u8; 32];
+    getrandom::getrandom(&mut tok_bytes).map_err(|e| format!("RNG error: {e}"))?;
+    let tok_path = broker_token_path();
+    core::write_text_atomic(&tok_path, &format!("{}\n", hex::encode(tok_bytes)), 0o600)
+        .map_err(|e| format!("cannot write broker token {}: {e}", tok_path.display()))?;
     install_signal_handlers();
     println!(
         "okron credential broker listening on unix://{}",
@@ -510,10 +804,10 @@ fn serve_inner(socket: &Path) -> Result<(), String> {
                         s.write_all(b"{\"ok\":false,\"error\":\"too many broker connections\"}\n");
                     continue;
                 }
-                let counter = active.clone();
+                let guard = ActiveConnGuard(active.clone());
                 thread::spawn(move || {
+                    let _conn_guard = guard;
                     handle_connection(stream);
-                    counter.fetch_sub(1, Ordering::SeqCst);
                 });
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -522,6 +816,7 @@ fn serve_inner(socket: &Path) -> Result<(), String> {
             Err(_) => thread::sleep(Duration::from_millis(20)),
         }
     }
+    let _ = fs::remove_file(&tok_path);
     let _ = fs::remove_file(socket);
     Ok(())
 }

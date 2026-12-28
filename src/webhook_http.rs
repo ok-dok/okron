@@ -691,7 +691,7 @@ fn handle_connection(
     };
 
     let (method, path, parsed_headers) = {
-        let mut hdrs = [httparse::EMPTY_HEADER; 64];
+        let mut hdrs = [httparse::EMPTY_HEADER; 128];
         let mut req = httparse::Request::new(&mut hdrs);
         match req.parse(&raw[..header_end]) {
             Ok(httparse::Status::Complete(_)) => {
@@ -713,9 +713,10 @@ fn handle_connection(
             }
         }
     };
+    let route_path = path.split('?').next().unwrap_or(path.as_str());
 
     if method == "GET" {
-        match path.as_str() {
+        match route_path {
             "/healthz" => {
                 let (queued, running, terminal) = queue.counts().unwrap_or((0, 0, 0));
                 let body = serde_json::to_string(&serde_json::json!({
@@ -772,7 +773,7 @@ fn handle_connection(
         return;
     }
 
-    let Some(job) = path.strip_prefix("/webhook/") else {
+    let Some(job) = route_path.strip_prefix("/webhook/") else {
         write_json_response(&mut stream, 404, "not_found");
         return;
     };

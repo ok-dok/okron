@@ -99,9 +99,7 @@ ACP 的提示词**不进入 argv**；`--args` 中出现 `{{prompt}}` 会在注�
 | 裸条目 | kind 或工具标题/名字 | `apply_patch`、`execute` |
 | `*` | 全部 | 只有明确信任时才用 |
 
-命令字段优先读取 `toolCall.rawInput.command` / `cmd` / `shellCommand` /
-`argv`；如果 Provider 没有提供，则尝试从标题中的
-`Run command: ...` 部分提取。`command:<glob>` **只匹配 `kind=execute` 的执行类请求**（区分大小写），不会因编辑类请求携带命令文本而误批；`kind:` 与 `tool:` 匹配忽略大小写。当 Provider 显式提供 `toolCall.name`（例如 OpenCode 发送 `name="write", title="apply_patch"`）时，`tool:<glob>` 与裸工具名只匹配工具名而不匹配标题，防止目标文件名绕过白名单；仅当 Provider 未提供 `toolCall.name` 时才回退匹配标题。
+命令字段仅读取 `toolCall.rawInput.command` / `cmd` / `shellCommand` / `argv`（对象含 `args`/`arguments` 时自动拼接）；非空未知 `rawInput` 不得回退解析标题。`command:<glob>` **只匹配 `kind=execute` 的执行类请求**（区分大小写），不会回退匹配 `title`，并会拒绝引号外 shell 串联/重定向/扩展元字符（`; & | ` $ < > ( )`）、双引号内未转义 `$`/`` ` ``、换行/NUL 与未闭合引号。`kind:` 与 `tool:` 匹配忽略大小写。当 Provider 显式提供 `toolCall.name`（例如 OpenCode 发送 `name="write", title="apply_patch"`）时，`tool:<glob>` 与裸工具名只匹配工具名而不匹配标题，防止目标文件名绕过白名单；仅当 Provider 未提供 `toolCall.name` 时才回退匹配标题。除 `bypass` 策略外，批准选项严格限定为 `allow_once`（不会选中 `allow_always`）。
 
 白名单只对 `auto` 和 `write` 生效；`permission_policy=read` 或 `bypass` 时
 配置非空白名单会在注册/加载时被拒绝，避免产生“以为被限制了”的假象。
@@ -143,7 +141,7 @@ Provider 侧审批（`permission_mode`，例如 `default` / `acceptEdits`），�
 执行模式分两种：
 
 1. **`tick` / `job run`（ephemeral）**：每次执行独立启动、握手、执行并回收 Provider，不留常驻进程。
-2. **`webhook serve`（resident）**：每个 Webhook 任务按「Agent 配置 + 工作目录 + Hub 配置」计算指纹，串行复用常驻 `AcpRunner`（`session_action=reused`），并在 `$OKRON_HOME/state/webhook/<job>.json` 记录检查点。进程重启或 Provider 异常退出后，仅当 `initialize` 返回 `agentCapabilities.loadSession=true` 时调用 `session/load` 恢复（`loaded`）；不支持或加载失败时自动回退 `session/new`（`fallback`）并写审计日志，且绝不自动重放结果未知的在途提示词。加载期间回放的历史消息不会混入新一轮输出。
+2. **`webhook serve`（resident）**：每个 Webhook 任务按「未展开每轮变化字段（`run_id`、`gate_context`）的静态 Agent 配置 + 工作目录 + Hub 配置 + 已启用 MCP 注册表摘要」计算指纹，串行复用常驻 `AcpRunner`（`session_action=reused`），并在 `$OKRON_HOME/internal/webhook/<job>.json` 记录检查点（兼容读取旧 `state/webhook/<job>.json`）。进程重启或 Provider 异常退出后，仅当 `initialize` 返回 `agentCapabilities.loadSession=true` 时调用 `session/load` 恢复（`loaded`）；不支持或加载失败时自动回退 `session/new`（`fallback`）并写审计日志，且绝不自动重放结果未知的在途提示词。加载期间回放的历史消息不会混入新一轮输出。
 
 ## 流式进度与附件
 

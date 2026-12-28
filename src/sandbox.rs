@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -201,16 +201,48 @@ fn status_for(scope: Scope) -> Value {
     }
 }
 
-/// `okron sandbox status` 输出：顶层保留 gate 字段（兼容），新增 `hook` 对象。
+/// `okron sandbox status` 输出：顶层保留 gate 字段（兼容），新增 `hook` 对象；顶层 `ok` 为两者逻辑与。
 pub fn status_json() -> Value {
     let gate = status_for(Scope::Gate);
     let hook = status_for(Scope::Hook);
+    let gate_ok = gate.get("ok").and_then(Value::as_bool) == Some(true);
+    let hook_ok = hook.get("ok").and_then(Value::as_bool) == Some(true);
     let mut map = match gate {
         Value::Object(map) => map,
         _ => serde_json::Map::new(),
     };
+    map.insert("ok".to_string(), json!(gate_ok && hook_ok));
     map.insert("hook".to_string(), hook);
     Value::Object(map)
+}
+
+fn validate_no_symlink(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("sandbox refused symlink path {}", path.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("cannot inspect {}: {err}", path.display())),
+    }
+}
+
+fn validate_home_paths(home: &Path) -> Result<(), String> {
+    validate_no_symlink(home)?;
+    for name in [
+        "state",
+        "secrets",
+        "internal",
+        "run",
+        "locks",
+        "log.jsonl",
+        "log.jsonl.1",
+        "log.jsonl.2",
+        "log.jsonl.3",
+    ] {
+        validate_no_symlink(&home.join(name))?;
+    }
+    Ok(())
 }
 
 fn canonical_ish(path: &Path) -> PathBuf {
@@ -233,24 +265,33 @@ fn sbpl_escape(path: &Path) -> String {
         .replace('\r', "\\r")
 }
 
+fn broker_socket_if_present() -> Option<PathBuf> {
+    let sock = core::broker_socket().unwrap_or_else(crate::broker::default_socket_path);
+    match fs::symlink_metadata(&sock) {
+        Ok(meta) if meta.file_type().is_socket() => Some(sock),
+        _ => None,
+    }
+}
+
 fn macos_profile(home: &Path) -> String {
+    let raw_home = core::home();
     let home = canonical_ish(home);
     let state = canonical_ish(&home.join("state"));
-    let locks = canonical_ish(&home.join("locks"));
-    let run = canonical_ish(&home.join("run"));
     let log = canonical_ish(&home.join("log.jsonl"));
     let secrets = canonical_ish(&home.join("secrets"));
-    let raw_home = core::home();
     let raw_secrets = raw_home.join("secrets");
+    let internal = canonical_ish(&home.join("internal"));
+    let raw_internal = raw_home.join("internal");
     let tmp = canonical_ish(Path::new("/tmp"));
     let var_tmp = canonical_ish(&env::temp_dir());
 
+    let mut home_deny = vec![format!("(subpath \"{}\")", sbpl_escape(&home))];
+    if raw_home != home {
+        home_deny.push(format!("(subpath \"{}\")", sbpl_escape(&raw_home)));
+    }
+
     let mut write_rules = vec![
-        "(subpath \"/dev\")".to_string(),
-        format!("(subpath \"{}\")", sbpl_escape(&tmp)),
-        format!("(subpath \"{}\")", sbpl_escape(&var_tmp)),
         format!("(subpath \"{}\")", sbpl_escape(&state)),
-        format!("(subpath \"{}\")", sbpl_escape(&locks)),
         format!("(literal \"{}\")", sbpl_escape(&log)),
     ];
     for idx in 1..=3 {
@@ -259,13 +300,23 @@ fn macos_profile(home: &Path) -> String {
             sbpl_escape(&home.join(format!("log.jsonl.{idx}")))
         ));
     }
-    if run.exists() {
-        write_rules.push(format!("(subpath \"{}\")", sbpl_escape(&run)));
+    if let Some(sock) = broker_socket_if_present() {
+        let canon_sock = canonical_ish(&sock);
+        write_rules.push(format!("(literal \"{}\")", sbpl_escape(&canon_sock)));
+        if sock != canon_sock {
+            write_rules.push(format!("(literal \"{}\")", sbpl_escape(&sock)));
+        }
     }
 
-    let mut deny_rules = vec![format!("(subpath \"{}\")", sbpl_escape(&secrets))];
+    let mut deny_rules = vec![
+        format!("(subpath \"{}\")", sbpl_escape(&secrets)),
+        format!("(subpath \"{}\")", sbpl_escape(&internal)),
+    ];
     if raw_secrets != secrets {
         deny_rules.push(format!("(subpath \"{}\")", sbpl_escape(&raw_secrets)));
+    }
+    if raw_internal != internal {
+        deny_rules.push(format!("(subpath \"{}\")", sbpl_escape(&raw_internal)));
     }
     let deny = deny_rules.join(" ");
 
@@ -276,11 +327,22 @@ fn macos_profile(home: &Path) -> String {
 (allow signal (target self))\n\
 (allow sysctl-read)\n\
 (allow mach-lookup)\n\
+(deny mach-lookup\n  \
+  (global-name \"com.apple.xpc.launchd\")\n  \
+  (global-name \"com.apple.coreservices.launchservicesd\")\n  \
+  (global-name \"com.apple.SecurityServer\")\n  \
+  (global-name \"com.apple.securityd.xpc\")\n  \
+  (global-name-prefix \"com.apple.lsd.\")\n)\n\
 (allow network*)\n\
 (allow file-read*)\n\
+(allow file-write*\n  (subpath \"/dev\")\n  (subpath \"{tmp}\")\n  (subpath \"{var_tmp}\")\n)\n\
+(deny file-write* {home_deny})\n\
 (allow file-write*\n  {writes}\n)\n\
 (deny file-read* {deny})\n\
 (deny file-read-metadata {deny})\n",
+        tmp = sbpl_escape(&tmp),
+        var_tmp = sbpl_escape(&var_tmp),
+        home_deny = home_deny.join(" "),
         writes = write_rules.join("\n  "),
         deny = deny,
     )
@@ -288,12 +350,16 @@ fn macos_profile(home: &Path) -> String {
 
 fn touch_log(home: &Path) -> Result<(), String> {
     let path = home.join("log.jsonl");
-    fs::OpenOptions::new()
+    validate_no_symlink(&path)?;
+    let f = fs::OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&path)
-        .map(|_| ())
-        .map_err(|e| format!("cannot prepare {} for sandbox bind: {e}", path.display()))
+        .map_err(|e| format!("cannot prepare {} for sandbox bind: {e}", path.display()))?;
+    let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+    Ok(())
 }
 
 fn bwrap_command(
@@ -303,51 +369,63 @@ fn bwrap_command(
     home: &Path,
 ) -> Result<Command, String> {
     core::ensure_dirs().map_err(|e| format!("cannot prepare okron home: {e}"))?;
+    validate_home_paths(home)?;
     let home = canonical_ish(home);
     let state = canonical_ish(&home.join("state"));
-    let locks = canonical_ish(&home.join("locks"));
-    let run = canonical_ish(&home.join("run"));
     let log = canonical_ish(&home.join("log.jsonl"));
     let secrets = canonical_ish(&home.join("secrets"));
-    fs::create_dir_all(&run).map_err(|e| format!("cannot create run dir: {e}"))?;
-    take_private_dir(&run);
+    let internal = canonical_ish(&home.join("internal"));
     touch_log(&home)?;
 
     let tmp = canonical_ish(Path::new("/tmp"));
     let mut cmd = Command::new(bwrap);
-    cmd.args(["--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev"])
-        .args(["--proc", "/proc"])
-        .arg("--bind")
-        .arg(&tmp)
-        .arg(&tmp);
+    cmd.args([
+        "--die-with-parent",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--new-session",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+    ])
+    .args(["--proc", "/proc"])
+    .arg("--bind")
+    .arg(&tmp)
+    .arg(&tmp);
     let env_tmp = canonical_ish(&env::temp_dir());
     if env_tmp != tmp && env_tmp.is_dir() {
         cmd.arg("--bind").arg(&env_tmp).arg(&env_tmp);
     }
-    cmd.arg("--tmpfs")
+    cmd.arg("--ro-bind")
+        .arg(&home)
+        .arg(&home)
+        .arg("--tmpfs")
         .arg(&secrets)
+        .arg("--tmpfs")
+        .arg(&internal)
         .arg("--bind")
         .arg(&state)
         .arg(&state)
         .arg("--bind")
-        .arg(&locks)
-        .arg(&locks)
-        .arg("--bind")
-        .arg(&run)
-        .arg(&run)
-        .arg("--bind")
         .arg(&log)
-        .arg(&log)
-        .arg("--")
-        .arg(program);
+        .arg(&log);
+    for idx in 1..=3 {
+        let rot = home.join(format!("log.jsonl.{idx}"));
+        if rot.exists() {
+            cmd.arg("--bind").arg(&rot).arg(&rot);
+        }
+    }
+    if let Some(sock) = broker_socket_if_present() {
+        let canon_sock = canonical_ish(&sock);
+        cmd.arg("--bind").arg(&canon_sock).arg(&canon_sock);
+    }
+    cmd.arg("--").arg(program);
     for arg in args {
         cmd.arg(arg);
     }
     Ok(cmd)
-}
-
-fn take_private_dir(path: &Path) {
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
 }
 
 fn wrap_command(scope: Scope, program: &OsStr, args: &[&str]) -> Result<Command, String> {
@@ -360,10 +438,12 @@ fn wrap_command(scope: Scope, program: &OsStr, args: &[&str]) -> Result<Command,
         return Ok(cmd);
     };
     let home = core::home();
+    validate_home_paths(&home)?;
     core::ensure_dirs().map_err(|e| format!("cannot prepare okron home: {e}"))?;
     match backend {
         Backend::SandboxExec => {
             let bin = backend_path(Backend::SandboxExec)?;
+            touch_log(&home)?;
             let profile = macos_profile(&home);
             let mut cmd = Command::new(bin);
             cmd.arg("-p").arg(profile).arg(program);

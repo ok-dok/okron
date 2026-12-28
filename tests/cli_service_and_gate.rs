@@ -226,7 +226,8 @@ fn service_systemd_and_launchd_unit_generation_and_lifecycle() {
     let tick_plist = fs::read_to_string(launchd_dir.join("com.okron.tick.plist")).unwrap();
     let wh_plist = fs::read_to_string(launchd_dir.join("com.okron.webhook.plist")).unwrap();
     assert!(tick_plist.contains("<string>com.okron.tick</string>"));
-    assert!(tick_plist.contains("<integer>60</integer>"));
+    assert!(tick_plist.contains("<key>StartCalendarInterval</key>"));
+    assert!(tick_plist.contains("<key>Second</key><integer>0</integer>"));
     assert!(wh_plist.contains("<string>com.okron.webhook</string>"));
     assert!(wh_plist.contains("<key>KeepAlive</key>"));
 

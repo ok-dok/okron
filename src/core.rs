@@ -21,17 +21,29 @@ static HOME_OVERRIDE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 static THREAD_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
 static HELD_LOCKS: OnceLock<Mutex<HashMap<PathBuf, File>>> = OnceLock::new();
 
+fn normalize_home(path: PathBuf) -> PathBuf {
+    let expanded = expand_tilde(&path);
+    if expanded.is_absolute() {
+        expanded
+    } else {
+        env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(expanded)
+    }
+}
+
 pub fn set_home_override(path: Option<PathBuf>) {
     let lock = HOME_OVERRIDE.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = lock.lock() {
-        if let Some(ref p) = path {
+        let normalized = path.map(normalize_home);
+        if let Some(ref p) = normalized {
             let s = p.to_string_lossy().to_string();
             // SAFETY: set once at CLI startup on main thread before worker threads spawn.
             env::set_var("OKRON_HOME", &s);
             env::set_var("OKCRON_HOME", &s);
             env::set_var("OKDO_HOME", &s);
         }
-        *guard = path;
+        *guard = normalized;
     }
 }
 
@@ -87,7 +99,7 @@ pub fn home() -> PathBuf {
     }
     if let Some(explicit) = env_value("OKRON_HOME") {
         if !explicit.is_empty() {
-            return PathBuf::from(explicit);
+            return normalize_home(PathBuf::from(explicit));
         }
     }
     let base = user_home_dir();
@@ -168,10 +180,26 @@ pub fn on_error_policy() -> String {
 
 pub fn ensure_dirs() -> std::io::Result<()> {
     let root = home();
+    fs::create_dir_all(&root)?;
+    let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
     for sub in [
-        "agents", "mcp", "jobs", "state", "runs", "locks", "gates", "secrets",
+        "agents", "mcp", "jobs", "state", "internal", "runs", "locks", "gates", "secrets",
     ] {
-        fs::create_dir_all(root.join(sub))?;
+        let dir = root.join(sub);
+        fs::create_dir_all(&dir)?;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+    let sentinel = root.join("internal").join(".sentinel");
+    if fs::symlink_metadata(&sentinel).is_err() {
+        if let Ok(mut f) = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&sentinel)
+        {
+            let _ = f.write_all(b"okron\n");
+        }
     }
     Ok(())
 }
@@ -617,7 +645,7 @@ fn defect_path(kind: &str, key: &str) -> PathBuf {
     let safe: String = replaced.chars().take(80).collect();
     let name = if safe.is_empty() { "unknown" } else { &safe };
     home()
-        .join("state")
+        .join("internal")
         .join("defects")
         .join(kind)
         .join(format!("{name}.json"))
@@ -647,7 +675,12 @@ pub fn note_problem(kind: &str, key: &str, problem: &str) {
 }
 
 pub fn clear_problem(kind: &str, key: &str) {
-    let _ = fs::remove_file(defect_path(kind, key));
+    let path = defect_path(kind, key);
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_file() {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 pub fn write_json<T: Serialize + ?Sized>(path: &Path, obj: &T) -> std::io::Result<()> {
@@ -731,15 +764,20 @@ fn get_thread_mutex(name: &str) -> &'static Mutex<()> {
 pub fn file_lock(name: &str) -> FileLockGuard {
     let mutex = get_thread_mutex(name);
     let thread_guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
-    let lock_path = home().join("state").join(format!("{name}.lock"));
+    let lock_path = home()
+        .join("internal")
+        .join("locks")
+        .join(format!("{name}.lock"));
     if let Some(parent) = lock_path.parent() {
         let _ = fs::create_dir_all(parent);
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
     let file = OpenOptions::new()
         .create(true)
         .append(true)
         .read(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&lock_path)
         .ok();
     if let Some(ref f) = file {
@@ -768,7 +806,8 @@ pub fn acquire_lock(name: &str, _stale_s: f64) -> Option<PathBuf> {
         return None;
     }
 
-    for _ in 0..8 {
+    let mut probe_retries = 0u8;
+    for _ in 0..16 {
         let mut file = match OpenOptions::new()
             .read(true)
             .write(true)
@@ -785,6 +824,11 @@ pub fn acquire_lock(name: &str, _stale_s: f64) -> Option<PathBuf> {
         if rc != 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == std::io::ErrorKind::WouldBlock && probe_retries < 3 {
+                probe_retries += 1;
+                std::thread::sleep(Duration::from_millis(2));
                 continue;
             }
             return None;
@@ -828,14 +872,13 @@ pub fn is_locked(name: &str, _stale_s: f64) -> bool {
     }
     let Ok(file) = OpenOptions::new()
         .read(true)
-        .write(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&path)
     else {
         return false;
     };
     let fd = file.as_raw_fd();
-    let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+    let rc = unsafe { libc::flock(fd, libc::LOCK_SH | libc::LOCK_NB) };
     if rc == 0 {
         unsafe {
             libc::flock(fd, libc::LOCK_UN);
@@ -875,46 +918,83 @@ pub fn append_log(mut row: Value) {
         return;
     };
     let line = format!("{serialized}\n");
-    let _guard = file_lock("log");
-    rotate_log(&path);
-    if let Ok(mut f) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&path)
-    {
+    let _guard = get_thread_mutex("log")
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for _ in 0..4 {
+        let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .read(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+        else {
+            return;
+        };
+        let fd = f.as_raw_fd();
+        unsafe {
+            libc::flock(fd, libc::LOCK_EX);
+        }
+        let same_inode = match (f.metadata(), fs::symlink_metadata(&path)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        };
+        if !same_inode {
+            unsafe {
+                libc::flock(fd, libc::LOCK_UN);
+            }
+            continue;
+        }
+        if rotate_log(&path) {
+            unsafe {
+                libc::flock(fd, libc::LOCK_UN);
+            }
+            continue;
+        }
         let _ = f.write_all(line.as_bytes());
+        unsafe {
+            libc::flock(fd, libc::LOCK_UN);
+        }
+        return;
     }
 }
 
-fn rotate_log(path: &Path) {
+fn rotate_log(path: &Path) -> bool {
     let max_bytes = env_int("OKRON_LOG_MAX_BYTES", 5 * 1024 * 1024);
     let keep = env_int("OKRON_LOG_BACKUPS", 3).max(0);
     if max_bytes <= 0 || keep == 0 {
-        return;
+        return false;
     }
-    let size = match fs::metadata(path) {
-        Ok(m) => m.len() as i64,
-        Err(_) => return,
+    let size = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => m.len() as i64,
+        _ => return false,
     };
     if size < max_bytes {
-        return;
+        return false;
+    }
+    if fs::rename(path, path.with_file_name("log.jsonl.1")).is_err() {
+        // Linux bwrap 单文件 bind mount 下 rename 可能返回 EBUSY，跳过轮转继续追加。
+        return false;
     }
     for i in (1..keep).rev() {
         let src = path.with_file_name(format!("log.jsonl.{i}"));
-        if src.exists() {
+        if i == 1 {
+            continue;
+        }
+        if fs::symlink_metadata(&src).is_ok() {
             let dst = path.with_file_name(format!("log.jsonl.{}", i + 1));
             let _ = fs::rename(src, dst);
         }
     }
-    let _ = fs::rename(path, path.with_file_name("log.jsonl.1"));
+    true
 }
 
 // ------------------------------------------------------------------ 写操作标记
 
 fn writes_path(run_id: &str) -> PathBuf {
     home()
-        .join("state")
+        .join("internal")
         .join("writes")
         .join(format!("{run_id}.jsonl"))
 }
@@ -927,6 +1007,7 @@ pub fn mark_write(run_id: Option<&str>, tool: &str) {
     let path = writes_path(rid);
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
     let line = json!({
         "ts": iso(Some(now_epoch_f64())),
@@ -936,6 +1017,7 @@ pub fn mark_write(run_id: Option<&str>, tool: &str) {
         .create(true)
         .append(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&path)
     {
         let _ = writeln!(fh, "{line}");
@@ -1145,6 +1227,16 @@ pub fn parse_iso_local(text: &str) -> Result<DateTime<Local>, String> {
         return Ok(dt.with_timezone(&Local));
     }
     for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f%z",
+        "%Y-%m-%dT%H:%M:%S%z",
+        "%Y-%m-%d %H:%M:%S%.f%z",
+        "%Y-%m-%d %H:%M:%S%z",
+    ] {
+        if let Ok(dt) = DateTime::parse_from_str(s, fmt) {
+            return Ok(dt.with_timezone(&Local));
+        }
+    }
+    for fmt in [
         "%Y-%m-%dT%H:%M:%S%.f",
         "%Y-%m-%dT%H:%M:%S",
         "%Y-%m-%dT%H:%M",
@@ -1152,7 +1244,22 @@ pub fn parse_iso_local(text: &str) -> Result<DateTime<Local>, String> {
         "%Y-%m-%d %H:%M",
     ] {
         if let Ok(naive) = NaiveDateTime::parse_from_str(s, fmt) {
-            if let Some(local_dt) = Local.from_local_datetime(&naive).earliest() {
+            if let Some(local_dt) = Local
+                .from_local_datetime(&naive)
+                .earliest()
+                .or_else(|| Local.from_local_datetime(&naive).latest())
+            {
+                return Ok(local_dt);
+            }
+        }
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        if let Some(naive) = date.and_hms_opt(0, 0, 0) {
+            if let Some(local_dt) = Local
+                .from_local_datetime(&naive)
+                .earliest()
+                .or_else(|| Local.from_local_datetime(&naive).latest())
+            {
                 return Ok(local_dt);
             }
         }
@@ -1178,8 +1285,16 @@ pub fn job_is_due(job: &Map<String, Value>, now: &DateTime<Local>) -> Result<boo
             .and_then(Value::as_i64)
             .unwrap_or(60)
             .max(1) as f64;
+        if last <= 0.0 {
+            return Ok(true);
+        }
         let now_ts = now.timestamp() as f64 + (now.timestamp_subsec_millis() as f64 / 1000.0);
-        return Ok((now_ts - last) >= secs);
+        let elapsed = now_ts - last;
+        if elapsed < -5.0 {
+            return Ok((-elapsed) >= secs);
+        }
+        let threshold = if secs >= 60.0 { secs - 5.0 } else { secs };
+        return Ok(elapsed >= threshold);
     }
     let slot = schedule_slot(job, now)?;
     if job.get("last_slot").and_then(Value::as_str) == Some(slot.as_str()) {

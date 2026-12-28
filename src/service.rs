@@ -73,12 +73,25 @@ fn webhook_configured(home: &Path) -> bool {
     false
 }
 
-fn resolve_components(target: ServiceTarget, home: &Path) -> (bool, bool) {
+fn resolve_components(
+    target: ServiceTarget,
+    action: &str,
+    backend: ServiceBackend,
+    dir: &Path,
+    home: &Path,
+) -> (bool, bool) {
     match target {
         ServiceTarget::All => (true, true),
         ServiceTarget::Tick => (true, false),
         ServiceTarget::Webhook => (false, true),
-        ServiceTarget::Auto => (true, webhook_configured(home)),
+        ServiceTarget::Auto => {
+            let has_installed_wh = matches!(action, "status" | "stop" | "disable" | "restart")
+                && match backend {
+                    ServiceBackend::Systemd => dir.join("okron-webhook.service").exists(),
+                    ServiceBackend::Launchd => dir.join("com.okron.webhook.plist").exists(),
+                };
+            (true, webhook_configured(home) || has_installed_wh)
+        }
     }
 }
 
@@ -110,9 +123,16 @@ fn default_unit_dir(backend: ServiceBackend, system_scope: bool) -> PathBuf {
     }
 }
 
+fn systemd_escape_dq(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%")
+        .replace('$', "$$")
+}
+
 pub fn render_systemd_tick_service(exe: &Path, home: &Path) -> String {
-    let exe_s = exe.display();
-    let home_s = home.display();
+    let exe_s = systemd_escape_dq(&exe.to_string_lossy());
+    let home_s = systemd_escape_dq(&home.to_string_lossy());
     format!(
         "[Unit]\n\
          Description=Okron gate-first scheduled job runner (one-shot tick)\n\
@@ -144,8 +164,8 @@ pub fn render_systemd_webhook_service(
     workers: usize,
     system_scope: bool,
 ) -> String {
-    let exe_s = exe.display();
-    let home_s = home.display();
+    let exe_s = systemd_escape_dq(&exe.to_string_lossy());
+    let home_s = systemd_escape_dq(&home.to_string_lossy());
     let wanted_by = if system_scope {
         "multi-user.target"
     } else {
@@ -188,7 +208,10 @@ pub fn render_launchd_tick_plist(exe: &Path, home: &Path) -> String {
              <string>tick</string>\n\
              <string>--quiet</string>\n\
            </array>\n\
-           <key>StartInterval</key><integer>60</integer>\n\
+           <key>StartCalendarInterval</key>\n\
+           <dict>\n\
+             <key>Second</key><integer>0</integer>\n\
+           </dict>\n\
            <key>RunAtLoad</key><false/>\n\
            <key>EnvironmentVariables</key>\n\
            <dict>\n\
@@ -372,7 +395,9 @@ fn run_launchctl(args: &[String], dry_run: bool, ignore_failure: bool) -> Result
 }
 
 pub fn execute(action: &str, opts: &ServiceOptions) -> Result<(), String> {
-    let _ = core::ensure_dirs();
+    if !opts.dry_run {
+        let _ = core::ensure_dirs();
+    }
     let home = fs::canonicalize(core::home()).unwrap_or_else(|_| core::home());
     let exe = current_exe_path();
     let backend = detect_backend(opts.backend);
@@ -380,7 +405,7 @@ pub fn execute(action: &str, opts: &ServiceOptions) -> Result<(), String> {
         .unit_dir
         .clone()
         .unwrap_or_else(|| default_unit_dir(backend, opts.system_scope));
-    let (want_tick, want_webhook) = resolve_components(opts.target, &home);
+    let (want_tick, want_webhook) = resolve_components(opts.target, action, backend, &dir, &home);
     if !want_tick && !want_webhook {
         return Err("nothing selected for service action".to_string());
     }
@@ -518,7 +543,7 @@ pub fn execute(action: &str, opts: &ServiceOptions) -> Result<(), String> {
                 );
             }
         }
-        (ServiceBackend::Launchd, "enable" | "start") => {
+        (ServiceBackend::Launchd, "enable") => {
             write_unit_files(backend, &dir, &exe, &home, want_tick, want_webhook, opts)?;
             let domain = launchd_domain(opts.system_scope);
             if !skip_os_ctl {
@@ -530,16 +555,53 @@ pub fn execute(action: &str, opts: &ServiceOptions) -> Result<(), String> {
                         continue;
                     }
                     let plist = dir.join(file).to_string_lossy().to_string();
+                    let service_id = format!("{domain}/{label}");
                     let _ = run_launchctl(
-                        &["bootout".to_string(), format!("{domain}/{label}")],
+                        &["enable".to_string(), service_id.clone()],
                         opts.dry_run,
                         true,
                     );
+                    let _ = run_launchctl(&["bootout".to_string(), service_id], opts.dry_run, true);
                     run_launchctl(
                         &["bootstrap".to_string(), domain.clone(), plist],
                         opts.dry_run,
                         false,
                     )?;
+                }
+            }
+            println!("okron service {action} complete (backend=launchd)");
+        }
+        (ServiceBackend::Launchd, "start") => {
+            let missing_any = (want_tick && !dir.join("com.okron.tick.plist").exists())
+                || (want_webhook && !dir.join("com.okron.webhook.plist").exists());
+            if missing_any && !opts.dry_run {
+                write_unit_files(backend, &dir, &exe, &home, want_tick, want_webhook, opts)?;
+            }
+            let domain = launchd_domain(opts.system_scope);
+            if !skip_os_ctl {
+                for (flag, label, file) in [
+                    (want_tick, "com.okron.tick", "com.okron.tick.plist"),
+                    (want_webhook, "com.okron.webhook", "com.okron.webhook.plist"),
+                ] {
+                    if !flag {
+                        continue;
+                    }
+                    let plist = dir.join(file).to_string_lossy().to_string();
+                    let service_id = format!("{domain}/{label}");
+                    let loaded = opts.dry_run
+                        || Command::new("launchctl")
+                            .args(["print", &service_id])
+                            .output()
+                            .map(|o| o.status.success())
+                            .unwrap_or(false);
+                    if !loaded {
+                        run_launchctl(
+                            &["bootstrap".to_string(), domain.clone(), plist],
+                            opts.dry_run,
+                            false,
+                        )?;
+                    }
+                    run_launchctl(&["kickstart".to_string(), service_id], opts.dry_run, false)?;
                 }
             }
             println!("okron service {action} complete (backend=launchd)");
@@ -552,11 +614,16 @@ pub fn execute(action: &str, opts: &ServiceOptions) -> Result<(), String> {
                     (want_webhook, "com.okron.webhook"),
                 ] {
                     if flag {
-                        let _ = run_launchctl(
-                            &["bootout".to_string(), format!("{domain}/{label}")],
-                            opts.dry_run,
-                            true,
-                        );
+                        let service_id = format!("{domain}/{label}");
+                        if action == "disable" && !opts.remove_files {
+                            let _ = run_launchctl(
+                                &["disable".to_string(), service_id.clone()],
+                                opts.dry_run,
+                                true,
+                            );
+                        }
+                        let _ =
+                            run_launchctl(&["bootout".to_string(), service_id], opts.dry_run, true);
                     }
                 }
             }

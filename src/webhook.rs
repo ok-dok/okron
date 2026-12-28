@@ -123,21 +123,19 @@ pub fn init_key(job: Option<&str>) -> Result<PathBuf, String> {
 
 pub fn is_service_running() -> bool {
     let lock_path = core::home().join("locks").join("webhook.serve");
-    if !lock_path.exists() {
-        return false;
-    }
     let Ok(file) = OpenOptions::new()
-        .create(true)
-        .append(true)
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&lock_path)
     else {
         return false;
     };
+    let fd = file.as_raw_fd();
     unsafe {
-        if libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 {
-            return true;
+        if libc::flock(fd, libc::LOCK_SH | libc::LOCK_NB) != 0 {
+            return std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock;
         }
-        let _ = libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        let _ = libc::flock(fd, libc::LOCK_UN);
     }
     false
 }
@@ -287,7 +285,19 @@ impl Dispatcher {
             if self.active.contains_key(&name) {
                 continue;
             }
-            if let Some(ref job) = load_webhook_job(&name) {
+            let job_opt = load_webhook_job(&name);
+            let is_acp_job = job_opt
+                .as_ref()
+                .and_then(|j| j.get("agent"))
+                .and_then(Value::as_str)
+                .and_then(|a| agents::load(a).ok())
+                .and_then(|ag| {
+                    ag.get("protocol")
+                        .and_then(Value::as_str)
+                        .map(|p| p == "acp")
+                })
+                .unwrap_or(false);
+            if let Some(ref job) = job_opt {
                 if !job.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
                     continue;
                 }
@@ -295,31 +305,44 @@ impl Dispatcher {
                     continue;
                 }
             }
-            if !self.runners.contains_key(&name) {
-                if self.runners.len() >= self.workers {
-                    if let Some((oldest, _)) = self.idle.first().cloned() {
-                        self.evict(&oldest);
+            let runner = if is_acp_job {
+                if !self.runners.contains_key(&name) {
+                    if self.runners.len() >= self.workers {
+                        if let Some((oldest, _)) = self.idle.first().cloned() {
+                            self.evict(&oldest);
+                        }
                     }
+                    let state = core::home()
+                        .join("internal")
+                        .join("webhook")
+                        .join(format!("{name}.json"));
+                    let legacy_state = core::home()
+                        .join("state")
+                        .join("webhook")
+                        .join(format!("{name}.json"));
+                    if !state.exists() && legacy_state.is_file() {
+                        if let Some(val) = core::read_json(&legacy_state) {
+                            let _ = core::write_json(&state, &val);
+                        }
+                    }
+                    self.runners.insert(
+                        name.clone(),
+                        Arc::new(Mutex::new(AcpRunner::new(Some(state)))),
+                    );
                 }
-                let state = core::home()
-                    .join("state")
-                    .join("webhook")
-                    .join(format!("{name}.json"));
-                self.runners.insert(
-                    name.clone(),
-                    Arc::new(Mutex::new(AcpRunner::new(Some(state)))),
-                );
-            }
-            self.idle.retain(|(n, _)| n != &name);
+                self.idle.retain(|(n, _)| n != &name);
+                self.runners.get(&name).cloned()
+            } else {
+                None
+            };
 
-            let runner = self.runners.get(&name).unwrap().clone();
             let queue = self.queue.clone();
             let stopping = self.stopping.clone();
             let job_name = name.clone();
             let done = Arc::new(AtomicBool::new(false));
             let done_flag = done.clone();
             let handle = thread::spawn(move || {
-                deliver_job(&queue, &job_name, &runner, &stopping);
+                deliver_job(&queue, &job_name, runner.as_ref(), &stopping);
                 done_flag.store(true, Ordering::SeqCst);
             });
             self.active.insert(name, ActiveTask { done, handle });
@@ -355,7 +378,7 @@ impl Dispatcher {
 fn deliver_job(
     queue: &WebhookQueue,
     name: &str,
-    runner: &Arc<Mutex<AcpRunner>>,
+    runner: Option<&Arc<Mutex<AcpRunner>>>,
     stopping: &Arc<AtomicBool>,
 ) {
     let job_opt = load_webhook_job(name);
@@ -370,12 +393,9 @@ fn deliver_job(
         .and_then(Value::as_str)
         .unwrap_or("queue")
         .to_string();
-    let watermark = if policy == "replace" {
-        queue.latest_pending(name).unwrap_or(0)
-    } else {
-        0
-    };
-    let Ok(events) = queue.claim(name, policy != "queue") else {
+    let Ok((events, watermark)) =
+        queue.claim_for_policy(name, policy != "queue", policy == "replace")
+    else {
         return;
     };
     if events.is_empty() {
@@ -387,7 +407,20 @@ fn deliver_job(
         .collect();
 
     let Some(job) = job_opt else {
-        let _ = queue.finish(name, &ids, "invalid", None);
+        let _ = queue.fail_dead(
+            name,
+            &ids,
+            "invalid",
+            None,
+            "webhook job definition missing or invalid",
+        );
+        core::emit_alert(
+            "webhook_failed",
+            json!({
+                "job": name,
+                "error": "invalid_job",
+            }),
+        );
         return;
     };
 
@@ -430,13 +463,17 @@ fn deliver_job(
                 }
                 None
             };
-            if let Ok(mut guard) = runner.lock() {
-                return guard.call(agent, prompt, Some(values), timeout_s, Some(&interrupt_fn));
+            if let Some(runner_arc) = runner {
+                if let Ok(mut guard) = runner_arc.lock() {
+                    return guard.call(agent, prompt, Some(values), timeout_s, Some(&interrupt_fn));
+                }
+                return json!({"status": "error", "exit": 1, "ms": 0, "stdout": "", "stderr": "runner poisoned"})
+                    .as_object()
+                    .cloned()
+                    .unwrap();
             }
-            return json!({"status": "error", "exit": 1, "ms": 0, "stdout": "", "stderr": "runner poisoned"})
-                .as_object()
-                .cloned()
-                .unwrap();
+            let mut ephemeral = AcpRunner::new(None);
+            return ephemeral.call(agent, prompt, Some(values), timeout_s, Some(&interrupt_fn));
         }
         if policy == "replace" {
             failed_policy_inner.store(true, Ordering::SeqCst);
@@ -461,21 +498,25 @@ fn deliver_job(
         }
         Ok(Some(record)) => {
             if failed_policy.load(Ordering::SeqCst) {
-                let _ = queue.fail_event(
-                    name,
-                    &ids,
-                    "error",
-                    None,
-                    "replace requires an ACP agent",
-                    retry_policy,
-                );
-                core::emit_alert(
-                    "webhook_failed",
-                    json!({
-                        "job": name,
-                        "error": "ValueError",
-                    }),
-                );
+                let became_dead = queue
+                    .fail_event(
+                        name,
+                        &ids,
+                        "error",
+                        None,
+                        "replace requires an ACP agent",
+                        retry_policy,
+                    )
+                    .unwrap_or(false);
+                if became_dead {
+                    core::emit_alert(
+                        "webhook_failed",
+                        json!({
+                            "job": name,
+                            "error": "ValueError",
+                        }),
+                    );
+                }
                 jobs::auto_prune_runs(Some(name));
                 return;
             }
@@ -484,27 +525,46 @@ fn deliver_job(
                 .and_then(Value::as_str)
                 .unwrap_or("error");
             let rid = record.get("run_id").and_then(Value::as_str);
-            if matches!(st, "error" | "timeout") {
+            if st == "interrupted" {
+                let _ = queue.release(name, &ids);
+            } else if matches!(st, "error" | "timeout") {
                 let detail = record
                     .get("stderr_tail")
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(st);
-                let _ = queue.fail_event(name, &ids, st, rid, detail, retry_policy);
+                let became_dead = queue
+                    .fail_event(name, &ids, st, rid, detail, retry_policy)
+                    .unwrap_or(false);
+                if became_dead {
+                    core::emit_alert(
+                        "webhook_failed",
+                        json!({
+                            "job": name,
+                            "run_id": rid,
+                            "status": st,
+                            "error": core::truncate_head_chars(detail, 200),
+                        }),
+                    );
+                }
             } else {
                 let _ = queue.finish(name, &ids, st, rid);
             }
             jobs::auto_prune_runs(Some(name));
         }
         Err(_) => {
-            let _ = queue.fail_event(name, &ids, "error", None, "RuntimeError", retry_policy);
-            core::emit_alert(
-                "webhook_failed",
-                json!({
-                    "job": name,
-                    "error": "RuntimeError",
-                }),
-            );
+            let became_dead = queue
+                .fail_event(name, &ids, "error", None, "RuntimeError", retry_policy)
+                .unwrap_or(false);
+            if became_dead {
+                core::emit_alert(
+                    "webhook_failed",
+                    json!({
+                        "job": name,
+                        "error": "RuntimeError",
+                    }),
+                );
+            }
             jobs::auto_prune_runs(Some(name));
         }
     }
@@ -583,6 +643,7 @@ pub fn serve(port: i64, workers: i64, secret_file: Option<&str>) -> Result<(), S
         .create(true)
         .append(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&lock_path)
         .map_err(|e| format!("cannot open webhook lock {}: {e}", lock_path.display()))?;
     unsafe {

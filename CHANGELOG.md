@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 1.0.2 — 2026-12-29
+
+### 安全边界加固（阶段 0 / P0 止血）
+
+- **沙箱与引擎内部状态隔离**：新增 `$OKRON_HOME/internal/`（`0700`，沙箱内禁止读写），迁入 `internal/gates/`、`internal/webhook/`、`internal/defects/`、`internal/writes/`、`internal/locks/`、`internal/.sentinel`、`internal/broker.token` 与临时写授权 `internal/grants/`（保留 `$OKRON_HOME/state/` 作为 `GATE_STATE` 可写草稿区并兼容读取旧状态）。强制目录 `0700`、敏感/日志文件 `0600`、`O_NOFOLLOW` 并拒绝软链；修复 `$OKRON_HOME` 位于 `/tmp` 或 `$TMPDIR` 下时的只读重锁；移除沙箱对 `locks/`、`run/` 目录级可写权限（仅按需放行单文件 `broker.sock`）；收敛 macOS `mach-lookup`；为 Linux `bwrap` 补齐 `--unshare-pid --unshare-ipc --new-session` 与轮转日志绑定；修复 `sandbox status` 顶层 `ok` 与退出码；补充 `sampling` 沙箱失败 `hook_failed` 审计。
+- **Broker 与 `okron call` 写保护闭环**：`okron call` 结合 `internal/.sentinel`、`OKRON_IN_GATE` 与一次性 `OKRON_WRITE_GRANT` 阻断 `env -u OKRON_JOB` 绕过；Broker 新增客户端 `peer_uid` 校验、`ActiveConnGuard` RAII 守卫、5s 请求行读取截止时间、禁用服务拒绝，并对无写授权请求强制单对象 JSON-RPC、只读方法白名单及工具级只读拦截。
+- **ACP 权限与常驻会话修复**：`command:<glob>` 禁回退 `title` 并拦截引号外 shell 元字符、双引号内命令替换、换行/NUL 与未闭合引号；拼接 `rawInput.command` + `args`；非空未知 `rawInput` 禁回退 `title`；无 `kind` 且带命令或执行工具名时拒绝 `read:title`；非 `bypass` 严格限定 `allow_once`；常驻 `AcpRunner` 指纹忽略每轮变化的 `run_id`/`gate_context` 并纳入已启用 MCP 注册表摘要；致命错误清理检查点并按 `Arc::ptr_eq` 注销对应 `Turn`。
+- **MCP 只读判定、Hub 与 OAuth 安全**：`tool_is_read_only` 改为 `destructiveHint` 优先、不剥原始 `__`、先按 `camelCase`/缩略词切词、扩充写词并默认保守归写；Hub 全部告警统一走 `core::emit_alert`、重连重建索引后重检 `cat.blocked`、`resources/read` 未知 URI 仅按匹配 `resourceTemplates` 前缀转发；OAuth 非回环强制 `https://`、阻断私网/回环 SSRF、校验 RFC 9728 `resource` 与 RFC 8414 `issuer`、`bearer_token` 刷新锁定缓存 `token_url`、校验 `getrandom`/`redirect_uri`/`open_browser` scheme，并修复 PKCE 回调阻塞模式与 `/favicon.ico` 预连接容错。
+
+### 可靠性、丢数据修复与 CLI/CI 门禁
+
+- **Webhook 队列与调度**：SQLite 启用 WAL；正常停机 `interrupted` 通过 `release()` 退回 `queued`（保留 `payload` 并回退 `attempts`），崩溃 `recover()` 保留 `payload`；`prune` 显式保护 `dead` 与未清空 `payload` 的 `interrupted`；`retry` 支持重放两者；任务缺失时记 `invalid` 死信保留 `payload`；耗尽重试进入 `dead` 时补发 `webhook_failed` 告警；仅对 ACP 任务创建常驻 `AcpRunner`；修复 `replace` 积压水位；HTTP 剥离 `?query` 并将 header 数组扩至 128。
+- **调度、门控、服务与时间戳**：`is_locked` 与 `webhook::is_service_running` 改为只读 `LOCK_SH` 探测并配合 `acquire_lock` 短重试消除撞车；`every Nm`（`>=60s`）允许 5s 抖动容差并处理时钟回拨；`launchd` tick 改为 `StartCalendarInterval`（`Second=0`）整分对齐；校验 `jobs/` 文件名与 `name` 一致；手工 `job run` 不污染 cron `last_slot`；`--force` 不递增门控跳过计数；断路器 `budget` 恢复清零并修复 `opened` 跃迁判定；`okron check` 默认注入 `GATE_DRY_RUN=1` 阻止内置模板写盘污染；`service.rs` 补齐 `systemd` 转义、macOS `start` 不覆盖自定义配置、`disable` 调 `launchctl disable`、`--dry-run` 不建目录及 `--target auto` 识别已装 webhook 单元；`parse_iso_local` 统一支持 `+0800` 与 `YYYY-MM-DD`。
+- **CLI 与 CI**：`--filter-*`/`--exclude-*`（除评论关键字外）支持 `value_delimiter = ','`；修正 `okron agent -h` 示例与策略帮助文案；GitHub Actions `ci.yml` / `release.yml` 与 `codeup-flow.yml` 补齐测试与 `openspec validate --all --strict` 门禁。
+
 ### 钩子命令可选沙箱（P0 安全边界扩展）
 
 - **`hook_sandbox` 配置**：新增 `hook_sandbox=off|auto|sandbox-exec|bwrap`（环境变量 `OKRON_HOOK_SANDBOX` 可覆盖，默认 `off`），把 `alert_command`、`notify_command`、`sampling_command` 纳入与门控相同的 macOS `sandbox-exec` / Linux `bwrap` 文件边界：禁读 `secrets/`、禁止改写定义/配置，仅允许写 `state/`、`locks/`、`run/`、`log.jsonl` 与临时目录，保留网络与子进程。

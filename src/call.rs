@@ -1,6 +1,6 @@
 //! 门控侧一次性 MCP 调用（`okron call`）：工具级只读默认、双重写授权保护、输出截断与调用审计。
 
-use crate::{core, hub, jobs, mcp};
+use crate::{broker, core, hub, jobs, mcp};
 use serde_json::{json, Map, Value};
 use std::time::{Duration, Instant};
 
@@ -9,16 +9,51 @@ pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_REFUSED: i32 = 2;
 pub const EXIT_TIMEOUT: i32 = 3;
 
-fn task_grant() -> Option<bool> {
-    let job = core::env_value("OKRON_JOB").filter(|s| !s.is_empty())?;
-    match jobs::load(&job) {
-        Ok(spec) => Some(
-            spec.get("allow_write")
+fn is_sandbox_restricted() -> bool {
+    let home = core::home();
+    home.join("jobs").is_dir() && !home.join("internal").join(".sentinel").is_file()
+}
+
+fn task_grant() -> (Option<bool>, broker::BrokerRole) {
+    let restricted = is_sandbox_restricted();
+    if let Some(grant_tok) = core::env_value("OKRON_WRITE_GRANT").filter(|s| !s.is_empty()) {
+        if !broker::is_valid_grant_format(&grant_tok) {
+            return (Some(false), broker::BrokerRole::ReadOnly);
+        }
+        if !restricted {
+            if broker::verify_write_grant(&grant_tok) {
+                return (Some(true), broker::BrokerRole::WriteGrant(grant_tok));
+            }
+            return (Some(false), broker::BrokerRole::ReadOnly);
+        }
+        if core::broker_socket().is_some() {
+            // 沙箱内无法读取 internal/grants/，交由宿主机 Broker 做权威核验。
+            return (Some(true), broker::BrokerRole::WriteGrant(grant_tok));
+        }
+        return (Some(false), broker::BrokerRole::ReadOnly);
+    }
+    if restricted {
+        return (Some(false), broker::BrokerRole::ReadOnly);
+    }
+    if let Some(job) = core::env_value("OKRON_JOB").filter(|s| !s.is_empty()) {
+        let allowed = match jobs::load(&job) {
+            Ok(spec) => spec
+                .get("allow_write")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-        ),
-        Err(_) => Some(false),
+            Err(_) => false,
+        };
+        let role = if allowed {
+            broker::BrokerRole::Agent
+        } else {
+            broker::BrokerRole::ReadOnly
+        };
+        return (Some(allowed), role);
     }
+    if std::env::var_os("OKRON_IN_GATE").is_some() {
+        return (Some(false), broker::BrokerRole::ReadOnly);
+    }
+    (None, broker::BrokerRole::Agent)
 }
 
 fn serialize_result(raw: &Value) -> Value {
@@ -230,7 +265,7 @@ pub fn execute(
         .get("read_only")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let grant = task_grant();
+    let (grant, role) = task_grant();
     let grant_msg = format!(
         "job {:?} does not declare allow_write=true",
         job.as_deref().unwrap_or("")
@@ -260,7 +295,12 @@ pub fn execute(
         EXIT_TIMEOUT
     };
 
-    let session = match hub::McpSession::connect(&spec, budget) {
+    let session_role = if allow_write && grant != Some(false) {
+        role
+    } else {
+        broker::BrokerRole::ReadOnly
+    };
+    let session = match hub::McpSession::connect_with_role(&spec, budget, session_role) {
         Ok(s) => s,
         Err(err) => {
             if err == "timeout" || started.elapsed() >= budget {

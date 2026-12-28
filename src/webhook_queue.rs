@@ -111,6 +111,8 @@ impl WebhookQueue {
             path: path.to_path_buf(),
         };
         let conn = q.connect().map_err(|e| e.to_string())?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+            .map_err(|e| format!("cannot enable WAL on webhook queue: {e}"))?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS events (
                 seq INTEGER PRIMARY KEY,
@@ -297,9 +299,19 @@ impl WebhookQueue {
     }
 
     pub fn claim(&self, job: &str, merge: bool) -> Result<Vec<Value>, WebhookQueueError> {
+        self.claim_for_policy(job, merge, false)
+            .map(|(events, _)| events)
+    }
+
+    pub fn claim_for_policy(
+        &self,
+        job: &str,
+        merge: bool,
+        replace: bool,
+    ) -> Result<(Vec<Value>, i64), WebhookQueueError> {
         let conn = self.connect()?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
-        let res: Result<Vec<Value>, WebhookQueueError> = (|| {
+        let res: Result<(Vec<Value>, i64), WebhookQueueError> = (|| {
             let running: Option<i64> = conn
                 .query_row(
                     "SELECT 1 FROM events WHERE job = ?1 AND status = 'running' LIMIT 1",
@@ -308,52 +320,113 @@ impl WebhookQueue {
                 )
                 .optional()?;
             if running.is_some() {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), 0));
             }
 
-            let limit = if merge { MAX_BATCH_EVENTS } else { 1 } as i64;
             let now = core::now_epoch_f64();
-            let mut stmt = conn.prepare(
-                "SELECT seq, id, event_type, payload FROM events
-                 WHERE job = ?1 AND status = 'queued'
-                   AND (next_retry_at IS NULL OR next_retry_at <= ?2)
-                 ORDER BY seq LIMIT ?3",
-            )?;
-            let fetched: Vec<(i64, String, Option<String>, String)> = stmt
-                .query_map(params![job, now, limit], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, Option<String>>(3)?
-                            .unwrap_or_else(|| "{}".to_string()),
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
+            let fetched: Vec<(i64, String, Option<String>, String)> = if replace {
+                let mut stmt = conn.prepare(
+                    "SELECT seq, id, event_type, payload FROM events
+                     WHERE job = ?1 AND status = 'queued'
+                       AND (next_retry_at IS NULL OR next_retry_at <= ?2)
+                     ORDER BY seq ASC",
+                )?;
+                let rows = stmt
+                    .query_map(params![job, now], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<String>>(3)?
+                                .unwrap_or_else(|| "{}".to_string()),
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            } else {
+                let limit = if merge { MAX_BATCH_EVENTS } else { 1 } as i64;
+                let mut stmt = conn.prepare(
+                    "SELECT seq, id, event_type, payload FROM events
+                     WHERE job = ?1 AND status = 'queued'
+                       AND (next_retry_at IS NULL OR next_retry_at <= ?2)
+                     ORDER BY seq LIMIT ?3",
+                )?;
+                let rows = stmt
+                    .query_map(params![job, now, limit], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<String>>(3)?
+                                .unwrap_or_else(|| "{}".to_string()),
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
 
             let mut events: Vec<Value> = Vec::new();
             let mut sequences: Vec<i64> = Vec::new();
             let mut bytes_used = b"{\"events\":[]}".len();
 
-            for (seq, id, ev_type, raw_payload) in fetched {
-                let parsed: Value =
-                    serde_json::from_str(&raw_payload).unwrap_or_else(|_| json!({}));
-                let mut ev = Map::new();
-                ev.insert("id".to_string(), json!(id));
-                ev.insert("payload".to_string(), parsed);
-                if let Some(et) = ev_type.filter(|s| !s.is_empty()) {
-                    ev.insert("event".to_string(), json!(et));
+            if replace {
+                // 积压超过单批上限时，从最新事件往前取满一批，旧积压标记为 replaced。
+                for (seq, id, ev_type, raw_payload) in fetched.iter().rev() {
+                    if events.len() >= MAX_BATCH_EVENTS {
+                        break;
+                    }
+                    let parsed: Value =
+                        serde_json::from_str(raw_payload).unwrap_or_else(|_| json!({}));
+                    let mut ev = Map::new();
+                    ev.insert("id".to_string(), json!(id));
+                    ev.insert("payload".to_string(), parsed);
+                    if let Some(et) = ev_type.as_deref().filter(|s| !s.is_empty()) {
+                        ev.insert("event".to_string(), json!(et));
+                    }
+                    let ev_val = Value::Object(ev);
+                    let encoded_len = serde_json::to_string(&ev_val).map(|s| s.len()).unwrap_or(0);
+                    bytes_used += encoded_len + usize::from(!events.is_empty());
+                    if bytes_used > MAX_BATCH_BYTES && !events.is_empty() {
+                        break;
+                    }
+                    events.push(ev_val);
+                    sequences.push(*seq);
                 }
-                let ev_val = Value::Object(ev);
-                let encoded_len = serde_json::to_string(&ev_val).map(|s| s.len()).unwrap_or(0);
-                bytes_used += encoded_len + usize::from(!events.is_empty());
-                if bytes_used > MAX_BATCH_BYTES {
-                    break;
+                events.reverse();
+                sequences.reverse();
+                let claimed_set: std::collections::HashSet<i64> =
+                    sequences.iter().copied().collect();
+                for (seq, _, _, _) in &fetched {
+                    if !claimed_set.contains(seq) {
+                        conn.execute(
+                            "UPDATE events SET status = 'replaced', payload = NULL, updated_at = ?1
+                             WHERE seq = ?2 AND status = 'queued'",
+                            params![now, seq],
+                        )?;
+                    }
                 }
-                events.push(ev_val);
-                sequences.push(seq);
+            } else {
+                for (seq, id, ev_type, raw_payload) in fetched {
+                    let parsed: Value =
+                        serde_json::from_str(&raw_payload).unwrap_or_else(|_| json!({}));
+                    let mut ev = Map::new();
+                    ev.insert("id".to_string(), json!(id));
+                    ev.insert("payload".to_string(), parsed);
+                    if let Some(et) = ev_type.filter(|s| !s.is_empty()) {
+                        ev.insert("event".to_string(), json!(et));
+                    }
+                    let ev_val = Value::Object(ev);
+                    let encoded_len = serde_json::to_string(&ev_val).map(|s| s.len()).unwrap_or(0);
+                    bytes_used += encoded_len + usize::from(!events.is_empty());
+                    if bytes_used > MAX_BATCH_BYTES {
+                        break;
+                    }
+                    events.push(ev_val);
+                    sequences.push(seq);
+                }
             }
 
+            let max_seq = sequences.iter().copied().max().unwrap_or(0);
             let now = core::now_epoch_f64();
             for seq in sequences {
                 conn.execute(
@@ -362,7 +435,7 @@ impl WebhookQueue {
                     params![now, seq],
                 )?;
             }
-            Ok(events)
+            Ok((events, max_seq))
         })();
 
         match res {
@@ -435,10 +508,14 @@ impl WebhookQueue {
     ) -> Result<(), WebhookQueueError> {
         conn.execute(
             "DELETE FROM events
-             WHERE job = ?1 AND status NOT IN ('queued', 'running')
+             WHERE job = ?1
+               AND status NOT IN ('queued', 'running', 'dead')
+               AND NOT (status = 'interrupted' AND payload IS NOT NULL)
                AND seq NOT IN (
                    SELECT seq FROM events
-                   WHERE job = ?2 AND status NOT IN ('queued', 'running')
+                   WHERE job = ?2
+                     AND status NOT IN ('queued', 'running', 'dead')
+                     AND NOT (status = 'interrupted' AND payload IS NOT NULL)
                    ORDER BY seq DESC LIMIT ?3
                )",
             params![job, job, cap as i64],
@@ -467,9 +544,11 @@ impl WebhookQueue {
                 jitter_s: 0.0,
             },
         )
+        .map(|_| ())
     }
 
     /// 记录失败：未超过 `auto_retries` 时带指数退避 + 随机抖动重新排队，否则进入 `dead` 死信。
+    /// 返回是否有事件耗尽重试并实际进入 `dead`。
     pub fn fail_event(
         &self,
         job: &str,
@@ -478,11 +557,12 @@ impl WebhookQueue {
         run_id: Option<&str>,
         error: &str,
         policy: RetryPolicy,
-    ) -> Result<(), WebhookQueueError> {
+    ) -> Result<bool, WebhookQueueError> {
         let now = core::now_epoch_f64();
         let err_text = core::truncate_head_chars(&format!("{status}: {error}"), 500);
         let conn = self.connect()?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
+        let mut became_dead = false;
         let res: Result<(), WebhookQueueError> = (|| {
             for event_id in ids {
                 let attempts: Option<i64> = conn
@@ -507,12 +587,15 @@ impl WebhookQueue {
                         params![run_id, now, err_text, next_retry, job, event_id],
                     )?;
                 } else {
-                    conn.execute(
+                    let changed = conn.execute(
                         "UPDATE events SET status = 'dead', run_id = ?1, updated_at = ?2,
                          last_error = ?3, next_retry_at = NULL
                          WHERE job = ?4 AND id = ?5 AND status = 'running'",
                         params![run_id, now, err_text, job, event_id],
                     )?;
+                    if changed > 0 {
+                        became_dead = true;
+                    }
                 }
             }
             Self::prune_terminal_in_tx(&conn, job, MAX_TERMINAL_PER_JOB)?;
@@ -521,7 +604,7 @@ impl WebhookQueue {
         match res {
             Ok(()) => {
                 conn.execute_batch("COMMIT")?;
-                Ok(())
+                Ok(became_dead)
             }
             Err(err) => {
                 let _ = conn.execute_batch("ROLLBACK");
@@ -530,7 +613,7 @@ impl WebhookQueue {
         }
     }
 
-    /// 将 dead 事件重新入队等待执行（保留原 payload，attempts 在下次 claim 时累加）。
+    /// 将 dead 或仍保留 payload 的 interrupted 事件重新入队等待执行。
     pub fn retry(&self, job: Option<&str>, event_id: &str) -> Result<usize, WebhookQueueError> {
         if !event_id_re().is_match(event_id) {
             return Err(WebhookQueueError::Invalid("invalid event id".to_string()));
@@ -543,14 +626,16 @@ impl WebhookQueue {
                 conn.execute(
                     "UPDATE events SET status = 'queued', last_error = NULL,
                      next_retry_at = NULL, updated_at = ?1
-                     WHERE job = ?2 AND id = ?3 AND status = 'dead'",
+                     WHERE job = ?2 AND id = ?3
+                       AND status IN ('dead', 'interrupted') AND payload IS NOT NULL",
                     params![now, j, event_id],
                 )?
             } else {
                 conn.execute(
                     "UPDATE events SET status = 'queued', last_error = NULL,
                      next_retry_at = NULL, updated_at = ?1
-                     WHERE id = ?2 AND status = 'dead'",
+                     WHERE id = ?2
+                       AND status IN ('dead', 'interrupted') AND payload IS NOT NULL",
                     params![now, event_id],
                 )?
             };
@@ -584,7 +669,10 @@ impl WebhookQueue {
                 vec![j.to_string()]
             } else {
                 let mut stmt = conn.prepare(
-                    "SELECT DISTINCT job FROM events WHERE status NOT IN ('queued', 'running') ORDER BY job",
+                    "SELECT DISTINCT job FROM events
+                     WHERE status NOT IN ('queued', 'running', 'dead')
+                       AND NOT (status = 'interrupted' AND payload IS NOT NULL)
+                     ORDER BY job",
                 )?;
                 let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
                 rows.collect::<Result<Vec<_>, _>>()?
@@ -593,7 +681,9 @@ impl WebhookQueue {
             for target in targets {
                 let mut stmt = conn.prepare(
                     "SELECT seq FROM events
-                     WHERE job = ?1 AND status NOT IN ('queued', 'running')
+                     WHERE job = ?1
+                       AND status NOT IN ('queued', 'running', 'dead')
+                       AND NOT (status = 'interrupted' AND payload IS NOT NULL)
                      ORDER BY seq DESC",
                 )?;
                 let seqs: Vec<i64> = stmt
@@ -679,7 +769,9 @@ impl WebhookQueue {
         let res: Result<(), WebhookQueueError> = (|| {
             for event_id in ids {
                 conn.execute(
-                    "UPDATE events SET status = 'queued', next_retry_at = NULL, updated_at = ?1
+                    "UPDATE events SET status = 'queued',
+                     attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+                     next_retry_at = NULL, updated_at = ?1
                      WHERE job = ?2 AND id = ?3 AND status = 'running'",
                     params![now, job, event_id],
                 )?;
@@ -744,7 +836,7 @@ impl WebhookQueue {
         let now = core::now_epoch_f64();
         let conn = self.connect()?;
         conn.execute(
-            "UPDATE events SET status = 'interrupted', payload = NULL, updated_at = ?1 WHERE status = 'running'",
+            "UPDATE events SET status = 'interrupted', updated_at = ?1 WHERE status = 'running'",
             params![now],
         )?;
         Ok(())

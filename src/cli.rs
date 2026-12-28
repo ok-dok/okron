@@ -2,7 +2,7 @@
 
 use crate::service::{ServiceBackend, ServiceOptions, ServiceTarget};
 use crate::{agents, call, core, gate, hub, jobs, mcp, metrics, service, webhook};
-use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
+use chrono::Local;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
 use serde_json::{json, Map, Value};
@@ -105,7 +105,7 @@ pub enum Commands {
 
     /// 管理 AI Agent 执行器（支持传统 CLI 子进程与内嵌 ACP JSON-RPC 会话协议）
     #[command(
-        after_help = "示例:\n  okron agent add claude --preset claude\n  okron agent add oc --preset opencode-acp --mcp-hub agent --permission-policy read --allow-command 'git status*'\n  okron agent list\n  okron agent test oc --exec --prompt 'ping'"
+        after_help = "示例:\n  okron agent add claude --preset claude\n  okron agent add oc --preset opencode-acp --mcp-hub agent --permission-policy auto --allow-command 'git status*'\n  okron agent list\n  okron agent test oc --exec --prompt 'ping'"
     )]
     Agent {
         #[command(subcommand)]
@@ -344,10 +344,10 @@ pub struct AgentAddArgs {
     /// ACP 会话初始化后请求的 session/set_mode 值（取决于具体 Agent 实现）
     #[arg(long = "permission-mode")]
     pub permission_mode: Option<String>,
-    /// ACP 工具权限审批策略：read（默认只读）| write（允许编辑文件）| auto（白名单匹配）| bypass（全放行）
+    /// ACP 工具权限审批策略：read（默认只读）| write（无白名单时允许编辑与执行）| auto（按白名单匹配）| bypass（全放行）
     #[arg(long = "permission-policy", value_parser = ["read", "write", "auto", "bypass"])]
     pub permission_policy: Option<String>,
-    /// ACP 权限白名单规则（仅在 policy=auto 时生效：支持 kind:<glob>、tool:<glob>、command:<glob>）
+    /// ACP 权限白名单规则（在 policy=auto 或 policy=write 时生效：支持 kind:<glob>、tool:<glob>、command:<glob>）
     #[arg(long = "permission-allow", value_name = "PATTERN", action = clap::ArgAction::Append)]
     pub permission_allow: Option<Vec<String>>,
     /// `--permission-allow tool:<GLOB>` 的快捷写法
@@ -509,38 +509,38 @@ pub enum JobCommands {
             default_value_t = 30
         )]
         retry_backoff: i64,
-        /// Webhook 事件名过滤（可多次传入，支持 glob）
-        #[arg(long = "filter-event", action = clap::ArgAction::Append)]
+        /// Webhook 事件名过滤（可多次传入或用逗号分隔，支持 glob）
+        #[arg(long = "filter-event", action = clap::ArgAction::Append, value_delimiter = ',')]
         filter_event: Option<Vec<String>>,
-        /// Webhook 动作过滤（如 opened / synchronize / push，可多次传入）
-        #[arg(long = "filter-action", action = clap::ArgAction::Append)]
+        /// Webhook 动作过滤（如 opened,synchronize，可多次传入或用逗号分隔）
+        #[arg(long = "filter-action", action = clap::ArgAction::Append, value_delimiter = ',')]
         filter_action: Option<Vec<String>>,
-        /// Webhook 分支过滤（如 main / release/*，可多次传入）
-        #[arg(long = "filter-branch", action = clap::ArgAction::Append)]
+        /// Webhook 分支过滤（如 main,release/*，可多次传入或用逗号分隔）
+        #[arg(long = "filter-branch", action = clap::ArgAction::Append, value_delimiter = ',')]
         filter_branch: Option<Vec<String>>,
-        /// Webhook 变更路径过滤（如 src/*.rs，可多次传入）
-        #[arg(long = "filter-path", action = clap::ArgAction::Append)]
+        /// Webhook 变更路径过滤（如 src/*.rs，可多次传入或用逗号分隔）
+        #[arg(long = "filter-path", action = clap::ArgAction::Append, value_delimiter = ',')]
         filter_path: Option<Vec<String>>,
-        /// Webhook 标签过滤（可多次传入，支持 glob）
-        #[arg(long = "filter-label", action = clap::ArgAction::Append)]
+        /// Webhook 标签过滤（可多次传入或用逗号分隔，支持 glob）
+        #[arg(long = "filter-label", action = clap::ArgAction::Append, value_delimiter = ',')]
         filter_label: Option<Vec<String>>,
         /// Webhook 评论/描述/正文包含指定关键字（可多次传入，任一命中）
         #[arg(long = "filter-comment", action = clap::ArgAction::Append)]
         filter_comment: Option<Vec<String>>,
-        /// 排除匹配的事件名（任一命中即过滤）
-        #[arg(long = "exclude-event", action = clap::ArgAction::Append)]
+        /// 排除匹配的事件名（任一命中即过滤，可多次传入或用逗号分隔）
+        #[arg(long = "exclude-event", action = clap::ArgAction::Append, value_delimiter = ',')]
         exclude_event: Option<Vec<String>>,
-        /// 排除匹配的动作（任一命中即过滤）
-        #[arg(long = "exclude-action", action = clap::ArgAction::Append)]
+        /// 排除匹配的动作（任一命中即过滤，可多次传入或用逗号分隔）
+        #[arg(long = "exclude-action", action = clap::ArgAction::Append, value_delimiter = ',')]
         exclude_action: Option<Vec<String>>,
-        /// 排除匹配的分支（任一命中即过滤）
-        #[arg(long = "exclude-branch", action = clap::ArgAction::Append)]
+        /// 排除匹配的分支（任一命中即过滤，可多次传入或用逗号分隔）
+        #[arg(long = "exclude-branch", action = clap::ArgAction::Append, value_delimiter = ',')]
         exclude_branch: Option<Vec<String>>,
-        /// 排除匹配的变更路径（任一命中即过滤）
-        #[arg(long = "exclude-path", action = clap::ArgAction::Append)]
+        /// 排除匹配的变更路径（任一命中即过滤，可多次传入或用逗号分隔）
+        #[arg(long = "exclude-path", action = clap::ArgAction::Append, value_delimiter = ',')]
         exclude_path: Option<Vec<String>>,
-        /// 排除匹配的标签（任一命中即过滤）
-        #[arg(long = "exclude-label", action = clap::ArgAction::Append)]
+        /// 排除匹配的标签（任一命中即过滤，可多次传入或用逗号分隔）
+        #[arg(long = "exclude-label", action = clap::ArgAction::Append, value_delimiter = ',')]
         exclude_label: Option<Vec<String>>,
         /// 排除评论/描述/正文包含指定关键字（任一命中即过滤）
         #[arg(long = "exclude-comment", action = clap::ArgAction::Append)]
@@ -911,30 +911,6 @@ pub enum ServiceCommands {
 
 // ---------------------------------------------------------------- 实现逻辑
 
-fn parse_iso_local(raw: &str) -> Result<DateTime<Local>, String> {
-    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
-        return Ok(dt.with_timezone(&Local));
-    }
-    for fmt in [
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%d %H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M",
-        "%Y-%m-%d %H:%M",
-    ] {
-        if let Ok(naive) = NaiveDateTime::parse_from_str(raw, fmt) {
-            if let Some(local_dt) = Local.from_local_datetime(&naive).single() {
-                return Ok(local_dt);
-            }
-            if let Some(local_dt) = Local.from_local_datetime(&naive).earliest() {
-                return Ok(local_dt);
-            }
-        }
-    }
-    Err(format!("okron: invalid --now ISO datetime {raw:?}"))
-}
-
 fn detect_shell_from_env() -> Option<CompletionShell> {
     let sh = env::var("SHELL").ok()?;
     let base = Path::new(&sh).file_name()?.to_str()?;
@@ -1148,35 +1124,50 @@ fn cmd_status(as_json: bool) -> i32 {
 
     let now = core::now_epoch_f64();
     let mut open_circuits: Vec<(String, f64, String)> = Vec::new();
+    let mut gate_state_files: std::collections::BTreeMap<String, PathBuf> =
+        std::collections::BTreeMap::new();
     if let Ok(entries) = fs::read_dir(home.join("state")) {
-        let mut paths: Vec<PathBuf> = entries
+        for path in entries
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
-            .collect();
-        paths.sort();
-        for path in paths {
-            let Some(Value::Object(st)) = core::read_json(&path) else {
-                continue;
-            };
-            let until = st.get("not_before").and_then(Value::as_f64).unwrap_or(0.0);
-            let errs = st
-                .get("consecutive_errors")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            if until > now && errs > 0 {
-                let stem = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_string();
-                let last_err = st
-                    .get("last_error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                open_circuits.push((stem, until, last_err));
+            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("json"))
+        {
+            if let Some(Value::Object(obj)) = core::read_json(&path) {
+                if obj.contains_key("last_decision") || obj.contains_key("consecutive_errors") {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        gate_state_files.insert(stem.to_string(), path);
+                    }
+                }
             }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(home.join("internal").join("gates")) {
+        for path in entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("json"))
+        {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                gate_state_files.insert(stem.to_string(), path);
+            }
+        }
+    }
+    for (stem, path) in gate_state_files {
+        let Some(Value::Object(st)) = core::read_json(&path) else {
+            continue;
+        };
+        let until = st.get("not_before").and_then(Value::as_f64).unwrap_or(0.0);
+        let errs = st
+            .get("consecutive_errors")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if until > now && errs > 0 {
+            let last_err = st
+                .get("last_error")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            open_circuits.push((stem, until, last_err));
         }
     }
 
@@ -1668,7 +1659,7 @@ fn cmd_doctor(probe_mcp: bool) -> i32 {
     println!("agents  : providers {}", providers.join(" | "));
 
     let mut defect_count = 0usize;
-    if let Ok(kinds) = fs::read_dir(home.join("state").join("defects")) {
+    if let Ok(kinds) = fs::read_dir(home.join("internal").join("defects")) {
         for k in kinds.flatten() {
             if let Ok(items) = fs::read_dir(k.path()) {
                 for item in items.flatten() {
@@ -1741,6 +1732,7 @@ where
                 }
             };
             let mut extra_env = std::collections::HashMap::new();
+            extra_env.insert("GATE_DRY_RUN".to_string(), "1".to_string());
             for item in env.unwrap_or_default() {
                 let Some((k, v)) = item.split_once('=') else {
                     eprintln!("okron: bad --env {item:?} (want K=V)");
@@ -2640,7 +2632,7 @@ where
                         .map_err(|e| e.to_string())?;
                     if n == 0 {
                         return Err(format!(
-                            "no dead event {event_id:?} found{}",
+                            "no retryable dead/interrupted event {event_id:?} found{}",
                             job.as_deref()
                                 .map(|j| format!(" for job {j:?}"))
                                 .unwrap_or_default()
@@ -2673,10 +2665,10 @@ where
         }
         Commands::Tick { now, quiet } => {
             let parsed_now = if let Some(ref raw) = now {
-                match parse_iso_local(raw) {
+                match core::parse_iso_local(raw) {
                     Ok(dt) => Some(dt),
                     Err(err) => {
-                        eprintln!("{err}");
+                        eprintln!("okron: invalid --now {err}");
                         return 2;
                     }
                 }

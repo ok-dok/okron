@@ -39,11 +39,19 @@ pub fn resolve_gate(name: &str) -> Result<PathBuf, String> {
 }
 
 pub fn gate_state_path(name: &str) -> PathBuf {
-    core::home().join("state").join(format!("{name}.json"))
+    core::home()
+        .join("internal")
+        .join("gates")
+        .join(format!("{name}.json"))
 }
 
 pub fn load_gate_state(name: &str) -> Map<String, Value> {
-    match core::read_json(&gate_state_path(name)) {
+    let path = gate_state_path(name);
+    if let Some(Value::Object(map)) = core::read_json(&path) {
+        return map;
+    }
+    let legacy = core::home().join("state").join(format!("{name}.json"));
+    match core::read_json(&legacy) {
         Some(Value::Object(map)) => map,
         _ => Map::new(),
     }
@@ -369,11 +377,11 @@ pub fn decide(
         } else {
             run.stderr
         };
-        let errors = st
+        let prev_errors = st
             .get("consecutive_errors")
             .and_then(Value::as_i64)
-            .unwrap_or(0)
-            + 1;
+            .unwrap_or(0);
+        let errors = prev_errors + 1;
         let limit = core::env_int("OKRON_MAX_ERRORS", 3).max(1);
         let code = error_code(&detail);
         if errors >= limit {
@@ -395,7 +403,10 @@ pub fn decide(
             m.insert("error".to_string(), json!(detail));
             m.insert("source".to_string(), json!("circuit"));
             m.insert("errors".to_string(), json!(errors));
-            m.insert("opened".to_string(), json!(errors == limit));
+            m.insert(
+                "opened".to_string(),
+                json!(prev_errors < limit && errors >= limit),
+            );
             m.insert("code".to_string(), json!(code));
             m.insert("exit".to_string(), json!(run.returncode));
             m.insert("not_before".to_string(), json!(until));
@@ -494,7 +505,7 @@ pub fn apply_gate_state(
                 .unwrap_or(0);
             st.insert("consecutive_errors".to_string(), json!(errs));
         }
-        Some("gate") => {
+        Some("gate" | "budget") => {
             st.insert("consecutive_errors".to_string(), json!(0));
             st.remove("last_error");
         }
@@ -623,7 +634,8 @@ previous = state_file.read_text() if state_file.is_file() else ""
 if previous == digest:
     emit(decision="skip", reason="command output unchanged")
 else:
-    state_file.write_text(digest)
+    if os.environ.get("GATE_DRY_RUN") != "1":
+        state_file.write_text(digest)
     emit(decision="run", reason=os.environ.get("CHECK_REASON", "command output changed"),
          context={"output": output[:4000]})
 "#
@@ -713,7 +725,8 @@ previous = state_file.read_text() if state_file.is_file() else ""
 if previous == digest:
     emit(decision="skip", reason="response unchanged")
 else:
-    state_file.write_text(digest)
+    if os.environ.get("GATE_DRY_RUN") != "1":
+        state_file.write_text(digest)
     emit(decision="run", reason="HTTP JSON response changed",
          context={"url": url, "body": canonical[:4000]})
 "#
@@ -785,7 +798,8 @@ previous = state_file.read_text() if state_file.is_file() else ""
 if previous == digest:
     emit(decision="skip", reason="feed entries unchanged")
 else:
-    state_file.write_text(digest)
+    if os.environ.get("GATE_DRY_RUN") != "1":
+        state_file.write_text(digest)
     emit(decision="run", reason=f"{len(entries)} feed entries changed",
          context={"feed": feed, "entries": entries[:10]})
 "#
