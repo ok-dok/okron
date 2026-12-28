@@ -1045,7 +1045,7 @@ fn webhook_shutdown_preserves_inflight_dead_survives_prune_and_query_routing() {
             "hangacp",
             "--prompt",
             "work",
-            "--webhook-max-retries",
+            "--max-retries",
             "0"
         ],
         &[]

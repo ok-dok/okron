@@ -1,11 +1,269 @@
-//! MCP 上游服务定义注册表、工具级只读启发式判定与客户端配置导出。
+//! MCP 上游服务定义注册表、强类型定义模型与工具级只读启发式判定。
 
 use crate::core;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerDef {
+    pub name: String,
+    pub transport: String,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Map<String, Value>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: Map<String, Value>,
+    #[serde(default = "default_true")]
+    pub read_only: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub connect_timeout: Option<f64>,
+    #[serde(default)]
+    pub call_timeout: Option<f64>,
+    #[serde(default)]
+    pub oauth: Option<Value>,
+    #[serde(default)]
+    pub description: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl McpServerDef {
+    pub fn from_map(spec: &Map<String, Value>) -> Result<Self, String> {
+        let name = spec
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if !name_re().is_match(&name) {
+            return Err(format!("okron: bad server name {name:?}"));
+        }
+        if name.contains("__") {
+            return Err(
+                "okron: server name must not contain '__' (reserved for tool namespacing)"
+                    .to_string(),
+            );
+        }
+        let transport = check_transport(spec)?;
+        let command = spec
+            .get("command")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let url = spec
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if transport == "stdio" && command.is_none() {
+            return Err("okron: stdio server needs --command".to_string());
+        }
+        if transport == "http" && url.is_none() {
+            return Err("okron: http server needs --url".to_string());
+        }
+        let timeout_field = |key: &str| -> Result<Option<f64>, String> {
+            match spec.get(key) {
+                Some(v) if !v.is_null() => {
+                    let n = v
+                        .as_f64()
+                        .filter(|n| n.is_finite() && *n >= 0.1 && *n <= 3600.0)
+                        .ok_or_else(|| {
+                            format!("okron: {key} must be between 0.1 and 3600 seconds")
+                        })?;
+                    Ok(Some(n))
+                }
+                _ => Ok(None),
+            }
+        };
+        let connect_timeout = timeout_field("connect_timeout")?;
+        let call_timeout = timeout_field("call_timeout")?;
+        let oauth = match spec.get("oauth") {
+            Some(v) if !v.is_null() => {
+                let obj = v
+                    .as_object()
+                    .ok_or_else(|| "okron: oauth must be an object".to_string())?;
+                const KEYS: [&str; 6] = [
+                    "token_url",
+                    "authorization_url",
+                    "issuer",
+                    "client_id",
+                    "scopes",
+                    "redirect_uri",
+                ];
+                for key in obj.keys() {
+                    if !KEYS.contains(&key.as_str()) {
+                        return Err(format!(
+                            "okron: oauth has unknown key {key:?} (supported: {})",
+                            KEYS.join(", ")
+                        ));
+                    }
+                }
+                for key in [
+                    "token_url",
+                    "authorization_url",
+                    "issuer",
+                    "client_id",
+                    "redirect_uri",
+                ] {
+                    if let Some(field) = obj.get(key) {
+                        if !field.is_string()
+                            || field.as_str().map(str::trim).unwrap_or("").is_empty()
+                        {
+                            return Err(format!("okron: oauth.{key} must be a non-empty string"));
+                        }
+                    }
+                }
+                let has_http_url = url
+                    .as_deref()
+                    .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"));
+                if obj.get("token_url").is_none() && obj.get("issuer").is_none() && !has_http_url {
+                    return Err(
+                        "okron: oauth requires token_url, issuer, or http(s) url for automatic discovery"
+                            .to_string(),
+                    );
+                }
+                if obj.get("client_id").is_none() {
+                    return Err("okron: oauth requires client_id".to_string());
+                }
+                if let Some(scopes) = obj.get("scopes") {
+                    match scopes {
+                        Value::String(s) if !s.trim().is_empty() => {}
+                        Value::Array(arr) => {
+                            if arr.iter().any(|x| {
+                                !x.is_string() || x.as_str().unwrap_or("").trim().is_empty()
+                            }) {
+                                return Err("okron: oauth.scopes must contain non-empty strings"
+                                    .to_string());
+                            }
+                        }
+                        _ => {
+                            return Err("okron: oauth.scopes must be a string or array of strings"
+                                .to_string())
+                        }
+                    }
+                }
+                if transport != "http" {
+                    return Err("okron: oauth is only supported for http transport".to_string());
+                }
+                Some(Value::Object(obj.clone()))
+            }
+            _ => None,
+        };
+
+        let raw_args: Vec<String> = match spec.get("args") {
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .collect(),
+            Some(Value::String(s)) => vec![s.clone()],
+            _ => Vec::new(),
+        };
+        let args = core::normalize_args(&raw_args);
+
+        let mut env = Map::new();
+        match spec.get("env") {
+            Some(Value::Object(obj)) => {
+                for (k, v) in obj {
+                    env.insert(
+                        k.clone(),
+                        Value::String(
+                            v.as_str()
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| v.to_string()),
+                        ),
+                    );
+                }
+            }
+            Some(Value::Array(arr)) => {
+                for item in arr {
+                    let s = item.as_str().unwrap_or("");
+                    let Some((k, v)) = s.split_once('=') else {
+                        return Err(format!("okron: bad --env {s:?} (want K=V)"));
+                    };
+                    if k.is_empty() {
+                        return Err(format!("okron: bad --env {s:?} (want K=V)"));
+                    }
+                    env.insert(k.to_string(), Value::String(v.to_string()));
+                }
+            }
+            _ => {}
+        }
+
+        let mut headers = Map::new();
+        match spec.get("headers") {
+            Some(Value::Object(obj)) => {
+                for (k, v) in obj {
+                    headers.insert(
+                        k.clone(),
+                        Value::String(
+                            v.as_str()
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| v.to_string()),
+                        ),
+                    );
+                }
+            }
+            Some(Value::Array(arr)) => {
+                for item in arr {
+                    let s = item.as_str().unwrap_or("");
+                    let Some((k, v)) = s.split_once(':') else {
+                        return Err(format!("okron: bad --header {s:?} (want 'Name: value')"));
+                    };
+                    if k.trim().is_empty() {
+                        return Err(format!("okron: bad --header {s:?} (want 'Name: value')"));
+                    }
+                    headers.insert(k.trim().to_string(), Value::String(v.trim().to_string()));
+                }
+            }
+            _ => {}
+        }
+
+        Ok(Self {
+            name,
+            transport,
+            command,
+            args,
+            env,
+            url,
+            headers,
+            read_only: spec
+                .get("read_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            enabled: spec.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+            connect_timeout,
+            call_timeout,
+            oauth,
+            description: spec
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        })
+    }
+
+    pub fn into_map(self) -> Map<String, Value> {
+        serde_json::to_value(self)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default()
+    }
+}
 
 const WRITE_TOKENS: &[&str] = &[
     "write",
@@ -310,207 +568,7 @@ pub fn check_transport(spec: &Map<String, Value>) -> Result<String, String> {
 }
 
 pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String> {
-    let name = spec.get("name").and_then(Value::as_str).unwrap_or("");
-    if !name_re().is_match(name) {
-        return Err(format!("okron: bad server name {name:?}"));
-    }
-    if name.contains("__") {
-        return Err(
-            "okron: server name must not contain '__' (reserved for tool namespacing)".to_string(),
-        );
-    }
-    let transport = check_transport(spec)?;
-    let cmd = spec
-        .get("command")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let url = spec
-        .get("url")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    if transport == "stdio" && cmd.is_none() {
-        return Err("okron: stdio server needs --command".to_string());
-    }
-    if transport == "http" && url.is_none() {
-        return Err("okron: http server needs --url".to_string());
-    }
-    let timeout_field = |key: &str| -> Result<Option<f64>, String> {
-        match spec.get(key) {
-            Some(v) if !v.is_null() => {
-                let n = v
-                    .as_f64()
-                    .filter(|n| n.is_finite() && *n >= 0.1 && *n <= 3600.0)
-                    .ok_or_else(|| format!("okron: {key} must be between 0.1 and 3600 seconds"))?;
-                Ok(Some(n))
-            }
-            _ => Ok(None),
-        }
-    };
-    let connect_timeout = timeout_field("connect_timeout")?;
-    let call_timeout = timeout_field("call_timeout")?;
-    let oauth = match spec.get("oauth") {
-        Some(v) if !v.is_null() => {
-            let obj = v
-                .as_object()
-                .ok_or_else(|| "okron: oauth must be an object".to_string())?;
-            const KEYS: [&str; 6] = [
-                "token_url",
-                "authorization_url",
-                "issuer",
-                "client_id",
-                "scopes",
-                "redirect_uri",
-            ];
-            for key in obj.keys() {
-                if !KEYS.contains(&key.as_str()) {
-                    return Err(format!(
-                        "okron: oauth has unknown key {key:?} (supported: {})",
-                        KEYS.join(", ")
-                    ));
-                }
-            }
-            for key in [
-                "token_url",
-                "authorization_url",
-                "issuer",
-                "client_id",
-                "redirect_uri",
-            ] {
-                if let Some(field) = obj.get(key) {
-                    if !field.is_string() || field.as_str().map(str::trim).unwrap_or("").is_empty()
-                    {
-                        return Err(format!("okron: oauth.{key} must be a non-empty string"));
-                    }
-                }
-            }
-            let has_http_url = spec
-                .get("url")
-                .and_then(Value::as_str)
-                .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"));
-            if obj.get("token_url").is_none() && obj.get("issuer").is_none() && !has_http_url {
-                return Err(
-                    "okron: oauth requires token_url, issuer, or http(s) url for automatic discovery"
-                        .to_string(),
-                );
-            }
-            if obj.get("client_id").is_none() {
-                return Err("okron: oauth requires client_id".to_string());
-            }
-            if let Some(scopes) = obj.get("scopes") {
-                match scopes {
-                    Value::String(s) if !s.trim().is_empty() => {}
-                    Value::Array(arr) => {
-                        if arr
-                            .iter()
-                            .any(|x| !x.is_string() || x.as_str().unwrap_or("").trim().is_empty())
-                        {
-                            return Err(
-                                "okron: oauth.scopes must contain non-empty strings".to_string()
-                            );
-                        }
-                    }
-                    _ => {
-                        return Err(
-                            "okron: oauth.scopes must be a string or array of strings".to_string()
-                        )
-                    }
-                }
-            }
-            if transport != "http" {
-                return Err("okron: oauth is only supported for http transport".to_string());
-            }
-            Some(Value::Object(obj.clone()))
-        }
-        _ => None,
-    };
-
-    let raw_args: Vec<String> = match spec.get("args") {
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .map(|v| match v {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            })
-            .collect(),
-        Some(Value::String(s)) => vec![s.clone()],
-        _ => Vec::new(),
-    };
-    let args = core::normalize_args(&raw_args);
-
-    let mut env_map = Map::new();
-    match spec.get("env") {
-        Some(Value::Object(obj)) => {
-            for (k, v) in obj {
-                env_map.insert(
-                    k.clone(),
-                    Value::String(
-                        v.as_str()
-                            .map(ToString::to_string)
-                            .unwrap_or_else(|| v.to_string()),
-                    ),
-                );
-            }
-        }
-        Some(Value::Array(arr)) => {
-            for item in arr {
-                let s = item.as_str().unwrap_or("");
-                let Some((k, v)) = s.split_once('=') else {
-                    return Err(format!("okron: bad --env {s:?} (want K=V)"));
-                };
-                if k.is_empty() {
-                    return Err(format!("okron: bad --env {s:?} (want K=V)"));
-                }
-                env_map.insert(k.to_string(), Value::String(v.to_string()));
-            }
-        }
-        _ => {}
-    }
-
-    let mut headers_map = Map::new();
-    match spec.get("headers") {
-        Some(Value::Object(obj)) => {
-            for (k, v) in obj {
-                headers_map.insert(
-                    k.clone(),
-                    Value::String(
-                        v.as_str()
-                            .map(ToString::to_string)
-                            .unwrap_or_else(|| v.to_string()),
-                    ),
-                );
-            }
-        }
-        Some(Value::Array(arr)) => {
-            for item in arr {
-                let s = item.as_str().unwrap_or("");
-                let Some((k, v)) = s.split_once(':') else {
-                    return Err(format!("okron: bad --header {s:?} (want 'Name: value')"));
-                };
-                if k.trim().is_empty() {
-                    return Err(format!("okron: bad --header {s:?} (want 'Name: value')"));
-                }
-                headers_map.insert(k.trim().to_string(), Value::String(v.trim().to_string()));
-            }
-        }
-        _ => {}
-    }
-
-    let val = json!({
-        "name": name,
-        "transport": transport,
-        "command": cmd,
-        "args": args,
-        "env": env_map,
-        "url": url,
-        "headers": headers_map,
-        "read_only": spec.get("read_only").and_then(Value::as_bool).unwrap_or(true),
-        "enabled": spec.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-        "connect_timeout": connect_timeout,
-        "call_timeout": call_timeout,
-        "oauth": oauth,
-        "description": spec.get("description").and_then(Value::as_str).unwrap_or(""),
-    });
-    Ok(val.as_object().cloned().unwrap())
+    McpServerDef::from_map(spec).map(McpServerDef::into_map)
 }
 
 pub fn add(spec: &Map<String, Value>) -> Result<Map<String, Value>, String> {
@@ -535,5 +593,3 @@ pub fn remove(name: &str) -> bool {
     }
     existed
 }
-
-// ------------------------------------------------------------------ 导出（保留以兼容旧配置）

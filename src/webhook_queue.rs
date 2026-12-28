@@ -102,13 +102,35 @@ fn ensure_private_db_file(path: &Path) -> Result<(), String> {
 #[derive(Debug, Clone)]
 pub struct WebhookQueue {
     path: PathBuf,
+    read_only: bool,
 }
 
 impl WebhookQueue {
+    /// 以严格只读模式打开队列（不建表、不迁移、不切换 WAL）；文件不存在返回 `Ok(None)`。
+    pub fn open_readonly(path: &Path) -> Result<Option<Self>, String> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags).map_err(|e| {
+            format!(
+                "cannot open webhook queue read-only {}: {e}",
+                path.display()
+            )
+        })?;
+        let _ = conn.busy_timeout(Duration::from_secs(2));
+        Ok(Some(Self {
+            path: path.to_path_buf(),
+            read_only: true,
+        }))
+    }
+
     pub fn open(path: &Path) -> Result<Self, String> {
         ensure_private_db_file(path)?;
         let q = Self {
             path: path.to_path_buf(),
+            read_only: false,
         };
         let conn = q.connect().map_err(|e| e.to_string())?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
@@ -185,8 +207,14 @@ impl WebhookQueue {
     }
 
     fn connect(&self) -> Result<Connection, WebhookQueueError> {
-        let conn = Connection::open(&self.path)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        let conn = if self.read_only {
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            Connection::open_with_flags(&self.path, flags)?
+        } else {
+            Connection::open(&self.path)?
+        };
+        conn.busy_timeout(Duration::from_secs(if self.read_only { 2 } else { 5 }))?;
         Ok(conn)
     }
 

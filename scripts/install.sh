@@ -13,11 +13,13 @@ cp "$REPO_ROOT/target/release/okron" "$TMP_BIN"
 chmod 0755 "$TMP_BIN"
 mv -f "$TMP_BIN" "$BIN_DIR/okron"
 
-# Keep legacy `okcron` symlink alias (never touch `okdo`).
-ln -sfn okron "$BIN_DIR/okcron"
+# Remove stale legacy `okcron` symlink if it points to `okron` (never touch `okdo`).
+if [ -L "$BIN_DIR/okcron" ] && [ "$(readlink "$BIN_DIR/okcron")" = "okron" ]; then
+  rm -f "$BIN_DIR/okcron"
+  echo "==> Removed legacy alias: $BIN_DIR/okcron"
+fi
 
 echo "==> Installed binary : $BIN_DIR/okron ($("$BIN_DIR/okron" --version))"
-echo "==> Installed alias  : $BIN_DIR/okcron -> okron"
 
 echo "==> Installing shell completions..."
 if ! "$BIN_DIR/okron" completions --install; then

@@ -2,7 +2,6 @@
 
 use crate::agents;
 use crate::permissions::fnmatchcase;
-use crate::webhook_files;
 use crate::webhook_queue::{event_id_re, WebhookQueue, WebhookQueueError, MAX_EVENT_BYTES};
 use hmac::{Hmac, Mac};
 use regex::Regex;
@@ -884,50 +883,11 @@ fn handle_connection(
     };
 
     let job_filter = resolve_filter(job);
-    let mut fetched_paths = Vec::new();
-    let existing_paths = payload_changed_paths(&payload_obj);
-    if webhook_files::should_fetch(job_filter.as_ref(), job_spec.as_ref(), &existing_paths) {
-        let Some(spec) = job_spec.as_ref() else {
-            write_json_response(&mut stream, 503, "file_fetch_failed");
-            return;
-        };
-        match webhook_files::fetch_changed_paths(&source, &payload_obj, spec) {
-            Ok(paths) => {
-                crate::core::append_log(serde_json::json!({
-                    "kind": "webhook",
-                    "action": "files_fetched",
-                    "job": job,
-                    "source": source,
-                    "count": paths.len(),
-                }));
-                fetched_paths = paths;
-            }
-            Err(err) => {
-                crate::core::append_log(serde_json::json!({
-                    "kind": "webhook",
-                    "action": "files_fetch_failed",
-                    "job": job,
-                    "source": source,
-                    "error": crate::core::truncate_head_chars(&err, 200),
-                }));
-                crate::core::emit_alert(
-                    "webhook_file_fetch_failed",
-                    serde_json::json!({
-                        "job": job,
-                        "source": source,
-                        "error": crate::core::truncate_head_chars(&err, 200),
-                    }),
-                );
-                write_json_response(&mut stream, 503, "file_fetch_failed");
-                return;
-            }
-        }
-    }
     if !event_matches_filter_with_paths(
         job_filter.as_ref(),
         event_type.as_deref(),
         &payload_obj,
-        &fetched_paths,
+        &[],
     ) {
         write_json_response(&mut stream, 202, "filtered");
         return;

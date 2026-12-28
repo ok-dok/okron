@@ -669,6 +669,63 @@ fn refresh(
         .to_string())
 }
 
+fn pinned_refresh_settings(
+    server: &str,
+    spec: &Map<String, Value>,
+    cache: &Map<String, Value>,
+) -> Result<OAuthSettings, String> {
+    // 刷新优先使用显式配置或已缓存的 token_url，避免过期时重跑未授信自动发现。
+    let oauth_obj = spec.get("oauth").and_then(Value::as_object);
+    let explicit_token_url = oauth_obj
+        .and_then(|o| o.get("token_url"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let cached_token_url = cache
+        .get("token_url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    if let Some(pinned_token_url) = explicit_token_url.or(cached_token_url) {
+        let source_lb = spec
+            .get("url")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                oauth_obj
+                    .and_then(|o| o.get("issuer"))
+                    .and_then(Value::as_str)
+            })
+            .map(url_is_loopback)
+            .unwrap_or_else(|| url_is_loopback(pinned_token_url));
+        validate_oauth_endpoint(pinned_token_url, source_lb, "token_url")?;
+        let client_id = oauth_obj
+            .and_then(|o| o.get("client_id"))
+            .and_then(Value::as_str)
+            .or_else(|| cache.get("client_id").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("server {server:?} oauth config missing client_id"))?
+            .to_string();
+        let scopes = oauth_obj
+            .and_then(|o| o.get("scopes"))
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                Value::Array(arr) => arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                _ => String::new(),
+            })
+            .unwrap_or_default();
+        return Ok(OAuthSettings {
+            token_url: pinned_token_url.to_string(),
+            authorization_url: None,
+            client_id,
+            scopes,
+            redirect_uri: None,
+        });
+    }
+    settings(server, spec)
+}
+
 /// 返回可用于 HTTP MCP 上游的 Bearer access token；过期时自动 refresh。
 pub fn bearer_token(server: &str, spec: &Map<String, Value>) -> Result<String, String> {
     // 多个 Hub 进程共享同一缓存时，用文件锁串行化“检查过期 -> refresh -> 写回”。
@@ -690,61 +747,44 @@ pub fn bearer_token(server: &str, spec: &Map<String, Value>) -> Result<String, S
         .and_then(Value::as_str)
         .is_some_and(|s| !s.is_empty())
     {
-        // 刷新优先使用显式配置或已缓存的 token_url，避免过期时重跑未授信自动发现。
-        let oauth_obj = spec.get("oauth").and_then(Value::as_object);
-        let explicit_token_url = oauth_obj
-            .and_then(|o| o.get("token_url"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        let cached_token_url = cache
-            .get("token_url")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        if let Some(pinned_token_url) = explicit_token_url.or(cached_token_url) {
-            let source_lb = spec
-                .get("url")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    oauth_obj
-                        .and_then(|o| o.get("issuer"))
-                        .and_then(Value::as_str)
-                })
-                .map(url_is_loopback)
-                .unwrap_or_else(|| url_is_loopback(pinned_token_url));
-            validate_oauth_endpoint(pinned_token_url, source_lb, "token_url")?;
-            let client_id = oauth_obj
-                .and_then(|o| o.get("client_id"))
-                .and_then(Value::as_str)
-                .or_else(|| cache.get("client_id").and_then(Value::as_str))
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| format!("server {server:?} oauth config missing client_id"))?
-                .to_string();
-            let scopes = oauth_obj
-                .and_then(|o| o.get("scopes"))
-                .map(|v| match v {
-                    Value::String(s) => s.clone(),
-                    Value::Array(arr) => arr
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    _ => String::new(),
-                })
-                .unwrap_or_default();
-            let pinned = OAuthSettings {
-                token_url: pinned_token_url.to_string(),
-                authorization_url: None,
-                client_id,
-                scopes,
-                redirect_uri: None,
-            };
-            return refresh(server, &pinned, &cache);
-        }
-        let settings = settings(server, spec)?;
+        let settings = pinned_refresh_settings(server, spec, &cache)?;
         return refresh(server, &settings, &cache);
     }
     Err(format!(
         "OAuth access token missing or expired for server {server:?}; run `okron mcp oauth {server}`"
+    ))
+}
+
+/// 收到 HTTP `401` 时加锁强制刷新 Bearer token；若其他进程已刷新出新令牌则直接复用。
+pub fn force_refresh_bearer_token(
+    server: &str,
+    spec: &Map<String, Value>,
+    stale_token: Option<&str>,
+) -> Result<String, String> {
+    let _guard = core::file_lock(&format!("oauth-{server}"));
+    let cache = load_cache(server);
+    let expires_at = cache.get("expires_at").and_then(Value::as_i64).unwrap_or(0);
+    if let Some(current) = cache
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if stale_token.is_some_and(|old| old != current)
+            && (expires_at == 0 || expires_at > now_epoch() + 30)
+        {
+            return Ok(current.to_string());
+        }
+    }
+    if cache
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        let settings = pinned_refresh_settings(server, spec, &cache)?;
+        return refresh(server, &settings, &cache);
+    }
+    Err(format!(
+        "OAuth access token rejected (401) and has no refresh_token for server {server:?}; run `okron mcp oauth {server}`"
     ))
 }
 

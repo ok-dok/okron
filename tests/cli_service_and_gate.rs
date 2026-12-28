@@ -275,9 +275,10 @@ fn home_override_legacy_env_and_doctor_status() {
     );
     assert!(!bad.status.success());
 
-    // Legacy ~/.okcron directory fallback when OKRON_HOME unset
+    // Legacy ~/.okcron directory MUST be ignored when OKRON_HOME is unset
     let fake_user = tmp.path().join("user");
     let legacy_okcron = fake_user.join(".okcron");
+    let expected_home = fake_user.join(".okron");
     fs::create_dir_all(&legacy_okcron).unwrap();
     let doc = Command::new(okron_bin())
         .env("HOME", &fake_user)
@@ -289,7 +290,14 @@ fn home_override_legacy_env_and_doctor_status() {
         .unwrap();
     assert!(doc.status.success());
     let doc_out = String::from_utf8_lossy(&doc.stdout);
-    assert!(doc_out.contains(&legacy_okcron.to_string_lossy().to_string()));
+    assert!(
+        doc_out.contains(&expected_home.to_string_lossy().to_string()),
+        "expected ~/.okron in doctor output: {doc_out}"
+    );
+    assert!(
+        !doc_out.contains(&legacy_okcron.to_string_lossy().to_string()),
+        "legacy ~/.okcron must be ignored: {doc_out}"
+    );
     for label in [
         "writable:",
         "secrets :",
@@ -340,8 +348,12 @@ fn gate_protocols_watermark_skip_budget_and_circuit_breaker() {
     let r_exit = run_cmd(&home, &["run", "wm", "--protocol", "exit"], &[]);
     assert_eq!(r_exit.status.code(), Some(10));
 
-    // Legacy OKDO_PROTOCOL env respected
-    let r_json = run_cmd(&home, &["run", "wm"], &[("OKDO_PROTOCOL", "json")]);
+    // Legacy OKDO_PROTOCOL env is ignored; OKRON_PROTOCOL=json is respected
+    let r_legacy = run_cmd(&home, &["run", "wm"], &[("OKDO_PROTOCOL", "json")]);
+    assert!(r_legacy.status.success());
+    assert!(String::from_utf8_lossy(&r_legacy.stdout).contains("{\"wakeAgent\":false}"));
+
+    let r_json = run_cmd(&home, &["run", "wm"], &[("OKRON_PROTOCOL", "json")]);
     assert!(r_json.status.success());
     let v_json: Value = serde_json::from_slice(&r_json.stdout).unwrap();
     assert_eq!(v_json["decision"], "skip");
@@ -364,7 +376,7 @@ fn gate_protocols_watermark_skip_budget_and_circuit_breaker() {
     let st_val: Value = serde_json::from_slice(&st_json_cmd.stdout).unwrap();
     assert_eq!(st_val["open_circuits"][0]["gate"], "broken");
     assert_eq!(st_val["gates"]["wm"]["run"], 1);
-    assert_eq!(st_val["gates"]["wm"]["skip"], 2);
+    assert_eq!(st_val["gates"]["wm"]["skip"], 3);
 
     // Commit --admit closes circuit breaker
     let reset = run_cmd(&home, &["commit", "broken", "--admit"], &[]);

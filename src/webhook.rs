@@ -7,10 +7,9 @@ use crate::{agents, core, jobs};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +25,10 @@ extern "C" fn handle_stop_signal(_sig: libc::c_int) {
 
 pub fn open_queue() -> Result<WebhookQueue, String> {
     WebhookQueue::open(&core::home().join("webhook.sqlite3"))
+}
+
+pub fn open_queue_readonly() -> Result<Option<WebhookQueue>, String> {
+    WebhookQueue::open_readonly(&core::home().join("webhook.sqlite3"))
 }
 
 pub fn key_path(job: Option<&str>) -> Result<PathBuf, String> {
@@ -123,21 +126,7 @@ pub fn init_key(job: Option<&str>) -> Result<PathBuf, String> {
 
 pub fn is_service_running() -> bool {
     let lock_path = core::home().join("locks").join("webhook.serve");
-    let Ok(file) = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&lock_path)
-    else {
-        return false;
-    };
-    let fd = file.as_raw_fd();
-    unsafe {
-        if libc::flock(fd, libc::LOCK_SH | libc::LOCK_NB) != 0 {
-            return std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock;
-        }
-        let _ = libc::flock(fd, libc::LOCK_UN);
-    }
-    false
+    core::is_locked_at(&lock_path)
 }
 
 pub fn doctor_summary() -> String {
@@ -180,7 +169,10 @@ pub fn doctor_summary() -> String {
     };
     let svc_part = if running { "running" } else { "stopped" };
     let q_part = if db_path.exists() {
-        match open_queue().and_then(|q| q.status_counts().map_err(|e| e.to_string())) {
+        match open_queue_readonly().and_then(|opt| match opt {
+            Some(q) => q.status_counts().map_err(|e| e.to_string()),
+            None => Ok(HashMap::new()),
+        }) {
             Ok(counts) => {
                 let queued = counts.get("queued").copied().unwrap_or(0);
                 let running_cnt = counts.get("running").copied().unwrap_or(0);
@@ -301,7 +293,7 @@ impl Dispatcher {
                 if !job.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
                     continue;
                 }
-                if core::is_locked(&format!("job-{name}"), jobs::lock_stale_seconds(job)) {
+                if core::is_locked(&format!("job-{name}")) {
                     continue;
                 }
             }
@@ -424,25 +416,11 @@ fn deliver_job(
         return;
     };
 
-    let webhook_max_retries = job
-        .get("webhook_max_retries")
-        .and_then(Value::as_i64)
-        .unwrap_or(2)
-        .clamp(0, 10) as u32;
-    let webhook_retry_backoff_s = job
-        .get("webhook_retry_backoff_s")
-        .and_then(Value::as_f64)
-        .unwrap_or(30.0)
-        .clamp(0.0, 3600.0);
-    let webhook_retry_jitter_s = job
-        .get("webhook_retry_jitter_s")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0)
-        .clamp(0.0, 3600.0);
+    let (max_retries, backoff_s, jitter_s) = jobs::effective_retry_params(&job);
     let retry_policy = RetryPolicy {
-        auto_retries: webhook_max_retries,
-        backoff_s: webhook_retry_backoff_s,
-        jitter_s: webhook_retry_jitter_s,
+        auto_retries: max_retries,
+        backoff_s,
+        jitter_s,
     };
     let failed_policy = Arc::new(AtomicBool::new(false));
     let failed_policy_inner = failed_policy.clone();
@@ -489,7 +467,14 @@ fn deliver_job(
             .cloned()
             .unwrap();
         }
-        agents::spawn(agent, prompt, Some(values), timeout_s)
+        let cli_interrupt = || -> Option<String> {
+            if stopping.load(Ordering::SeqCst) {
+                Some("interrupted".to_string())
+            } else {
+                None
+            }
+        };
+        agents::spawn_interruptible(agent, prompt, Some(values), timeout_s, Some(&cli_interrupt))
     };
 
     match jobs::run_job_locked(&job, false, None, Some(&events), Some(&execute)) {
@@ -639,18 +624,8 @@ pub fn serve(port: i64, workers: i64, secret_file: Option<&str>) -> Result<(), S
     let explicit_secret_file = secret_file.is_some_and(|s| !s.is_empty());
 
     let lock_path = core::home().join("locks").join("webhook.serve");
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&lock_path)
-        .map_err(|e| format!("cannot open webhook lock {}: {e}", lock_path.display()))?;
-    unsafe {
-        if libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 {
-            return Err("webhook service already running for this home".to_string());
-        }
-    }
+    let _serve_lock = core::acquire_lock_at(&lock_path)
+        .ok_or_else(|| "webhook service already running for this home".to_string())?;
 
     let queue = open_queue()?;
     queue.recover().map_err(|e| e.to_string())?;
@@ -726,8 +701,5 @@ pub fn serve(port: i64, workers: i64, secret_file: Option<&str>) -> Result<(), S
     }
 
     dispatcher.close();
-    unsafe {
-        let _ = libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
-    }
     Ok(())
 }

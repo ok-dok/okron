@@ -4,8 +4,6 @@
 
 `okron` 是一个与宿主无关的定时任务编排层：定时器只负责"到点"，门控脚本负责"该不该跑"，Agent 只在真正有活时被唤起。同一个任务可以交给 Claude Code、Codex、Hermes 或任意本地命令执行。
 
-> 0.11.0 起产品名修正为 `okron`。`okcron` 命令别名，`OKCRON_*`、`OKDO_*` 环境变量，`~/.okcron`、`~/.okdokit` 状态目录继续兼容（`okdo` 可执行别名已移除，避免与同名工具冲突）；新安装用 `okron`、`OKRON_*`、`~/.okron`。从 0.10 迁移只需 `mv ~/.okcron ~/.okron`。
-
 ```
 system cron ──每分钟──▶ okron tick
                           │
@@ -25,7 +23,7 @@ cron + Agent 的常见形态是"到点就起一整轮会话"：system prompt、�
 
 ## 状态
 
-- **架构**：Rust 单二进制（`v1.0.1`，零 Python / Node 运行时依赖，内置 MCP Hub、ACP JSON-RPC 运行时与 SQLite Webhook 队列）。
+- **架构**：Rust 单二进制（`v1.1.0-alpha`，零 Python / Node 运行时依赖，内置 MCP Hub、ACP JSON-RPC 运行时与 SQLite Webhook 队列）。
 - **平台**：当前正式支持 **macOS 与 Linux（systemd）**；Windows 不在 v1.0 支持范围，后续版本另行评估。
 - **规格与验证**：规格见 `openspec/specs/`（`openspec validate --all --strict`）；自动化测试见 `tests/*.rs`（`cargo test`，含本机真实 OpenCode ACP 与 Hermes ACP 端到端验收）。
 - **开源仓库**：GitHub `https://github.com/ok-dok/okron`（Apache-2.0）；安全边界与漏洞报告见 [SECURITY.md](SECURITY.md)，Provider 兼容矩阵见 [docs/providers.md](docs/providers.md)，v1.0.1 发布说明见 [docs/release-v1.0.1.md](docs/release-v1.0.1.md)，v1.0.0 发布说明见 [docs/release-v1.0.0.md](docs/release-v1.0.0.md)。
@@ -104,10 +102,11 @@ okron sandbox status                                 # 查看 gate_sandbox / hoo
 ### 门控模板
 
 ```bash
-okron gate init basic --name my-check        # 运行 CHECK_CMD，输出变化才放行
-okron gate init git-changes --name repo-watch # REPO_DIR 在上次准入后有新提交才放行
-okron gate init http-json --name site-watch   # CHECK_URL 的 JSON 响应变化才放行
-okron gate init rss-atom --name feed-watch    # FEED_URL 的 RSS/Atom 条目变化才放行
+okron gate init basic --name my-check            # 运行 CHECK_CMD，输出变化才放行
+okron gate init git-changes --name repo-watch     # REPO_DIR 在上次准入后有新提交才放行
+okron gate init github-pr-files --name pr-files   # 读取 OKRON_EVENT_FILE 拉取 GitHub PR 变更文件并过滤
+okron gate init http-json --name site-watch       # CHECK_URL 的 JSON 响应变化才放行
+okron gate init rss-atom --name feed-watch        # FEED_URL 的 RSS/Atom 条目变化才放行
 okron check my-check
 okron check feed-watch --env FEED_URL=file:///tmp/feed.xml  # 试跑时注入环境变量
 ```
@@ -225,23 +224,21 @@ okron job add pr-review \
   --schedule webhook --webhook-source github --agent opencode-acp --prompt "审查 PR" \
   --exclude-branch 'release/*' --exclude-label 'skip-ci' --exclude-comment '/skip'
 
-# 失败事件自动指数退避重试（默认最多重试 2 次、退避 30s；耗尽后进入 dead 死信）
+# 失败事件自动指数退避重试（统一任务级参数；Webhook 任务默认重试 2 次、退避 30s，耗尽进入 dead 死信）
 okron job add pr-review \
   --schedule webhook --webhook-source github --agent opencode-acp --prompt "审查 PR" \
-  --webhook-max-retries 2 --webhook-retry-backoff 30 --webhook-retry-jitter 10
+  --max-retries 2 --retry-backoff 30 --retry-jitter 10
 
 # 任务级限流（每任务每分钟令牌桶，0=不限；超出返回 429 rate_limited + Retry-After: 1）
 okron job add pr-review \
   --schedule webhook --webhook-source github --agent opencode-acp --prompt "审查 PR" \
   --webhook-rate-per-min 120
 
-# PR/MR payload 不含变更文件列表时，经平台 API 拉取 changed files 再匹配 --filter-path/--exclude-path
+# PR payload 不含变更文件列表时，绑定内置 github-pr-files 门控模板异步拉取并过滤
+okron gate init github-pr-files --name pr-files
 okron job add pr-review \
-  --schedule webhook --webhook-source github --agent opencode-acp --prompt "审查 PR" \
-  --filter-path 'src/*.rs' --webhook-fetch-files \
-  --webhook-api-token-env GITHUB_TOKEN --webhook-api-base https://api.github.com
-# 默认 token 环境变量为 OKRON_WEBHOOK_API_TOKEN；base 默认 GitHub https://api.github.com、GitLab https://gitlab.com/api/v4
-# 也可用环境变量 OKRON_WEBHOOK_API_BASE 设置默认 base（任务级 --webhook-api-base 优先）
+  --schedule webhook --webhook-source github --gate pr-files \
+  --agent opencode-acp --prompt "审查 PR"
 
 # 3. 启动本机监听与调度器（默认 127.0.0.1:8787，4 workers）
 okron webhook serve --port 8787 --workers 4
@@ -254,7 +251,7 @@ okron webhook retry --all-dead --job pr-review --limit 50
 okron webhook prune --keep 500
 ```
 
-请求契约：`POST /webhook/<job>`，JSON 对象不超 32 KiB。默认 `okron` 源校验 `X-Okron-Id`、`X-Okron-Timestamp`（±300s）与 `X-Okron-Signature: sha256=<hex>`（对 `<timestamp>.<job>.<event_id>.<raw_body>` 计算 HMAC-SHA256）；`github` 源原生校验 `X-GitHub-Delivery` 与 `X-Hub-Signature-256`；`gitlab` / `codeup` 源原生校验 `X-Codeup-Token` / `X-Gitlab-Token` 与投递 ID 头，并自动透传 `X-*-Event` 事件类型。首次入队返回 `202 queued`，同 `(job, id)` 重投返回 `200 duplicate`（去重记录独立保存在 `webhook_dedupe` 表，不随终态事件裁剪而丢失），被过滤事件返回 `202 filtered`，超过任务级 `webhook_rate_per_min` 限额返回 `429 rate_limited`（`Retry-After: 1`，仅对验签通过且启用的任务计数）；执行失败（`error`/`timeout`）按任务配置自动退避重试，耗尽后进入 `dead` 死信状态并保留 payload、`attempts` 与 `last_error`，可用 `okron webhook retry` 手动重放。门控可通过 `OKRON_EVENT_FILE` 读取当前批次事件并决定 `run` 或 `skip`。路径过滤支持从 `commits[].added/modified/removed`、`files`、`changes` 及 `path/filename/new_path/old_path` 等常见字段提取。若 `github` / `gitlab` PR/MR payload 本身不含变更文件列表且任务启用了 `--webhook-fetch-files`，Webhook 服务会在匹配 `paths`/`exclude_paths` 前通过平台 API 拉取 changed files（GitHub `/repos/{owner}/{repo}/pulls/{number}/files` 分页最多 1000 条，GitLab `/projects/{project}/merge_requests/{iid}/changes`），token 从 `--webhook-api-token-env` 指定的环境变量读取（默认 `OKRON_WEBHOOK_API_TOKEN`），仅用于请求头且不写日志；API 失败、token 缺失或 GitHub 超过 1000 个文件时返回 `503 file_fetch_failed` 且拒绝入队（fail-closed），并记录 `webhook_file_fetch_failed` 告警。`codeup` / `okron` 源不支持该回退，可在门控脚本中补充过滤。
+请求契约：`POST /webhook/<job>`，JSON 对象不超 32 KiB。默认 `okron` 源校验 `X-Okron-Id`、`X-Okron-Timestamp`（±300s）与 `X-Okron-Signature: sha256=<hex>`（对 `<timestamp>.<job>.<event_id>.<raw_body>` 计算 HMAC-SHA256）；`github` 源原生校验 `X-GitHub-Delivery` 与 `X-Hub-Signature-256`；`gitlab` / `codeup` 源原生校验 `X-Codeup-Token` / `X-Gitlab-Token` 与投递 ID 头，并自动透传 `X-*-Event` 事件类型。首次入队返回 `202 queued`，同 `(job, id)` 重投返回 `200 duplicate`（去重记录独立保存在 `webhook_dedupe` 表，不随终态事件裁剪而丢失），被过滤事件返回 `202 filtered`，超过任务级 `webhook_rate_per_min` 限额返回 `429 rate_limited`（`Retry-After: 1`，仅对验签通过且启用的任务计数）；执行失败（`error`/`timeout`）由 `WebhookQueue` 独占按任务级 `max_retries` / `retry_backoff_s` / `retry_jitter_s` 自动退避重试（不叠加进程内重试），耗尽后进入 `dead` 死信状态并保留 payload、`attempts` 与 `last_error`，可用 `okron webhook retry` 手动重放。门控可通过 `OKRON_EVENT_FILE` 读取当前批次事件并决定 `run` 或 `skip`。路径过滤支持从 `commits[].added/modified/removed`、`files`、`changes` 及 `path/filename/new_path/old_path` 等常见字段提取；当 PR/MR payload 本身不含文件列表时，可绑定 `okron gate init github-pr-files` 等门控模板读取 `OKRON_EVENT_FILE` 异步查询并过滤。
 
 Webhook 服务同时提供回环观测端点：`GET /healthz`（JSON：`ok`/`queued`/`running`/`terminal`）与 `GET /metrics`（Prometheus 文本指标）。服务仅绑定 `127.0.0.1`；公网接入请置于 TLS 反向代理之后。
 

@@ -3,12 +3,8 @@
 use crate::core;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::io::Read;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const PROTOCOLS: [&str; 3] = ["hermes", "exit", "json"];
 const MAX_CONTEXT_CHARS: usize = 8192;
@@ -107,10 +103,7 @@ pub fn run_gate_script(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("GATE_NAME", name)
+    cmd.env("GATE_NAME", name)
         .env("GATE_STATE", core::home().join("state"))
         .env("GATE_CURSOR", &cursor_str)
         .env("OKRON_CURSOR", &cursor_str)
@@ -122,16 +115,16 @@ pub fn run_gate_script(
             cmd.env(k, v);
         }
     }
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
 
-    let started = Instant::now();
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    let out = match crate::process::run_command(
+        cmd,
+        None,
+        Duration::from_secs_f64(timeout_s),
+        crate::process::DEFAULT_MAX_CAPTURE_BYTES,
+        true,
+        None,
+    ) {
+        Ok(o) => o,
         Err(exc) => {
             return ScriptOutput {
                 ok: false,
@@ -139,79 +132,31 @@ pub fn run_gate_script(
                 stderr: format!("spawn failed: {exc}"),
                 ms: 0,
                 returncode: -1,
-            }
+            };
         }
     };
 
-    let pid = child.id() as i32;
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-
-    let out_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = stdout_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-    let err_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = stderr_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-
-    let deadline = started + Duration::from_secs_f64(timeout_s);
-    let mut timed_out = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    unsafe {
-                        libc::killpg(pid, libc::SIGKILL);
-                    }
-                    let _ = child.kill();
-                    break child.wait().ok();
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => break None,
-        }
-    };
-
-    let out_raw = out_handle.join().unwrap_or_default();
-    let err_raw = err_handle.join().unwrap_or_default();
-    let ms = started.elapsed().as_millis() as u64;
-    let rc = if timed_out {
-        -9
-    } else {
-        status.and_then(|s| s.code()).unwrap_or(-1)
-    };
-    let ok = !timed_out && rc == 0;
-    let err_msg = if timed_out {
+    let err_msg = if out.timed_out {
         format!("timeout after {timeout_s:.0}s")
     } else {
-        let trimmed = err_raw.trim();
+        let trimmed = out.stderr.trim();
         if !trimmed.is_empty() {
             trimmed.to_string()
-        } else if ok {
+        } else if out.ok {
             String::new()
         } else {
-            format!("exit {rc}")
+            format!("exit {}", out.returncode)
         }
     };
-    let (out_tail, _) = core::truncate_tail_chars(&out_raw, max_output);
+    let (out_tail, _) = core::truncate_tail_chars(&out.stdout, max_output);
     let (err_tail, _) = core::truncate_tail_chars(&err_msg, 800);
 
     ScriptOutput {
-        ok,
+        ok: out.ok,
         stdout: out_tail,
         stderr: err_tail,
-        ms,
-        returncode: rc,
+        ms: out.ms,
+        returncode: out.returncode,
     }
 }
 
@@ -223,19 +168,6 @@ pub fn parse_verdict(stdout: &str) -> Option<Map<String, Value>> {
         .trim();
     let raw: Value = serde_json::from_str(last_line).ok()?;
     let mut map = raw.as_object()?.clone();
-    if map.contains_key("wakeAgent") && !map.contains_key("decision") {
-        let wake = map.get("wakeAgent").and_then(Value::as_bool) != Some(false);
-        let ctx = map.get("context").cloned().unwrap_or(Value::Null);
-        let mut legacy = Map::new();
-        legacy.insert("v".to_string(), json!(0));
-        legacy.insert(
-            "decision".to_string(),
-            json!(if wake { "run" } else { "skip" }),
-        );
-        legacy.insert("reason".to_string(), json!("legacy wakeAgent"));
-        legacy.insert("context".to_string(), ctx);
-        return Some(legacy);
-    }
     let decision = map.get("decision").and_then(Value::as_str)?.to_lowercase();
     if decision != "run" && decision != "skip" {
         return None;
@@ -351,24 +283,6 @@ pub fn decide(
             verdict = None;
             run.stderr = format!("invalid verdict: {problem}");
         }
-    }
-
-    let skip_exit = core::env_int("OKRON_SKIP_EXIT", 10) as i32;
-    if verdict.is_none() && run.returncode == skip_exit && run.stdout.trim().is_empty() {
-        let mut m = Map::new();
-        m.insert("v".to_string(), json!(0));
-        m.insert("decision".to_string(), json!("skip"));
-        m.insert(
-            "reason".to_string(),
-            json!(format!("exit {} (no-work)", run.returncode)),
-        );
-        verdict = Some(m);
-    } else if verdict.is_none() && run.ok && run.stdout.trim().is_empty() {
-        let mut m = Map::new();
-        m.insert("v".to_string(), json!(0));
-        m.insert("decision".to_string(), json!("skip"));
-        m.insert("reason".to_string(), json!("empty output (no-work)"));
-        verdict = Some(m);
     }
 
     let Some(mut v) = verdict else {
@@ -590,7 +504,13 @@ pub fn evaluate_gate(
 }
 
 pub fn template_names() -> &'static [&'static str] {
-    &["basic", "git-changes", "http-json", "rss-atom"]
+    &[
+        "basic",
+        "git-changes",
+        "github-pr-files",
+        "http-json",
+        "rss-atom",
+    ]
 }
 
 fn template_body(template: &str, gate_name: &str) -> Option<String> {
@@ -682,6 +602,154 @@ if out:
          context={"commits": commits})
 else:
     emit(decision="skip", reason="no new commits since last admit")
+"#
+        }
+        "github-pr-files" => {
+            r#"#!/usr/bin/env python3
+"""GATE/1 模板：读取 OKRON_EVENT_FILE 中的 GitHub PR 事件，拉取变更文件并按路径过滤。
+
+环境变量：
+  OKRON_EVENT_FILE   Webhook 分发器注入的事件 JSON 数组路径
+  GITHUB_TOKEN_ENV   存放 token 的环境变量名（默认 GITHUB_TOKEN）
+  GITHUB_API_BASE    API 根地址（默认 https://api.github.com）
+  FILTER_PATHS       逗号分隔的包含 glob（如 src/*.rs,Cargo.toml）
+  EXCLUDE_PATHS      逗号分隔的排除 glob（如 docs/*,*.md）
+"""
+import fnmatch
+import json
+import os
+import re
+import sys
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def emit(**kw):
+    print(json.dumps({"v": 1, **kw}, ensure_ascii=False))
+
+
+def split_globs(raw):
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def extract_pr(event):
+    payload = event.get("payload") if isinstance(event, dict) and isinstance(event.get("payload"), dict) else event
+    if not isinstance(payload, dict):
+        return None
+    repo_obj = payload.get("repository") or {}
+    full_name = str(repo_obj.get("full_name") or "").strip()
+    if "/" not in full_name:
+        owner_obj = repo_obj.get("owner") or {}
+        owner = str(owner_obj.get("login") or owner_obj.get("name") or "").strip()
+        name = str(repo_obj.get("name") or "").strip()
+    else:
+        parts = full_name.split("/")
+        if len(parts) != 2:
+            return None
+        owner, name = parts[0].strip(), parts[1].strip()
+    pr_obj = payload.get("pull_request") or {}
+    number = pr_obj.get("number") or payload.get("number")
+    if not owner or not name or not SAFE_SEGMENT.match(owner) or not SAFE_SEGMENT.match(name):
+        return None
+    if owner in (".", "..") or name in (".", ".."):
+        return None
+    if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
+        return None
+    return owner, name, number
+
+
+def fetch_pr_files(api_base, token, owner, repo, number):
+    files = []
+    base = api_base.rstrip("/")
+    for page in range(1, 11):
+        url = (
+            f"{base}/repos/{urllib.parse.quote(owner, safe='')}/"
+            f"{urllib.parse.quote(repo, safe='')}/pulls/{number}/files"
+            f"?per_page=100&page={page}"
+        )
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "okron-gate/1.1",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read(2 * 1024 * 1024)
+        batch = json.loads(raw)
+        if not isinstance(batch, list):
+            raise RuntimeError("unexpected GitHub files API response")
+        for item in batch:
+            if not isinstance(item, dict):
+                continue
+            for key in ("filename", "previous_filename"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip():
+                    files.append(val.strip())
+        if len(batch) < 100:
+            return sorted(set(files))
+        if page == 10:
+            raise RuntimeError("GitHub PR changed files exceeded 1000-file pagination limit")
+    return sorted(set(files))
+
+
+event_file = os.environ.get("OKRON_EVENT_FILE", "").strip()
+if not event_file:
+    emit(decision="skip", reason="OKRON_EVENT_FILE is not set")
+    raise SystemExit(0)
+
+raw_events = json.loads(Path(event_file).read_text(encoding="utf-8"))
+events = raw_events if isinstance(raw_events, list) else [raw_events]
+targets = []
+for ev in events:
+    info = extract_pr(ev)
+    if info and info not in targets:
+        targets.append(info)
+
+if not targets:
+    emit(decision="skip", reason="no pull_request target in event batch")
+    raise SystemExit(0)
+
+token_env = os.environ.get("GITHUB_TOKEN_ENV", "GITHUB_TOKEN").strip() or "GITHUB_TOKEN"
+token = os.environ.get(token_env, "").strip()
+if not token:
+    print(f"missing GitHub token env {token_env}", file=sys.stderr)
+    raise SystemExit(1)
+
+api_base = os.environ.get("GITHUB_API_BASE", "https://api.github.com").strip() or "https://api.github.com"
+include_globs = split_globs(os.environ.get("FILTER_PATHS", ""))
+exclude_globs = split_globs(os.environ.get("EXCLUDE_PATHS", ""))
+
+all_files = []
+matched = []
+for owner, repo, number in targets:
+    pr_files = fetch_pr_files(api_base, token, owner, repo, number)
+    all_files.extend(pr_files)
+    for path in pr_files:
+        if include_globs and not any(fnmatch.fnmatchcase(path, pat) for pat in include_globs):
+            continue
+        if exclude_globs and any(fnmatch.fnmatchcase(path, pat) for pat in exclude_globs):
+            continue
+        if path not in matched:
+            matched.append(path)
+
+if not matched:
+    emit(decision="skip", reason="no changed PR files matched path filter")
+else:
+    first_owner, first_repo, first_num = targets[0]
+    emit(
+        decision="run",
+        reason=f"{len(matched)} PR file(s) matched",
+        context={
+            "pr": f"{first_owner}/{first_repo}#{first_num}",
+            "matched_files": matched[:50],
+            "total_changed_files": len(set(all_files)),
+        },
+    )
 "#
         }
         "http-json" => {

@@ -150,12 +150,17 @@
 
 ### Requirement: 任务失败重试与退避
 
-任务 MUST 支持 `max_retries`（0..10，默认 0）与 `retry_backoff_s`（0..3600，默认 30）；当执行结果为 `error` 或 `timeout` 且未超过重试次数时 MUST 等待退避后重试，最终 run record MUST 记录 `attempts`。
+任务 MUST 支持统一的 `max_retries`（0..10，定时/手工任务默认 0，Webhook 任务默认 2）、`retry_backoff_s`（0..3600，默认 30）与 `retry_jitter_s`（0..3600，默认 0），CLI 参数为 `--max-retries`、`--retry-backoff`、`--retry-jitter`，并 MUST 移除独立 `--webhook-max-retries`、`--webhook-retry-backoff`、`--webhook-retry-jitter` 参数（仅在读取既有磁盘 JSON 时兼容旧字段）。定时或手工执行遇 `error`/`timeout` 时 MUST 在进程内按退避与抖动重试并记录 `attempts`；Webhook 事件分发 MUST 交由队列统一退避重试，不得在进程内再次 sleep 重试。
 
 #### Scenario: 首次失败后重试成功
 
-- **WHEN** 任务配置 `max_retries=2`、`retry_backoff_s=0`，执行器第一次返回 error 第二次返回 ok
+- **WHEN** 定时任务配置 `max_retries=2`、`retry_backoff_s=0`，执行器第一次返回 error 第二次返回 ok
 - **THEN** 最终 run record 状态为 `ok` 且 `attempts=2`
+
+#### Scenario: 拒绝旧的 Webhook 专属重试参数
+
+- **WHEN** 用户执行 `okron job add` 并传入 `--webhook-max-retries`、`--webhook-retry-backoff` 或 `--webhook-retry-jitter`
+- **THEN** 命令因未知参数失败
 
 ### Requirement: 运行记录自动裁剪
 
@@ -192,22 +197,6 @@
 
 - **WHEN** 通知命令首次退出非零、第二次成功
 - **THEN** 任务执行记录正常写入通知文件，日志包含一次 notify retry
-
-### Requirement: Webhook 变更文件回退任务配置
-
-任务定义 MUST 支持 `webhook_fetch_files`（布尔）、`webhook_api_token_env`（合法环境变量名，1..128 字符，`[A-Za-z_][A-Za-z0-9_]*`）、`webhook_api_base`（`http://` 或 `https://` URL，不含空白，最长 512 字节），三者仅允许用于 `schedule=webhook` 任务。`webhook_fetch_files=true` 时 `webhook_source` MUST 为 `github` 或 `gitlab`，否则 `job add` 与定义校验 MUST 拒绝。CLI MUST 提供 `--webhook-fetch-files`、`--webhook-api-token-env <ENV>`、`--webhook-api-base <URL>`。
-
-#### Scenario: 拒绝不支持的源和非法参数
-
-- **WHEN** 用户为 `webhook_source=okron` 或 `codeup` 任务传入 `--webhook-fetch-files`
-- **THEN** `job add` 失败并提示仅支持 github/gitlab
-- **WHEN** `--webhook-api-token-env` 为非法环境变量名或 `--webhook-api-base` 非 http(s) URL
-- **THEN** `job add` 失败
-
-#### Scenario: 合法配置持久化
-
-- **WHEN** 用户为 github/gitlab Webhook 任务传入合法参数
-- **THEN** 任务定义保存 `webhook_fetch_files` 与可选 `webhook_api_token_env` / `webhook_api_base`
 
 ### Requirement: Webhook 限流任务配置
 

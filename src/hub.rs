@@ -1,21 +1,28 @@
 //! 单二进制内置 MCP Hub 与客户端：支持 `stdio` 与 Streamable `http` 上游、凭据注入、命名空间聚合与故障隔离。
 
-use crate::{core, mcp};
+use crate::{core, http_mcp, mcp};
 use reqwest::blocking::Client as HttpClient;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+static HUB_STOP: AtomicBool = AtomicBool::new(false);
+const MAX_STDIO_MCP_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+extern "C" fn handle_hub_stop_signal(_sig: libc::c_int) {
+    HUB_STOP.store(true, Ordering::SeqCst);
+}
 
 #[derive(Debug, Clone)]
 pub struct ToolDef {
@@ -188,7 +195,7 @@ pub fn merge_secrets(spec: &Map<String, Value>) -> MergedSecrets {
 
 pub enum McpSession {
     Stdio(StdioMcpClient),
-    Http(HttpMcpClient),
+    Http(Box<HttpMcpClient>),
 }
 
 type PendingMap = HashMap<i64, mpsc::Sender<Result<Value, String>>>;
@@ -217,56 +224,29 @@ fn run_command_input(command: &str, input: &str, timeout: Duration) -> Result<St
             return Err(err);
         }
     };
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn sampling command: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let data = format!("{input}\n");
-        thread::spawn(move || {
-            let _ = stdin.write_all(data.as_bytes());
-        });
+    cmd.env("OKRON_IN_SAMPLING_HOOK", "1");
+    let mut bytes = input.as_bytes().to_vec();
+    bytes.push(b'\n');
+    let out = crate::process::run_command(
+        cmd,
+        Some(bytes),
+        timeout,
+        crate::process::DEFAULT_MAX_CAPTURE_BYTES,
+        true,
+        None,
+    )
+    .map_err(|e| format!("failed to spawn sampling command: {e}"))?;
+    if out.timed_out {
+        return Err("sampling command timed out".to_string());
     }
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let out_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("sampling command timed out".to_string());
-            }
-        }
-    };
-    let out = String::from_utf8_lossy(&out_thread.join().unwrap_or_default()).into_owned();
-    let err = String::from_utf8_lossy(&err_thread.join().unwrap_or_default()).into_owned();
-    if !status.success() {
+    if !out.ok {
         return Err(format!(
             "sampling command exited with {}: {}",
-            status.code().unwrap_or(1),
-            err.trim()
+            out.returncode,
+            out.stderr.trim()
         ));
     }
-    Ok(out)
+    Ok(out.stdout)
 }
 
 pub(crate) fn handle_sampling_request(method: &str, params: &Value) -> Result<Value, String> {
@@ -282,6 +262,9 @@ pub(crate) fn handle_sampling_request(method: &str, params: &Value) -> Result<Va
 fn handle_sampling_request_inner(method: &str, params: &Value) -> Result<Value, String> {
     if method != "sampling/createMessage" {
         return Err(format!("unsupported client request method {method:?}"));
+    }
+    if env::var("OKRON_IN_SAMPLING_HOOK").as_deref() == Ok("1") {
+        return Err("recursive sampling hook blocked".to_string());
     }
     let Some(command) = core::sampling_command() else {
         return Err(
@@ -349,9 +332,10 @@ impl StdioMcpClient {
         let stdin_reader = stdin.clone();
 
         thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line_res in reader.lines() {
-                let Ok(line) = line_res else { break };
+            let mut reader = BufReader::new(stdout);
+            while let Ok(Some(line)) =
+                crate::process::read_bounded_line(&mut reader, MAX_STDIO_MCP_LINE_BYTES)
+            {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -465,17 +449,8 @@ impl StdioMcpClient {
             let _ = g.take();
         }
         let pgid = self.child.id() as i32;
-        if matches!(self.child.try_wait(), Ok(None)) {
-            unsafe {
-                libc::killpg(pgid, libc::SIGTERM);
-            }
-            thread::sleep(Duration::from_millis(40));
-            if matches!(self.child.try_wait(), Ok(None)) {
-                unsafe {
-                    libc::killpg(pgid, libc::SIGKILL);
-                }
-            }
-        }
+        // 即使外层包装进程已先退出，也无条件回收整个进程组以防孙进程残留。
+        let _ = crate::process::kill_process_group(pgid, Duration::from_millis(50));
         let _ = self.child.wait();
     }
 }
@@ -489,11 +464,36 @@ impl Drop for StdioMcpClient {
 pub struct HttpMcpClient {
     url: String,
     client: HttpClient,
-    headers: HeaderMap,
+    headers: Mutex<HeaderMap>,
     session_id: Mutex<Option<String>>,
     next_id: AtomicI64,
     capabilities: Value,
+    client_capabilities: Value,
+    oauth_ctx: Option<(String, Map<String, Value>)>,
     broker: Option<(String, PathBuf, crate::broker::BrokerRole)>,
+}
+
+impl Drop for HttpMcpClient {
+    fn drop(&mut self) {
+        let sid = self.session_id.lock().ok().and_then(|mut g| g.take());
+        let Some(sid) = sid else { return };
+        if let Some((ref server, ref socket, ref role)) = self.broker {
+            let headers = vec![("Mcp-Session-Id".to_string(), sid)];
+            let _ = crate::broker::http_mcp_request(
+                socket,
+                server,
+                "DELETE",
+                &headers,
+                "",
+                Duration::from_secs(1),
+                role,
+            );
+            return;
+        }
+        if let Ok(hdrs) = self.headers.lock() {
+            http_mcp::send_session_delete(&self.client, &self.url, &hdrs, &sid);
+        }
+    }
 }
 
 impl HttpMcpClient {
@@ -502,6 +502,7 @@ impl HttpMcpClient {
         raw_headers: &HashMap<String, String>,
         timeout: Duration,
         client_capabilities: &Value,
+        oauth_ctx: Option<(String, Map<String, Value>)>,
     ) -> Result<Self, String> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -517,16 +518,16 @@ impl HttpMcpClient {
                 headers.insert(hn, hv);
             }
         }
-        let client = HttpClient::builder()
-            .build()
-            .map_err(|e| format!("http client build failed: {e}"))?;
+        let client = http_mcp::build_client(timeout)?;
         let mut http = Self {
             url: url.to_string(),
             client,
-            headers,
+            headers: Mutex::new(headers),
             session_id: Mutex::new(None),
             next_id: AtomicI64::new(1),
             capabilities: Value::Null,
+            client_capabilities: client_capabilities.clone(),
+            oauth_ctx,
             broker: None,
         };
         http.initialize(timeout, client_capabilities)?;
@@ -540,16 +541,16 @@ impl HttpMcpClient {
         client_capabilities: &Value,
         role: crate::broker::BrokerRole,
     ) -> Result<Self, String> {
-        let client = HttpClient::builder()
-            .build()
-            .map_err(|e| format!("http client build failed: {e}"))?;
+        let client = http_mcp::build_client(timeout)?;
         let mut http = Self {
             url: String::new(),
             client,
-            headers: HeaderMap::new(),
+            headers: Mutex::new(HeaderMap::new()),
             session_id: Mutex::new(None),
             next_id: AtomicI64::new(1),
             capabilities: Value::Null,
+            client_capabilities: client_capabilities.clone(),
+            oauth_ctx: None,
             broker: Some((server.to_string(), socket.to_path_buf(), role)),
         };
         http.initialize(timeout, client_capabilities)?;
@@ -571,34 +572,106 @@ impl HttpMcpClient {
         Ok(())
     }
 
-    fn send_sampling_reply(&self, reply: &Value, timeout: Duration) -> Result<(), String> {
-        let mut reply_headers = self.headers.clone();
-        reply_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        if let Ok(guard) = self.session_id.lock() {
-            if let Some(ref sid) = *guard {
-                if let Ok(val) = HeaderValue::from_str(sid) {
-                    reply_headers.insert(HeaderName::from_static("mcp-session-id"), val);
-                }
+    fn reinitialize(&self, timeout: Duration) -> Result<(), String> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": self.client_capabilities,
+                "clientInfo": {"name": "okron", "version": env!("CARGO_PKG_VERSION")},
+            },
+        });
+        let (status, sid_hdr, ctype, text) = self.send_payload(&payload, timeout)?;
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP MCP re-initialize returned status {status}"));
+        }
+        if let Some(sid_hdr) = sid_hdr {
+            if let Ok(mut guard) = self.session_id.lock() {
+                *guard = Some(sid_hdr);
             }
         }
-        let req = self
+        let msg_val: Value = if ctype.to_lowercase().contains("text/event-stream") {
+            http_mcp::parse_sse_response_for_id(&text, id)
+                .ok_or_else(|| "SSE stream contained no matching JSON-RPC response".to_string())?
+        } else {
+            serde_json::from_str(&text)
+                .map_err(|e| format!("invalid JSON-RPC HTTP response: {e}"))?
+        };
+        if let Some(err) = msg_val.get("error") {
+            let m = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("MCP HTTP error");
+            return Err(m.to_string());
+        }
+        let _ = self.notify("notifications/initialized", timeout);
+        Ok(())
+    }
+
+    fn send_payload_once(
+        &self,
+        payload: &Value,
+        timeout: Duration,
+    ) -> Result<(u16, Option<String>, String, String), String> {
+        let base_headers = self.headers.lock().map(|g| g.clone()).unwrap_or_default();
+        let current_sid = self.session_id.lock().ok().and_then(|g| g.clone());
+        let mut req = self
             .client
             .post(&self.url)
-            .headers(reply_headers)
+            .headers(base_headers.clone())
             .timeout(timeout)
-            .json(reply);
-        let resp = req.send().map_err(|e| {
-            if e.is_timeout() {
-                "timeout sending HTTP MCP sampling reply".to_string()
-            } else {
-                format!("HTTP MCP sampling reply failed: {e}")
-            }
-        })?;
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(format!("HTTP MCP sampling reply returned status {status}"));
+            .json(payload);
+        if let Some(ref sid) = current_sid {
+            req = req.header("Mcp-Session-Id", sid);
         }
-        Ok(())
+        let resp = req
+            .send()
+            .map_err(|e| http_mcp::sanitize_http_error(&e, &self.url, "HTTP MCP request failed"))?;
+        let status = resp.status().as_u16();
+        let sid = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        if let Some(sid_hdr) = sid.clone() {
+            if let Ok(mut guard) = self.session_id.lock() {
+                *guard = Some(sid_hdr);
+            }
+        }
+        let ctype = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let text = if ctype.to_ascii_lowercase().contains("text/event-stream") {
+            let req_id = payload.get("id");
+            let active_sid = sid.as_deref().or(current_sid.as_deref());
+            let mut reply_fn = |reply: &Value| {
+                http_mcp::post_sampling_reply(
+                    &self.client,
+                    &self.url,
+                    &base_headers,
+                    active_sid,
+                    reply,
+                    timeout,
+                    "HTTP MCP",
+                )
+            };
+            let (raw, _) = http_mcp::read_sse_exchange(
+                resp,
+                req_id,
+                http_mcp::MAX_HTTP_MCP_BYTES,
+                &mut reply_fn,
+            )?;
+            raw
+        } else {
+            http_mcp::read_bounded_body(resp, http_mcp::MAX_HTTP_MCP_BYTES)?
+        };
+        Ok((status, sid, ctype, text))
     }
 
     fn send_payload(
@@ -625,103 +698,32 @@ impl HttpMcpClient {
             )?;
             return Ok((resp.status, resp.session_id, resp.content_type, resp.body));
         }
-        let mut req = self
-            .client
-            .post(&self.url)
-            .headers(self.headers.clone())
-            .timeout(timeout)
-            .json(payload);
-        if let Ok(guard) = self.session_id.lock() {
-            if let Some(ref sid) = *guard {
-                req = req.header("Mcp-Session-Id", sid);
+
+        let (status, sid, ctype, text) = self.send_payload_once(payload, timeout)?;
+        if status == 401 {
+            if let Some((ref sname, ref spec)) = self.oauth_ctx {
+                let stale = self
+                    .headers
+                    .lock()
+                    .ok()
+                    .and_then(|h| {
+                        h.get(AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToString::to_string)
+                    })
+                    .and_then(|s| s.strip_prefix("Bearer ").map(ToString::to_string));
+                if let Ok(fresh) =
+                    crate::oauth::force_refresh_bearer_token(sname, spec, stale.as_deref())
+                {
+                    if let Ok(val) = HeaderValue::from_str(&format!("Bearer {fresh}")) {
+                        if let Ok(mut h) = self.headers.lock() {
+                            h.insert(AUTHORIZATION, val);
+                        }
+                        return self.send_payload_once(payload, timeout);
+                    }
+                }
             }
         }
-        let resp = req.send().map_err(|e| {
-            if e.is_timeout() {
-                "timeout".to_string()
-            } else {
-                format!("HTTP MCP request failed: {e}")
-            }
-        })?;
-        let status = resp.status().as_u16();
-        let sid = resp
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-            .map(ToString::to_string);
-        if let Some(sid_hdr) = sid.clone() {
-            if let Ok(mut guard) = self.session_id.lock() {
-                *guard = Some(sid_hdr);
-            }
-        }
-        let ctype = resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let text = if ctype.to_ascii_lowercase().contains("text/event-stream") {
-            let req_id = payload.get("id").cloned();
-            let mut reader = BufReader::new(resp);
-            let mut raw = String::new();
-            let mut line = String::new();
-            loop {
-                line.clear();
-                let n = reader.read_line(&mut line).map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::TimedOut
-                        || e.kind() == std::io::ErrorKind::WouldBlock
-                    {
-                        "timeout".to_string()
-                    } else {
-                        format!("HTTP SSE read failed: {e}")
-                    }
-                })?;
-                if n == 0 {
-                    break;
-                }
-                raw.push_str(&line);
-                let Some(data) = line.trim_start().strip_prefix("data:") else {
-                    continue;
-                };
-                let data = data.trim();
-                if data.is_empty() || data == "[DONE]" {
-                    continue;
-                }
-                let Ok(Value::Object(msg)) = serde_json::from_str::<Value>(data) else {
-                    continue;
-                };
-                if let Some(method) = msg.get("method").and_then(Value::as_str) {
-                    // 服务端发起请求（如 sampling/createMessage）：处理并通过独立 POST 回传应答。
-                    if let Some(server_id) = msg.get("id").cloned() {
-                        let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                        let reply = match handle_sampling_request(method, &params) {
-                            Ok(result) => {
-                                json!({"jsonrpc": "2.0", "id": server_id, "result": result})
-                            }
-                            Err(err) => json!({
-                                "jsonrpc": "2.0",
-                                "id": server_id,
-                                "error": {"code": -32601, "message": err}
-                            }),
-                        };
-                        self.send_sampling_reply(&reply, timeout)?;
-                    }
-                    continue;
-                }
-                if req_id.is_some() && msg.get("id") == req_id.as_ref() {
-                    break;
-                }
-            }
-            raw
-        } else {
-            resp.text().map_err(|e| {
-                if e.is_timeout() {
-                    "timeout".to_string()
-                } else {
-                    format!("HTTP body read failed: {e}")
-                }
-            })?
-        };
         Ok((status, sid, ctype, text))
     }
 
@@ -739,7 +741,21 @@ impl HttpMcpClient {
             "method": method,
             "params": params,
         });
-        let (status, sid_hdr, ctype, text) = self.send_payload(&payload, timeout)?;
+        let had_session = self.session_id.lock().ok().is_some_and(|g| g.is_some());
+        let (mut status, mut sid_hdr, mut ctype, mut text) =
+            self.send_payload(&payload, timeout)?;
+        if status == 404 && method != "initialize" && had_session {
+            if let Ok(mut guard) = self.session_id.lock() {
+                *guard = None;
+            }
+            if self.reinitialize(timeout).is_ok() {
+                let retry_res = self.send_payload(&payload, timeout)?;
+                status = retry_res.0;
+                sid_hdr = retry_res.1;
+                ctype = retry_res.2;
+                text = retry_res.3;
+            }
+        }
         if !(200..300).contains(&status) {
             return Err(format!("HTTP MCP returned status {status}"));
         }
@@ -750,24 +766,7 @@ impl HttpMcpClient {
         }
         let ctype = ctype.to_lowercase();
         let msg_val: Value = if ctype.contains("text/event-stream") {
-            let mut matched = None;
-            for line in text.lines() {
-                if let Some(data) = line.strip_prefix("data:") {
-                    let payload = data.trim();
-                    if payload.is_empty() || payload == "[DONE]" {
-                        continue;
-                    }
-                    if let Ok(v) = serde_json::from_str::<Value>(payload) {
-                        if v.get("method").is_none()
-                            && v.get("id").and_then(Value::as_i64) == Some(id)
-                        {
-                            matched = Some(v);
-                            break;
-                        }
-                    }
-                }
-            }
-            matched
+            http_mcp::parse_sse_response_for_id(&text, id)
                 .ok_or_else(|| "SSE stream contained no matching JSON-RPC response".to_string())?
         } else {
             serde_json::from_str(&text)
@@ -850,29 +849,32 @@ impl McpSession {
         } else {
             let url = spec.get("url").and_then(Value::as_str).unwrap_or("");
             if let Some(socket) = core::broker_socket() {
-                return Ok(Self::Http(HttpMcpClient::connect_broker(
+                return Ok(Self::Http(Box::new(HttpMcpClient::connect_broker(
                     sname,
                     &socket,
                     timeout,
                     &client_capabilities,
                     role,
-                )?));
+                )?)));
             }
             let merged = merge_secrets(spec);
             let mut headers = merged.headers;
             let has_auth = headers
                 .keys()
                 .any(|k| k.eq_ignore_ascii_case("authorization"));
+            let mut oauth_ctx = None;
             if !has_auth && spec.get("oauth").is_some_and(|v| !v.is_null()) {
                 let token = crate::oauth::bearer_token(sname, spec)?;
                 headers.insert("Authorization".to_string(), format!("Bearer {token}"));
+                oauth_ctx = Some((sname.to_string(), spec.clone()));
             }
-            Ok(Self::Http(HttpMcpClient::connect(
+            Ok(Self::Http(Box::new(HttpMcpClient::connect(
                 url,
                 &headers,
                 timeout,
                 &client_capabilities,
-            )?))
+                oauth_ctx,
+            )?)))
         }
     }
 
@@ -1529,21 +1531,58 @@ pub fn probe_server(name: &str, timeout_s: Option<f64>) -> Result<Value, String>
     }))
 }
 
+struct HubSignalGuard {
+    old_int: libc::sigaction,
+    old_term: libc::sigaction,
+}
+
+impl HubSignalGuard {
+    fn install() -> Self {
+        HUB_STOP.store(false, Ordering::SeqCst);
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = handle_hub_stop_signal as *const () as libc::sighandler_t;
+            libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_flags = 0;
+            let mut old_int: libc::sigaction = std::mem::zeroed();
+            let mut old_term: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGINT, &sa, &mut old_int);
+            libc::sigaction(libc::SIGTERM, &sa, &mut old_term);
+            Self { old_int, old_term }
+        }
+    }
+}
+
+impl Drop for HubSignalGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::sigaction(libc::SIGINT, &self.old_int, std::ptr::null_mut());
+            libc::sigaction(libc::SIGTERM, &self.old_term, std::ptr::null_mut());
+        }
+    }
+}
+
 pub fn serve(profile: &str) -> i32 {
     let connect_timeout =
         Duration::from_secs_f64(core::env_float("OKRON_HUB_CONNECT_TIMEOUT", 10.0).max(0.2));
     let call_timeout =
         Duration::from_secs_f64(core::env_float("OKRON_HUB_CALL_TIMEOUT", 120.0).max(0.5));
     let max_parallel = core::env_int("OKRON_HUB_PARALLEL", 8).max(1) as usize;
+    let _sig_guard = HubSignalGuard::install();
 
-    // 上游发现放到后台线程：MCP initialize / ping 立即响应，不再被慢启动的
-    // stdio/HTTP 上游阻塞；tools/list 与 tools/call 在首次需要时等待目录就绪。
+    // 上游发现放到后台线程：若主循环先 EOF/SIGTERM 退出，shutdown_flag 确保后台线程完成即刻回收全部子进程。
     let (catalog_tx, catalog_rx) = mpsc::channel::<HubCatalog>();
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let shutting_down_bg = shutting_down.clone();
     let init_profile = profile.to_string();
     thread::Builder::new()
         .name("okron-hub-init".to_string())
         .spawn(move || {
             let catalog = build_catalog(&init_profile, connect_timeout, call_timeout, max_parallel);
+            if shutting_down_bg.load(Ordering::SeqCst) {
+                drop(catalog);
+                return;
+            }
             let _ = catalog_tx.send(catalog);
         })
         .ok();
@@ -1552,9 +1591,19 @@ pub fn serve(profile: &str) -> i32 {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out_lock = stdout.lock();
+    let mut stdin_reader = BufReader::new(stdin.lock());
 
-    for line_res in stdin.lock().lines() {
-        let Ok(line) = line_res else { break };
+    loop {
+        if HUB_STOP.load(Ordering::SeqCst) {
+            break;
+        }
+        let line =
+            match crate::process::read_bounded_line(&mut stdin_reader, MAX_STDIO_MCP_LINE_BYTES) {
+                Ok(Some(l)) => l,
+                Ok(None) => break,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1823,6 +1872,10 @@ pub fn serve(profile: &str) -> i32 {
         }
     }
 
+    shutting_down.store(true, Ordering::SeqCst);
     drop(catalog);
+    while let Ok(late) = catalog_rx.try_recv() {
+        drop(late);
+    }
     0
 }

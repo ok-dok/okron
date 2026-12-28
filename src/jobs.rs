@@ -2,16 +2,67 @@
 
 use crate::{agents, core, gate};
 use chrono::{DateTime, Local};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobDef {
+    pub name: String,
+    pub schedule: Value,
+    #[serde(default)]
+    pub gate: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    pub prompt: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub allow_write: bool,
+    #[serde(default)]
+    pub timeout_s: Option<i64>,
+    #[serde(default)]
+    pub max_retries: i64,
+    #[serde(default = "default_backoff_s")]
+    pub retry_backoff_s: i64,
+    #[serde(default)]
+    pub retry_jitter_s: i64,
+    #[serde(default)]
+    pub notify_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_filter: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_rate_per_min: Option<i64>,
+    #[serde(default)]
+    pub created_at: f64,
+    #[serde(default)]
+    pub last_run_at: Value,
+    #[serde(default)]
+    pub last_slot: Value,
+    #[serde(default)]
+    pub last_status: Value,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_backoff_s() -> i64 {
+    30
+}
 
 pub const AFTER_AGENT_POLICIES: [&str; 3] = ["queue", "merge", "replace"];
 pub const WEBHOOK_SOURCES: [&str; 4] = ["okron", "github", "gitlab", "codeup"];
@@ -208,26 +259,54 @@ fn validate_webhook_filter(value: &Value) -> Option<String> {
     None
 }
 
-fn valid_env_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return false;
+fn check_removed_webhook_file_fields(job: &Map<String, Value>) -> Option<String> {
+    for key in [
+        "webhook_fetch_files",
+        "webhook_api_token_env",
+        "webhook_api_base",
+    ] {
+        if job.get(key).is_some_and(|v| !v.is_null()) {
+            return Some(format!(
+                "{key} was removed in v1.1.0-alpha; use `okron gate init github-pr-files` instead"
+            ));
+        }
     }
-    name.len() <= 128 && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    None
 }
 
-fn valid_api_base(base: &str) -> bool {
-    let trimmed = base.trim();
-    !trimmed.is_empty()
-        && trimmed.len() <= 512
-        && !trimmed.chars().any(char::is_whitespace)
-        && (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+pub fn effective_retry_params(job: &Map<String, Value>) -> (u32, f64, f64) {
+    let is_webhook = job
+        .get("schedule")
+        .and_then(Value::as_object)
+        .and_then(|s| s.get("kind"))
+        .and_then(Value::as_str)
+        == Some("webhook");
+    let default_retries = if is_webhook { 2 } else { 0 };
+    let max_retries = job
+        .get("max_retries")
+        .or_else(|| job.get("webhook_max_retries"))
+        .and_then(Value::as_i64)
+        .unwrap_or(default_retries)
+        .clamp(0, 10) as u32;
+    let backoff_s = job
+        .get("retry_backoff_s")
+        .or_else(|| job.get("webhook_retry_backoff_s"))
+        .and_then(Value::as_f64)
+        .unwrap_or(30.0)
+        .clamp(0.0, 3600.0);
+    let jitter_s = job
+        .get("retry_jitter_s")
+        .or_else(|| job.get("webhook_retry_jitter_s"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .clamp(0.0, 3600.0);
+    (max_retries, backoff_s, jitter_s)
 }
 
 pub fn definition_problem(job: &Map<String, Value>) -> Option<String> {
+    if let Some(removed) = check_removed_webhook_file_fields(job) {
+        return Some(removed);
+    }
     let Some(name) = job.get("name").and_then(Value::as_str) else {
         return Some("name missing or invalid".to_string());
     };
@@ -268,47 +347,6 @@ pub fn definition_problem(job: &Map<String, Value>) -> Option<String> {
         }
         if let Some(problem) = validate_webhook_filter(filter) {
             return Some(problem);
-        }
-    }
-    if let Some(v) = job.get("webhook_fetch_files").filter(|v| !v.is_null()) {
-        if kind != "webhook" {
-            return Some("webhook_fetch_files only applies to webhook jobs".to_string());
-        }
-        if !v.is_boolean() {
-            return Some("webhook_fetch_files must be a boolean".to_string());
-        }
-    }
-    if let Some(v) = job.get("webhook_api_token_env").filter(|v| !v.is_null()) {
-        if kind != "webhook" {
-            return Some("webhook_api_token_env only applies to webhook jobs".to_string());
-        }
-        let Some(name) = v.as_str() else {
-            return Some("webhook_api_token_env must be a string".to_string());
-        };
-        if !valid_env_name(name) {
-            return Some("webhook_api_token_env must be a valid env var name".to_string());
-        }
-    }
-    if let Some(v) = job.get("webhook_api_base").filter(|v| !v.is_null()) {
-        if kind != "webhook" {
-            return Some("webhook_api_base only applies to webhook jobs".to_string());
-        }
-        let Some(base) = v.as_str() else {
-            return Some("webhook_api_base must be a string".to_string());
-        };
-        if !valid_api_base(base) {
-            return Some("webhook_api_base must be an http:// or https:// URL".to_string());
-        }
-    }
-    if kind == "webhook" && job.get("webhook_fetch_files").and_then(Value::as_bool) == Some(true) {
-        let source = job
-            .get("webhook_source")
-            .and_then(Value::as_str)
-            .unwrap_or("okron");
-        if source != "github" && source != "gitlab" {
-            return Some(
-                "webhook_fetch_files only supports github or gitlab webhook_source".to_string(),
-            );
         }
     }
     if let Some(v) = job.get("timezone").filter(|v| !v.is_null()) {
@@ -371,21 +409,26 @@ pub fn definition_problem(job: &Map<String, Value>) -> Option<String> {
             return Some("timeout_s must be an integer".to_string());
         }
     }
-    if let Some(v) = job.get("max_retries") {
-        if !v.is_null() && (v.is_boolean() || !v.as_i64().is_some_and(|n| (0..=10).contains(&n))) {
-            return Some("max_retries must be an integer between 0 and 10".to_string());
-        }
-    }
-    if let Some(v) = job.get("retry_backoff_s") {
-        if !v.is_null() && (v.is_boolean() || !v.as_i64().is_some_and(|n| (0..=3600).contains(&n)))
-        {
-            return Some("retry_backoff_s must be an integer between 0 and 3600".to_string());
+    for (key, max) in [
+        ("max_retries", 10i64),
+        ("retry_backoff_s", 3600i64),
+        ("retry_jitter_s", 3600i64),
+    ] {
+        if let Some(v) = job.get(key) {
+            if !v.is_null()
+                && (v.is_boolean() || !v.as_i64().is_some_and(|n| (0..=max).contains(&n)))
+            {
+                return Some(format!("{key} must be an integer between 0 and {max}"));
+            }
         }
     }
     None
 }
 
 pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+    if let Some(removed) = check_removed_webhook_file_fields(spec) {
+        return Err(format!("okron: {removed}"));
+    }
     let name = spec.get("name").and_then(Value::as_str).unwrap_or("");
     if !agents::name_re().is_match(name) {
         return Err(format!("okron: bad job name {name:?}"));
@@ -407,13 +450,19 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
         _ => return Err("okron: unsupported schedule".to_string()),
     };
 
-    let sched_kind = schedule.get("kind").and_then(Value::as_str).unwrap_or("");
+    let sched_kind = schedule
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let sched_kind = sched_kind.as_str();
 
     let gate_name = spec
         .get("gate")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    if let Some(g) = gate_name {
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    if let Some(ref g) = gate_name {
         gate::resolve_gate(g)?;
     }
 
@@ -423,12 +472,6 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
     let after_agent = spec.get("after_agent");
     let webhook_source = spec.get("webhook_source");
     let webhook_filter = spec.get("webhook_filter");
-    let webhook_max_retries = spec.get("webhook_max_retries");
-    let webhook_retry_backoff_s = spec.get("webhook_retry_backoff_s");
-    let webhook_retry_jitter_s = spec.get("webhook_retry_jitter_s");
-    let webhook_fetch_files = spec.get("webhook_fetch_files");
-    let webhook_api_token_env = spec.get("webhook_api_token_env");
-    let webhook_api_base = spec.get("webhook_api_base");
     let webhook_rate_per_min = spec.get("webhook_rate_per_min");
     let timezone = spec.get("timezone");
 
@@ -456,61 +499,7 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
         }
         _ => None,
     };
-    let fetch_files_val = match webhook_fetch_files {
-        Some(v) if !v.is_null() => {
-            if sched_kind != "webhook" {
-                return Err("okron: webhook_fetch_files only applies to webhook jobs".to_string());
-            }
-            v.as_bool()
-                .ok_or_else(|| "okron: webhook_fetch_files must be a boolean".to_string())?
-        }
-        _ => false,
-    };
-    let token_env_val = match webhook_api_token_env {
-        Some(v) if !v.is_null() => {
-            if sched_kind != "webhook" {
-                return Err("okron: webhook_api_token_env only applies to webhook jobs".to_string());
-            }
-            let name = v
-                .as_str()
-                .ok_or_else(|| "okron: webhook_api_token_env must be a string".to_string())?;
-            if !valid_env_name(name) {
-                return Err("okron: webhook_api_token_env must be a valid env var name".to_string());
-            }
-            Some(name.to_string())
-        }
-        _ => None,
-    };
-    let api_base_val = match webhook_api_base {
-        Some(v) if !v.is_null() => {
-            if sched_kind != "webhook" {
-                return Err("okron: webhook_api_base only applies to webhook jobs".to_string());
-            }
-            let base = v
-                .as_str()
-                .ok_or_else(|| "okron: webhook_api_base must be a string".to_string())?;
-            if !valid_api_base(base) {
-                return Err(
-                    "okron: webhook_api_base must be an http:// or https:// URL".to_string()
-                );
-            }
-            Some(base.trim().to_string())
-        }
-        _ => None,
-    };
-    if fetch_files_val {
-        let source = webhook_source
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("okron");
-        if source != "github" && source != "gitlab" {
-            return Err(
-                "okron: webhook_fetch_files only supports github or gitlab webhook_source"
-                    .to_string(),
-            );
-        }
-    }
-    let parse_bounded =
+    let parse_bounded_webhook =
         |v: Option<&Value>, key: &str, max: i64, default: i64| -> Result<i64, String> {
             match v {
                 Some(v) if !v.is_null() => {
@@ -528,16 +517,11 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
                 _ => Ok(default),
             }
         };
-    let webhook_max_retries_val = parse_bounded(webhook_max_retries, "webhook_max_retries", 10, 2)?;
-    let webhook_retry_backoff_val =
-        parse_bounded(webhook_retry_backoff_s, "webhook_retry_backoff_s", 3600, 30)?;
-    let webhook_retry_jitter_val =
-        parse_bounded(webhook_retry_jitter_s, "webhook_retry_jitter_s", 3600, 0)?;
     let webhook_rate_per_min_val =
-        parse_bounded(webhook_rate_per_min, "webhook_rate_per_min", 60_000, 0)?;
+        parse_bounded_webhook(webhook_rate_per_min, "webhook_rate_per_min", 60_000, 0)?;
 
-    let agent_name = agent_val.and_then(Value::as_str);
-    if let Some(ag_name) = agent_name {
+    let agent_name = agent_val.and_then(Value::as_str).map(ToString::to_string);
+    if let Some(ref ag_name) = agent_name {
         let ag_spec = agents::load(ag_name)?;
         if after_agent.and_then(Value::as_str) == Some("replace")
             && ag_spec.get("protocol").and_then(Value::as_str) != Some("acp")
@@ -558,97 +542,101 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
         }
         _ => None,
     };
-    let max_retries = match spec.get("max_retries") {
-        Some(v) if !v.is_null() => {
-            let n = v
-                .as_i64()
-                .ok_or_else(|| "okron: max_retries must be an integer".to_string())?;
-            if !(0..=10).contains(&n) {
-                return Err("okron: max_retries must be between 0 and 10".to_string());
+    let parse_retry =
+        |primary: &str, legacy: &str, max: i64, default: i64| -> Result<i64, String> {
+            let raw = spec.get(primary).filter(|v| !v.is_null()).or_else(|| {
+                if sched_kind == "webhook" {
+                    spec.get(legacy).filter(|v| !v.is_null())
+                } else {
+                    None
+                }
+            });
+            match raw {
+                Some(v) => {
+                    if v.is_boolean() {
+                        return Err(format!("okron: {primary} must be an integer"));
+                    }
+                    let n = v
+                        .as_i64()
+                        .ok_or_else(|| format!("okron: {primary} must be an integer"))?;
+                    if !(0..=max).contains(&n) {
+                        return Err(format!("okron: {primary} must be between 0 and {max}"));
+                    }
+                    Ok(n)
+                }
+                None => Ok(default),
             }
-            n
-        }
-        _ => 0,
-    };
-    let retry_backoff_s = match spec.get("retry_backoff_s") {
-        Some(v) if !v.is_null() => {
-            let n = v
-                .as_i64()
-                .ok_or_else(|| "okron: retry_backoff_s must be an integer".to_string())?;
-            if !(0..=3600).contains(&n) {
-                return Err("okron: retry_backoff_s must be between 0 and 3600".to_string());
-            }
-            n
-        }
-        _ => 30,
-    };
+        };
+    let default_retries = if sched_kind == "webhook" { 2 } else { 0 };
+    let max_retries = parse_retry("max_retries", "webhook_max_retries", 10, default_retries)?;
+    let retry_backoff_s = parse_retry("retry_backoff_s", "webhook_retry_backoff_s", 3600, 30)?;
+    let retry_jitter_s = parse_retry("retry_jitter_s", "webhook_retry_jitter_s", 3600, 0)?;
 
-    let mut out = json!({
-        "name": name,
-        "schedule": schedule,
-        "gate": gate_name,
-        "agent": agent_name,
-        "prompt": prompt,
-        "enabled": spec.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-        "allow_write": spec.get("allow_write").and_then(Value::as_bool).unwrap_or(false),
-        "timeout_s": timeout_s,
-        "max_retries": max_retries,
-        "retry_backoff_s": retry_backoff_s,
-        "notify_command": spec.get("notify_command").and_then(Value::as_str).filter(|s| !s.is_empty()),
-        "created_at": spec.get("created_at").and_then(Value::as_f64).unwrap_or_else(core::now_epoch_f64),
-        "last_run_at": spec.get("last_run_at").cloned().unwrap_or(Value::Null),
-        "last_slot": spec.get("last_slot").cloned().unwrap_or(Value::Null),
-        "last_status": spec.get("last_status").cloned().unwrap_or(Value::Null),
-    })
-    .as_object()
-    .cloned()
-    .unwrap();
-
-    if let Some(tz) = timezone_val {
-        out.insert("timezone".to_string(), json!(tz));
-    }
-    if sched_kind == "webhook" {
-        out.insert(
-            "after_agent".to_string(),
-            json!(after_agent
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("queue")),
-        );
-        out.insert(
-            "webhook_source".to_string(),
-            json!(webhook_source
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("okron")),
-        );
-        if let Some(filter) = webhook_filter.filter(|v| !v.is_null()) {
-            out.insert("webhook_filter".to_string(), filter.clone());
-        }
-        out.insert(
-            "webhook_max_retries".to_string(),
-            json!(webhook_max_retries_val),
-        );
-        out.insert(
-            "webhook_retry_backoff_s".to_string(),
-            json!(webhook_retry_backoff_val),
-        );
-        out.insert(
-            "webhook_retry_jitter_s".to_string(),
-            json!(webhook_retry_jitter_val),
-        );
-        out.insert(
-            "webhook_rate_per_min".to_string(),
-            json!(webhook_rate_per_min_val),
-        );
-        out.insert("webhook_fetch_files".to_string(), json!(fetch_files_val));
-        if let Some(env_name) = token_env_val {
-            out.insert("webhook_api_token_env".to_string(), json!(env_name));
-        }
-        if let Some(base) = api_base_val {
-            out.insert("webhook_api_base".to_string(), json!(base));
-        }
-    }
+    let def = JobDef {
+        name: name.to_string(),
+        schedule,
+        gate: gate_name,
+        agent: agent_name,
+        prompt: prompt.to_string(),
+        enabled: spec.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        allow_write: spec
+            .get("allow_write")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        timeout_s,
+        max_retries,
+        retry_backoff_s,
+        retry_jitter_s,
+        notify_command: spec
+            .get("notify_command")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        timezone: timezone_val,
+        after_agent: if sched_kind == "webhook" {
+            Some(
+                after_agent
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("queue")
+                    .to_string(),
+            )
+        } else {
+            None
+        },
+        webhook_source: if sched_kind == "webhook" {
+            Some(
+                webhook_source
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("okron")
+                    .to_string(),
+            )
+        } else {
+            None
+        },
+        webhook_filter: if sched_kind == "webhook" {
+            webhook_filter.filter(|v| !v.is_null()).cloned()
+        } else {
+            None
+        },
+        webhook_rate_per_min: if sched_kind == "webhook" {
+            Some(webhook_rate_per_min_val)
+        } else {
+            None
+        },
+        created_at: spec
+            .get("created_at")
+            .and_then(Value::as_f64)
+            .unwrap_or_else(core::now_epoch_f64),
+        last_run_at: spec.get("last_run_at").cloned().unwrap_or(Value::Null),
+        last_slot: spec.get("last_slot").cloned().unwrap_or(Value::Null),
+        last_status: spec.get("last_status").cloned().unwrap_or(Value::Null),
+    };
+    let out = serde_json::to_value(def)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .ok_or_else(|| "okron: failed to serialize job definition".to_string())?;
     if let Some(problem) = definition_problem(&out) {
         return Err(format!("okron: {problem}"));
     }
@@ -760,38 +748,16 @@ fn notify(job: &Map<String, Value>, record: &Map<String, Value>) {
                 continue;
             }
         };
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        for prefix in ["OKRON", "OKCRON", "OKDO"] {
-            cmd.env(format!("{prefix}_JOB"), job_name);
-            cmd.env(format!("{prefix}_RUN_ID"), run_id);
-            cmd.env(format!("{prefix}_STATUS"), status);
-            cmd.env(format!("{prefix}_EXIT"), &exit);
-        }
-        let ok = match cmd.spawn() {
-            Ok(mut child) => {
-                if let Some(mut stdin_pipe) = child.stdin.take() {
-                    let _ = stdin_pipe.write_all(payload.as_bytes());
-                    let _ = stdin_pipe.write_all(b"\n");
-                }
-                let deadline = Instant::now() + Duration::from_secs(30);
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(st)) => break st.success(),
-                        Ok(None) if Instant::now() < deadline => {
-                            thread::sleep(Duration::from_millis(20));
-                        }
-                        _ => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break false;
-                        }
-                    }
-                }
-            }
-            Err(_) => false,
-        };
+        cmd.env("OKRON_JOB", job_name)
+            .env("OKRON_RUN_ID", run_id)
+            .env("OKRON_STATUS", status)
+            .env("OKRON_EXIT", &exit);
+        let mut input = payload.as_bytes().to_vec();
+        input.push(b'\n');
+        let ok =
+            crate::process::run_command(cmd, Some(input), Duration::from_secs(30), 0, false, None)
+                .map(|o| o.ok)
+                .unwrap_or(false);
         if ok {
             success = true;
             break;
@@ -837,12 +803,8 @@ fn evaluate_job_gate(
     event_json: Option<&str>,
 ) -> Result<Map<String, Value>, String> {
     let mut env_extra = HashMap::new();
-    for k in ["OKRON_JOB", "OKCRON_JOB", "OKDO_JOB"] {
-        env_extra.insert(k.to_string(), job_name.to_string());
-    }
-    for k in ["OKRON_RUN_ID", "OKCRON_RUN_ID", "OKDO_RUN_ID"] {
-        env_extra.insert(k.to_string(), run_id.to_string());
-    }
+    env_extra.insert("OKRON_JOB".to_string(), job_name.to_string());
+    env_extra.insert("OKRON_RUN_ID".to_string(), run_id.to_string());
     env_extra.insert("OKRON_IN_GATE".to_string(), "1".to_string());
 
     let mut _grant_guard = GrantFileGuard(None);
@@ -1222,16 +1184,9 @@ fn run_job_with_mode(
         .and_then(Value::as_f64)
         .or_else(|| agent.get("timeout_s").and_then(Value::as_f64));
 
-    let max_retries = job
-        .get("max_retries")
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        .clamp(0, 10) as u32;
-    let retry_backoff_s = job
-        .get("retry_backoff_s")
-        .and_then(Value::as_f64)
-        .unwrap_or(30.0)
-        .clamp(0.0, 3600.0);
+    let (job_max_retries, retry_backoff_s, retry_jitter_s) = effective_retry_params(&job);
+    // Webhook 事件分发由 WebhookQueue 独占退避与抖动重试，避免双重重试相乘。
+    let max_retries = if events.is_some() { 0 } else { job_max_retries };
     let mut attempts: u32 = 0;
     let result = loop {
         attempts += 1;
@@ -1254,8 +1209,19 @@ fn run_job_with_mode(
                 "max_retries": max_retries,
                 "status": status,
             }));
-            if retry_backoff_s > 0.0 {
-                thread::sleep(Duration::from_secs_f64(retry_backoff_s));
+            let jitter = if retry_jitter_s > 0.0 {
+                let mut b = [0u8; 8];
+                if getrandom::getrandom(&mut b).is_ok() {
+                    (u64::from_le_bytes(b) as f64 / u64::MAX as f64) * retry_jitter_s
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let wait_s = retry_backoff_s + jitter;
+            if wait_s > 0.0 {
+                thread::sleep(Duration::from_secs_f64(wait_s));
             }
             continue;
         }
@@ -1349,24 +1315,13 @@ fn run_job_locked_with_mode(
 ) -> Result<Option<Map<String, Value>>, String> {
     let job_name = job.get("name").and_then(Value::as_str).unwrap_or("unknown");
     validate_job_name(job_name)?;
-    let stale_s = lock_stale_seconds(job);
-    let Some(lock_path) = core::acquire_lock(&format!("job-{job_name}"), stale_s) else {
+    let Some(lock_path) = core::acquire_lock(&format!("job-{job_name}")) else {
         core::append_log(json!({"kind": "job", "action": "locked", "job": job_name}));
         return Ok(None);
     };
     let res = run_job_with_mode(job, force, now_opt, events, runner, scheduled);
     core::release_lock(Some(&lock_path));
     res.map(Some)
-}
-
-pub fn lock_stale_seconds(job: &Map<String, Value>) -> f64 {
-    let job_timeout = job.get("timeout_s").and_then(Value::as_f64);
-    let agent_timeout = job
-        .get("agent")
-        .and_then(Value::as_str)
-        .and_then(|name| agents::load(name).ok())
-        .and_then(|ag| ag.get("timeout_s").and_then(Value::as_f64));
-    job_timeout.or(agent_timeout).unwrap_or(1800.0).max(1.0) + 300.0
 }
 
 pub fn auto_prune_runs(job: Option<&str>) {

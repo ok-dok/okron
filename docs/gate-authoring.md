@@ -6,8 +6,8 @@
 
 | 项 | 规则 |
 |---|---|
-| 判定 | stdout **最后一行非空文本**必须是 JSON，含 `decision: run\|skip` |
-| 退出码 | 只表示脚本自身健康：`0` 正常，非 `0` 故障。**不要用退出码表达"跳过"** |
+| 判定 | stdout **最后一行非空文本**必须是 JSON，含 `decision: run\|skip`（空输出或旧版 `wakeAgent` 一律按 `parse_error` 失败处理） |
+| 退出码 | 只表示脚本自身健康：`0` 正常，非 `0`（含 `10`）一律按 `crashed` 故障处理。**不要用退出码表达"跳过"** |
 | 超时 | 默认 20 秒（`OKRON_TIMEOUT`），超时按失败策略处理 |
 | 输出 | stdout 上限 8 KiB（`OKRON_MAX_OUTPUT`），超出截断 |
 | 状态 | 只有 `run` 才会推进水位线；`skip` 不推进 |
@@ -37,6 +37,7 @@
 |---|---|---|
 | `basic` | `CHECK_CMD`（可选 `CHECK_REASON`） | 运行命令，stdout 摘要变化时 `run`，否则 `skip` |
 | `git-changes` | `REPO_DIR` | 仓库在上次准入后有新提交时 `run` |
+| `github-pr-files` | `OKRON_EVENT_FILE`、`GITHUB_TOKEN`（可选 `GITHUB_TOKEN_ENV`、`GITHUB_API_BASE`、`FILTER_PATHS`、`EXCLUDE_PATHS`） | 读取 Webhook PR 批次拉取 changed files（最多 1000 条）并按路径 glob 过滤 |
 | `http-json` | `CHECK_URL` | HTTP JSON 响应内容变化时 `run` |
 | `rss-atom` | `FEED_URL`（HTTP/HTTPS/本地路径） | RSS/Atom 条目集合变化时 `run` |
 

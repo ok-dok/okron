@@ -330,7 +330,7 @@ fn webhook_filter_dead_retry_health_and_metrics() {
             "failer",
             "--prompt",
             "handle",
-            "--webhook-max-retries",
+            "--max-retries",
             "0",
         ]
     )
@@ -380,9 +380,9 @@ fn webhook_filter_dead_retry_health_and_metrics() {
             "autoflaky",
             "--prompt",
             "handle",
-            "--webhook-max-retries",
+            "--max-retries",
             "2",
-            "--webhook-retry-backoff",
+            "--retry-backoff",
             "0",
         ]
     )

@@ -535,7 +535,7 @@ fn webhook_multisource_auth_replace_cancel_lock_nonstarvation_and_prune() {
 
     // Acquire lock on `cu` while starting workers=1 to verify locked `cu` does NOT starve `gh`!
     okron::core::set_home_override(Some(home.clone()));
-    let cu_lock = okron::core::acquire_lock("job-cu", 600.0).unwrap();
+    let cu_lock = okron::core::acquire_lock("job-cu").unwrap();
 
     let srv = RunningWebhook::start(&home, 1);
 

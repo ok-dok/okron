@@ -93,7 +93,7 @@ fn config_alert_metrics_and_gate_templates() {
         "okron_alert_hook_dropped_total 0",
         "okron_mcp_upstream_failures_total 0",
         "okron_oauth_refresh_failures_total 0",
-        "okron_webhook_service_running",
+        "okron_webhook_service_up",
     ] {
         assert!(m.contains(needle), "metrics missing {needle:?}:\n{m}");
     }

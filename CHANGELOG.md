@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 1.1.0-alpha — 2026-12-29
+
+### 架构减法瘦身（1B + 2B）
+
+- **移除 Webhook 同步文件拉取客户端（1B）**：删除 `src/webhook_files.rs` 与 `--webhook-fetch-files`、`--webhook-api-token-env`、`--webhook-api-base`（旧任务定义含这些字段时显式报错并提示迁移）；新增 `okron gate init github-pr-files` 门控模板，读取 `OKRON_EVENT_FILE` 分页查询 GitHub PR changed files 并匹配 `FILTER_PATHS`/`EXCLUDE_PATHS`。
+- **归并双重重试参数（1B）**：移除独立 `--webhook-max-retries`、`--webhook-retry-backoff`、`--webhook-retry-jitter`，统一收口至任务级 `--max-retries`（定时/手工默认 `0`，Webhook 默认 `2`）、`--retry-backoff`（默认 `30`）、`--retry-jitter`（默认 `0`）；兼容读取既有磁盘 JSON 中的 `webhook_*` 旧字段；Webhook 事件分发固定单次执行，交由 `WebhookQueue` 独占退避与抖动重试，消除双重重试相乘。
+- **单一命名空间与 v0 遗产清理（2B）**：全局仅保留 `OKRON_*` 环境变量、`~/.okron` 状态目录与 `okron` 可执行入口；移除 `OKCRON_*`/`OKDO_*` 别名读写与子进程 3 倍环境变量注入、移除 `~/.okcron`/`~/.okdokit` 回退、`scripts/install.sh` 移除并清理指向 `okron` 的陈旧 `okcron` 软链（严禁触碰 `okdo`）。移除 `gate.rs` 中的 v0 `wakeAgent`、空输出与 `exit 10` 输入判定回退（非零退出码一律 `crashed`，空输出/缺 `decision` 一律 `parse_error`；保留 `okron run -p hermes|exit|json` 宿主输出协议）；清理 `mcp.rs` 与 OpenSpec 导出残余；使用 Release 原生 Rust 基准重写 `docs/perf.md`。
+
+### 四大运行时原语统一
+
+- **统一 `ProcessGroupRunner`（`src/process.rs`）**：独立进程组（`setsid`）、异步 `stdin` 写入并立即关闭管道、有界尾部环形采集（默认 `4 MiB`，排空防 `SIGPIPE` 与 OOM 并保留最后一行 JSON）、超时/中断无条件 `killpg(SIGTERM -> SIGKILL)`、有限超时等待管道防逃逸孙进程卡死，以及 `cleanup_unconfirmed` 检测。统一迁移 `gate`、`agents`（新增 `spawn_interruptible` 支持 `SIGTERM` 打断 CLI Webhook 任务并退回 `queued`）、`core::run_hook_command`、`jobs::notify`、`hub::run_command_input`；加固 `StdioMcpClient::shutdown` 无条件回收进程组、`hub::serve` 信号与晚到初始化目录清理及 `acp.rs` 单轮 `2 MiB` 输出上限（`truncated` 准确反映）。
+- **统一 `StreamableHttpTransport`（`src/http_mcp.rs`）**：由 `hub.rs` 与 `broker.rs` 共用，禁用 HTTP 重定向、`16 MiB` 响应/SSE 总字节上限、多行 `data:` SSE 帧拼接、`sampling/createMessage` 单请求上限 8 与 `OKRON_IN_SAMPLING_HOOK=1` 递归阻断、URL query/fragment 错误脱敏、`401` 加锁强制 OAuth 刷新重试（`oauth::force_refresh_bearer_token`）、`404` `Mcp-Session-Id` 会话重建重试及会话关闭时 `HTTP DELETE`（1s 超时）。
+- **统一 RAII `ExclusiveFlock`、强类型模型与模块化 CLI**：新增 `core::acquire_lock_at` / `is_locked_at`，移除废弃 `_stale_s` 参数与 `jobs::lock_stale_seconds`；新增 `AgentDef`、`McpServerDef`、`JobDef` 强类型单点校验模型；将 3,006 行 `src/cli.rs` 拆分为 `src/cli/{mod,args,gate_cmd,agent_cmd,mcp_cmd,job_cmd,webhook_cmd,ops_cmd}.rs`。
+- **流式日志扫描、单调计数与只读队列**：修复 `core::rotate_log` 跳过 `i == 1` 的备份移位缺陷，并在覆写最旧备份前累加至 `internal/metrics_retired.json`；新增 `core::scan_log_rows` 流式扫描（供 `metrics.rs`、`audit.rs` 与 `status` 共用）；新增 `WebhookQueue::open_readonly`（`SQLITE_OPEN_READ_ONLY`）消除 `metrics`/`doctor` 写副作用；统一指标名 `okron_webhook_service_up`（替代 `okron_webhook_service_running`），移除 `okron_webhook_files_fetched_total` / `okron_webhook_file_fetch_failures_total`。
+
 ## 1.0.2 — 2026-12-29
 
 ### 安全边界加固（阶段 0 / P0 止血）

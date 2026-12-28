@@ -16,6 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_LINE_BYTES: usize = 1024 * 1024;
+const MAX_TURN_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 const STDERR_TAIL_BYTES: usize = 4000;
 const STARTUP_TIMEOUT_S: f64 = 60.0;
 
@@ -410,7 +411,10 @@ impl JsonRpcTransport {
 struct TurnState {
     done: bool,
     message: Vec<String>,
+    message_bytes: usize,
     thought: Vec<String>,
+    thought_bytes: usize,
+    output_truncated: bool,
     tools: HashMap<String, Map<String, Value>>,
     tool_order: Vec<String>,
     permissions: Vec<Map<String, Value>>,
@@ -585,6 +589,13 @@ impl Turn {
             .unwrap_or_default()
     }
 
+    pub fn output_truncated(&self) -> bool {
+        self.state
+            .lock()
+            .map(|st| st.output_truncated)
+            .unwrap_or(false)
+    }
+
     fn on_update(&self, update: &Map<String, Value>) {
         if let Some(cb) = self.sink.as_ref() {
             cb(update);
@@ -595,19 +606,27 @@ impl Turn {
             .unwrap_or("");
         match kind {
             "agent_message_chunk" => {
-                if let Ok(mut st) = self.state.lock() {
-                    let chunk = consume_chunk(update.get("content"), &mut st);
-                    if !chunk.is_empty() {
-                        st.message.push(chunk);
-                    }
+                if let Ok(mut guard) = self.state.lock() {
+                    let st = &mut *guard;
+                    let chunk = consume_chunk(update.get("content"), st);
+                    push_bounded_chunk(
+                        &mut st.message,
+                        &mut st.message_bytes,
+                        &mut st.output_truncated,
+                        chunk,
+                    );
                 }
             }
             "agent_thought_chunk" => {
-                if let Ok(mut st) = self.state.lock() {
-                    let chunk = consume_chunk(update.get("content"), &mut st);
-                    if !chunk.is_empty() {
-                        st.thought.push(chunk);
-                    }
+                if let Ok(mut guard) = self.state.lock() {
+                    let st = &mut *guard;
+                    let chunk = consume_chunk(update.get("content"), st);
+                    push_bounded_chunk(
+                        &mut st.thought,
+                        &mut st.thought_bytes,
+                        &mut st.output_truncated,
+                        chunk,
+                    );
                 }
             }
             "tool_call" => {
@@ -845,6 +864,36 @@ fn render_content_block(block: &Map<String, Value>, st: Option<&mut TurnState>) 
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
+    }
+}
+
+fn push_bounded_chunk(
+    dest: &mut Vec<String>,
+    total_bytes: &mut usize,
+    truncated: &mut bool,
+    chunk: String,
+) {
+    if chunk.is_empty() {
+        return;
+    }
+    if *total_bytes >= MAX_TURN_OUTPUT_BYTES {
+        *truncated = true;
+        return;
+    }
+    let remain = MAX_TURN_OUTPUT_BYTES - *total_bytes;
+    if chunk.len() <= remain {
+        *total_bytes += chunk.len();
+        dest.push(chunk);
+    } else {
+        let mut cut = remain;
+        while cut > 0 && !chunk.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if cut > 0 {
+            *total_bytes += cut;
+            dest.push(chunk[..cut].to_string());
+        }
+        *truncated = true;
     }
 }
 
@@ -1331,7 +1380,7 @@ fn resolve_okron_exe() -> PathBuf {
     }
     if let Ok(curr) = env::current_exe() {
         let name = curr.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if name == "okron" || name == "okcron" {
+        if name == "okron" {
             return curr;
         }
         // When linked into a cargo integration test binary (`target/<profile>/deps/<test-hash>`),
@@ -1381,17 +1430,11 @@ fn build_env_for(
     }
     let job = fields.get("job").cloned().unwrap_or_default();
     let run_id = fields.get("run_id").cloned().unwrap_or_default();
-    for k in ["OKRON_JOB", "OKCRON_JOB", "OKDO_JOB"] {
-        env_map.insert(k.to_string(), job.clone());
-    }
+    env_map.insert("OKRON_JOB".to_string(), job);
     if resident {
-        for k in ["OKRON_RUN_ID", "OKCRON_RUN_ID", "OKDO_RUN_ID"] {
-            env_map.remove(k);
-        }
+        env_map.remove("OKRON_RUN_ID");
     } else {
-        for k in ["OKRON_RUN_ID", "OKCRON_RUN_ID", "OKDO_RUN_ID"] {
-            env_map.insert(k.to_string(), run_id.clone());
-        }
+        env_map.insert("OKRON_RUN_ID".to_string(), run_id);
     }
     env_map
 }
@@ -1730,6 +1773,7 @@ impl AcpRunner {
             "replaced" | "interrupted" => 130,
             _ => 1,
         };
+        let turn_trunc = turn_opt.as_ref().is_some_and(|t| t.output_truncated());
         let (out_tail, out_trunc) = core::truncate_tail_chars(&output, 8000);
         let (err_tail, err_trunc) = core::truncate_tail_chars(&stderr, 4000);
         let mut argv = vec![command];
@@ -1742,7 +1786,7 @@ impl AcpRunner {
             "stdout": out_tail,
             "stderr": err_tail,
             "argv": argv,
-            "truncated": out_trunc || err_trunc,
+            "truncated": turn_trunc || out_trunc || err_trunc,
             "protocol": "acp",
             "session_id": session_id,
             "stop_reason": reason,

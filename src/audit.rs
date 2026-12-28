@@ -4,8 +4,6 @@ use crate::core;
 use chrono::{DateTime, Duration as ChronoDuration, Local};
 use regex::Regex;
 use serde_json::Value;
-use std::fs;
-use std::path::PathBuf;
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Default)]
@@ -41,22 +39,6 @@ pub fn parse_time_bound(raw: &str, now: DateTime<Local>) -> Result<DateTime<Loca
         return Ok(now - ChronoDuration::seconds(secs));
     }
     core::parse_iso_local(text).map_err(|e| format!("invalid time bound {raw:?}: {e}"))
-}
-
-fn log_files(home: &std::path::Path) -> Vec<PathBuf> {
-    let backups = core::env_int("OKRON_LOG_BACKUPS", 3).max(0);
-    let mut files = Vec::new();
-    for i in (1..=backups).rev() {
-        let p = home.join(format!("log.jsonl.{i}"));
-        if p.exists() {
-            files.push(p);
-        }
-    }
-    let main = home.join("log.jsonl");
-    if main.exists() {
-        files.push(main);
-    }
-    files
 }
 
 fn row_time(row: &Value) -> Option<DateTime<Local>> {
@@ -115,29 +97,12 @@ pub fn export(filter: &AuditFilter) -> Result<Vec<Value>, String> {
         }
     }
     let home = core::home();
-    let files = log_files(&home);
-    if files.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut rows = Vec::new();
-    for path in files {
-        let Ok(content) = fs::read_to_string(&path) else {
-            continue;
-        };
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(Value::Object(row)) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            let row = Value::Object(row);
-            if row_matches(&row, filter) {
-                rows.push(row);
-            }
+    core::scan_log_rows(&home, |row| {
+        if row_matches(&row, filter) {
+            rows.push(row);
         }
-    }
+    });
     if let Some(limit) = filter.limit {
         if rows.len() > limit {
             rows.drain(..rows.len() - limit);

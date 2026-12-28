@@ -1,21 +1,18 @@
-//! 宿主无关的基础设施：状态目录、环境变量兼容、原子写、跨进程锁、审计日志与 Cron 解析。
+//! 宿主无关的基础设施：单一 `OKRON_*` 命名空间、状态目录、原子写、跨进程锁、流式审计日志与 Cron 解析。
 
 use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone, Timelike};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-const ALIASES: [&str; 3] = ["OKRON_", "OKCRON_", "OKDO_"];
 
 static HOME_OVERRIDE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 static THREAD_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
@@ -40,8 +37,6 @@ pub fn set_home_override(path: Option<PathBuf>) {
             let s = p.to_string_lossy().to_string();
             // SAFETY: set once at CLI startup on main thread before worker threads spawn.
             env::set_var("OKRON_HOME", &s);
-            env::set_var("OKCRON_HOME", &s);
-            env::set_var("OKDO_HOME", &s);
         }
         *guard = normalized;
     }
@@ -56,19 +51,8 @@ pub fn user_home_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
-/// 读取环境变量：`OKRON_*` → `OKCRON_*` → `OKDO_*` 按新到旧优先级互认。
+/// 读取环境变量（仅认单一 `OKRON_*` 命名空间）。
 pub fn env_value(name: &str) -> Option<String> {
-    for prefix in ALIASES {
-        if let Some(suffix) = name.strip_prefix(prefix) {
-            for alias in ALIASES {
-                let key = format!("{alias}{suffix}");
-                if let Ok(val) = env::var(&key) {
-                    return Some(val);
-                }
-            }
-            return None;
-        }
-    }
     env::var(name).ok()
 }
 
@@ -88,7 +72,7 @@ pub fn env_float(name: &str, default: f64) -> f64 {
         .unwrap_or(default)
 }
 
-/// 状态目录：`--home` → `OKRON_HOME`/`OKCRON_HOME`/`OKDO_HOME` → `~/.okron`（回退 `~/.okcron`、`~/.okdokit`）。
+/// 状态目录：`--home` → `OKRON_HOME` → `~/.okron`。
 pub fn home() -> PathBuf {
     if let Some(lock) = HOME_OVERRIDE.get() {
         if let Ok(guard) = lock.lock() {
@@ -102,18 +86,7 @@ pub fn home() -> PathBuf {
             return normalize_home(PathBuf::from(explicit));
         }
     }
-    let base = user_home_dir();
-    let new_dir = base.join(".okron");
-    if new_dir.exists() {
-        return new_dir;
-    }
-    for legacy in [".okcron", ".okdokit"] {
-        let candidate = base.join(legacy);
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-    new_dir
+    user_home_dir().join(".okron")
 }
 
 pub fn expand_tilde(path: &Path) -> PathBuf {
@@ -447,32 +420,20 @@ pub fn run_hook_command(
             return;
         }
     };
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .env("OKRON_IN_ALERT_HOOK", "1");
+    cmd.env("OKRON_IN_ALERT_HOOK", "1");
     if let Some((k, v)) = extra_env {
         cmd.env(k, v);
     }
-    let Ok(mut child) = cmd.spawn() else { return };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(payload.as_bytes());
-        let _ = stdin.write_all(b"\n");
-    }
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.max(0.1));
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            }
-        }
-    }
+    let mut input = payload.as_bytes().to_vec();
+    input.push(b'\n');
+    let _ = crate::process::run_command(
+        cmd,
+        Some(input),
+        Duration::from_secs_f64(timeout_s.max(0.1)),
+        0,
+        false,
+        None,
+    );
 }
 
 struct AlertJob {
@@ -791,34 +752,42 @@ pub fn file_lock(name: &str) -> FileLockGuard {
     }
 }
 
-/// 单任务单飞锁：持有进程内 `flock` 文件描述符，进程退出/崩溃时由内核自动释放。
-///
-/// 相比基于 mtime 的“先删除 stale 文件再 O_EXCL 创建”，flock 不会出现两个进程
-/// 同时删除/重建同一路径导致的双持有窗口，也不再依赖不准确的 mtime 阈值。
-/// `stale_s` 保留参数以兼容既有调用方，flock 实现下无需使用。
-pub fn acquire_lock(name: &str, _stale_s: f64) -> Option<PathBuf> {
-    let path = home().join("locks").join(format!("{name}.lock"));
+/// RAII 独占文件锁（`O_NOFOLLOW`、`0o600`、inode 校验，析构时先删路径再释放锁）。
+pub struct ExclusiveFlock {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl ExclusiveFlock {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ExclusiveFlock {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = fs::remove_file(&self.path);
+            drop(file);
+        }
+    }
+}
+
+/// 在指定路径获取非阻塞独占 `flock`；已被持有或打开失败时返回 `None`。
+pub fn acquire_lock_at(path: &Path) -> Option<ExclusiveFlock> {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let held = HELD_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    if held.lock().map(|g| g.contains_key(&path)).unwrap_or(false) {
-        return None;
-    }
-
     let mut probe_retries = 0u8;
     for _ in 0..16 {
-        let mut file = match OpenOptions::new()
+        let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-        {
-            Ok(f) => f,
-            Err(_) => return None,
-        };
+            .open(path)
+            .ok()?;
         let fd = file.as_raw_fd();
         let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
@@ -833,8 +802,7 @@ pub fn acquire_lock(name: &str, _stale_s: f64) -> Option<PathBuf> {
             }
             return None;
         }
-        // 确认锁住的是路径当前指向的 inode（防止收到别人刚释放并删除的旧文件）。
-        let same_inode = match (file.metadata(), fs::metadata(&path)) {
+        let same_inode = match (file.metadata(), fs::metadata(path)) {
             (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
             _ => false,
         };
@@ -851,29 +819,20 @@ pub fn acquire_lock(name: &str, _stale_s: f64) -> Option<PathBuf> {
             std::process::id(),
             iso(Some(now_epoch_f64()))
         );
-        if let Ok(mut guard) = held.lock() {
-            if guard.contains_key(&path) {
-                return None;
-            }
-            guard.insert(path.clone(), file);
-            return Some(path);
-        }
-        return None;
+        return Some(ExclusiveFlock {
+            path: path.to_path_buf(),
+            file: Some(file),
+        });
     }
     None
 }
 
-pub fn is_locked(name: &str, _stale_s: f64) -> bool {
-    let path = home().join("locks").join(format!("{name}.lock"));
-    if let Some(held) = HELD_LOCKS.get() {
-        if held.lock().map(|g| g.contains_key(&path)).unwrap_or(false) {
-            return true;
-        }
-    }
+/// 以非阻塞共享 `flock` 探测指定锁文件是否被其他进程持有。
+pub fn is_locked_at(path: &Path) -> bool {
     let Ok(file) = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
+        .open(path)
     else {
         return false;
     };
@@ -889,6 +848,39 @@ pub fn is_locked(name: &str, _stale_s: f64) -> bool {
     }
 }
 
+/// 单任务单飞锁：持有进程内 `flock` 文件描述符，进程退出/崩溃时由内核自动释放。
+pub fn acquire_lock(name: &str) -> Option<PathBuf> {
+    let path = home().join("locks").join(format!("{name}.lock"));
+    let held = HELD_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    if held.lock().map(|g| g.contains_key(&path)).unwrap_or(false) {
+        return None;
+    }
+    let mut flock = acquire_lock_at(&path)?;
+    let file = flock.file.take()?;
+    // 防止 Drop 删除刚获取的锁文件；所有权移交给 HELD_LOCKS。
+    std::mem::forget(flock);
+    if let Ok(mut guard) = held.lock() {
+        if guard.contains_key(&path) {
+            drop(file);
+            return None;
+        }
+        guard.insert(path.clone(), file);
+        return Some(path);
+    }
+    drop(file);
+    None
+}
+
+pub fn is_locked(name: &str) -> bool {
+    let path = home().join("locks").join(format!("{name}.lock"));
+    if let Some(held) = HELD_LOCKS.get() {
+        if held.lock().map(|g| g.contains_key(&path)).unwrap_or(false) {
+            return true;
+        }
+    }
+    is_locked_at(&path)
+}
+
 pub fn release_lock(path: Option<&Path>) {
     let Some(p) = path else { return };
     let held = HELD_LOCKS
@@ -901,7 +893,130 @@ pub fn release_lock(path: Option<&Path>) {
     }
 }
 
-// ------------------------------------------------------------------ 审计日志与轮转
+// ------------------------------------------------------------------ 审计日志、流式读取与单调轮转
+
+/// 按从旧到新顺序返回活跃审计日志文件（`log.jsonl.<keep>` ... `log.jsonl.1`, `log.jsonl`）。
+pub fn log_files(home_dir: &Path) -> Vec<PathBuf> {
+    let backups = env_int("OKRON_LOG_BACKUPS", 3).max(0);
+    let mut files = Vec::new();
+    for i in (1..=backups).rev() {
+        let p = home_dir.join(format!("log.jsonl.{i}"));
+        if p.is_file() {
+            files.push(p);
+        }
+    }
+    let main = home_dir.join("log.jsonl");
+    if main.is_file() {
+        files.push(main);
+    }
+    files
+}
+
+fn scan_single_log_file<F>(path: &Path, visit: &mut F)
+where
+    F: FnMut(Value),
+{
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    else {
+        return;
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(val @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) {
+                    visit(val);
+                }
+            }
+        }
+    }
+}
+
+/// 单遍流式扫描所有活跃审计日志文件（按旧到新顺序）。
+pub fn scan_log_rows<F>(home_dir: &Path, mut visit: F)
+where
+    F: FnMut(Value),
+{
+    for path in log_files(home_dir) {
+        scan_single_log_file(&path, &mut visit);
+    }
+}
+
+/// 将单条日志行映射到单调 Prometheus 计数器名（供 `rotate_log` 与 `metrics` 共用）。
+pub fn metric_counter_key(row: &Value) -> Option<&'static str> {
+    let kind = row.get("kind").and_then(Value::as_str)?;
+    if kind == "alert" {
+        return match row.get("code").and_then(Value::as_str) {
+            Some("webhook_failed") => Some("okron_webhook_failures_total"),
+            _ => None,
+        };
+    }
+    let action = row.get("action").and_then(Value::as_str)?;
+    match (kind, action) {
+        ("alert_hook", "dropped") => Some("okron_alert_hook_dropped_total"),
+        ("oauth", "refresh_failed") => Some("okron_oauth_refresh_failures_total"),
+        ("hub", "upstream_failed") => Some("okron_mcp_upstream_failures_total"),
+        ("hub", "upstream_reconnected") => Some("okron_mcp_upstream_reconnects_total"),
+        ("hub", "upstream_reconnect_failed") => Some("okron_mcp_upstream_reconnect_failures_total"),
+        ("webhook", "rate_limited") => Some("okron_webhook_rate_limited_total"),
+        ("oauth", "discovered") => Some("okron_oauth_discoveries_total"),
+        ("oauth", "discovery_failed") => Some("okron_oauth_discovery_failures_total"),
+        ("broker", "http_mcp") => match row.get("ok").and_then(Value::as_bool) {
+            Some(true) => Some("okron_broker_http_mcp_requests_total"),
+            Some(false) => Some("okron_broker_http_mcp_failures_total"),
+            None => None,
+        },
+        ("hub", "sampling") => match row.get("ok").and_then(Value::as_bool) {
+            Some(true) => Some("okron_mcp_sampling_requests_total"),
+            Some(false) => Some("okron_mcp_sampling_failures_total"),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+fn retired_metrics_path() -> PathBuf {
+    home().join("internal").join("metrics_retired.json")
+}
+
+pub fn load_retired_metric_counters() -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    if let Some(Value::Object(map)) = read_json(&retired_metrics_path()) {
+        for (k, v) in map {
+            if let Some(n) = v.as_u64() {
+                out.insert(k, n);
+            }
+        }
+    }
+    out
+}
+
+fn retire_log_metrics(path: &Path) {
+    let mut delta = BTreeMap::<String, u64>::new();
+    scan_single_log_file(path, &mut |row| {
+        if let Some(key) = metric_counter_key(&row) {
+            *delta.entry(key.to_string()).or_insert(0) += 1;
+        }
+    });
+    if delta.is_empty() {
+        return;
+    }
+    let mut totals = load_retired_metric_counters();
+    for (k, v) in delta {
+        *totals.entry(k).or_insert(0) += v;
+    }
+    let _ = write_json(&retired_metrics_path(), &totals);
+}
 
 pub fn append_log(mut row: Value) {
     let path = home().join("log.jsonl");
@@ -973,19 +1088,26 @@ fn rotate_log(path: &Path) -> bool {
     if size < max_bytes {
         return false;
     }
-    if fs::rename(path, path.with_file_name("log.jsonl.1")).is_err() {
-        // Linux bwrap 单文件 bind mount 下 rename 可能返回 EBUSY，跳过轮转继续追加。
+    // 先将当前文件移至临时名；Linux bwrap 单文件 bind mount 下若返回 EBUSY，则保持现有备份原样。
+    let staging = path.with_file_name(format!(".log.jsonl.rotate.{}.tmp", std::process::id()));
+    if fs::rename(path, &staging).is_err() {
         return false;
+    }
+    let oldest = path.with_file_name(format!("log.jsonl.{keep}"));
+    if fs::symlink_metadata(&oldest).is_ok_and(|m| m.file_type().is_file()) {
+        retire_log_metrics(&oldest);
     }
     for i in (1..keep).rev() {
         let src = path.with_file_name(format!("log.jsonl.{i}"));
-        if i == 1 {
-            continue;
-        }
         if fs::symlink_metadata(&src).is_ok() {
             let dst = path.with_file_name(format!("log.jsonl.{}", i + 1));
             let _ = fs::rename(src, dst);
         }
+    }
+    let first = path.with_file_name("log.jsonl.1");
+    if fs::rename(&staging, &first).is_err() {
+        let _ = fs::rename(&staging, path);
+        return false;
     }
     true
 }

@@ -1,4 +1,7 @@
 //! 本地可观测性：Prometheus 文本指标（gates / jobs / webhook 队列与服务状态）。
+//!
+//! 严格只读加载任务定义与 `webhook.sqlite3`（`SQLITE_OPEN_READ_ONLY`），
+//! 单遍流式扫描日志并叠加 `internal/metrics_retired.json` 退役轮转计数，保证计数器跨轮转单调不倒退。
 
 use crate::{core, jobs, webhook};
 use serde_json::Value;
@@ -23,7 +26,11 @@ fn sorted_state_json_files() -> Vec<PathBuf> {
             .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("json"))
         {
             if let Some(Value::Object(obj)) = core::read_json(&path) {
-                if obj.contains_key("last_decision") || obj.contains_key("consecutive_errors") {
+                let is_gate_state = (obj.contains_key("total_runs")
+                    || obj.contains_key("total_skips")
+                    || obj.contains_key("consecutive_errors"))
+                    && obj.contains_key("last_decision");
+                if is_gate_state {
                     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                         by_stem.insert(stem.to_string(), path);
                     }
@@ -139,22 +146,19 @@ pub fn render_prometheus() -> String {
         }
     }
 
-    let (queued, running, terminal) = if core::home().join("webhook.sqlite3").exists() {
-        webhook::open_queue()
-            .and_then(|q| q.counts().map_err(|e| e.to_string()))
-            .unwrap_or((0, 0, 0))
-    } else {
-        (0, 0, 0)
-    };
-    let status_counts: BTreeMap<String, usize> = if core::home().join("webhook.sqlite3").exists() {
-        webhook::open_queue()
-            .and_then(|q| q.status_counts().map_err(|e| e.to_string()))
-            .unwrap_or_default()
-            .into_iter()
-            .collect()
-    } else {
-        BTreeMap::new()
-    };
+    let status_counts: BTreeMap<String, usize> = webhook::open_queue_readonly()
+        .ok()
+        .flatten()
+        .and_then(|q| q.status_counts().ok())
+        .map(|m| m.into_iter().collect())
+        .unwrap_or_default();
+    let queued = status_counts.get("queued").copied().unwrap_or(0);
+    let running = status_counts.get("running").copied().unwrap_or(0);
+    let terminal: usize = status_counts
+        .iter()
+        .filter(|(k, _)| k.as_str() != "queued" && k.as_str() != "running")
+        .map(|(_, v)| *v)
+        .sum();
     out.push_str("# HELP okron_webhook_queue_events Webhook queue events by state.\n");
     out.push_str("# TYPE okron_webhook_queue_events gauge\n");
     out.push_str(&format!(
@@ -180,12 +184,10 @@ pub fn render_prometheus() -> String {
         "okron_webhook_dead_events {}\n",
         status_counts.get("dead").copied().unwrap_or(0)
     ));
-    out.push_str(
-        "# HELP okron_webhook_service_running Whether webhook serve holds the home lock.\n",
-    );
-    out.push_str("# TYPE okron_webhook_service_running gauge\n");
+    out.push_str("# HELP okron_webhook_service_up Whether webhook serve holds the home lock.\n");
+    out.push_str("# TYPE okron_webhook_service_up gauge\n");
     out.push_str(&format!(
-        "okron_webhook_service_running {}\n",
+        "okron_webhook_service_up {}\n",
         if webhook::is_service_running() { 1 } else { 0 }
     ));
 
@@ -263,167 +265,73 @@ pub fn render_prometheus() -> String {
         }
     ));
 
-    for (metric, help, kind, action) in [
+    // 单遍流式扫描活跃日志文件并叠加退役轮转计数。
+    let mut counters = core::load_retired_metric_counters();
+    core::scan_log_rows(&core::home(), |row| {
+        if let Some(key) = core::metric_counter_key(&row) {
+            *counters.entry(key.to_string()).or_insert(0) += 1;
+        }
+    });
+
+    for (metric, help) in [
         (
             "okron_alert_hook_dropped_total",
             "Alert hook jobs dropped because the bounded queue was full.",
-            "alert_hook",
-            "dropped",
         ),
         (
             "okron_oauth_refresh_failures_total",
             "OAuth token refresh failures.",
-            "oauth",
-            "refresh_failed",
         ),
         (
             "okron_mcp_upstream_failures_total",
             "MCP upstream connection/initialization failures.",
-            "hub",
-            "upstream_failed",
         ),
         (
             "okron_mcp_upstream_reconnects_total",
             "MCP upstream successful automatic reconnects.",
-            "hub",
-            "upstream_reconnected",
         ),
         (
             "okron_mcp_upstream_reconnect_failures_total",
             "MCP upstream automatic reconnect failures.",
-            "hub",
-            "upstream_reconnect_failed",
         ),
         (
             "okron_webhook_failures_total",
             "Webhook execution failure alerts.",
-            "alert",
-            "webhook_failed",
         ),
         (
             "okron_webhook_rate_limited_total",
             "Webhook requests rejected by per-job rate limiting.",
-            "webhook",
-            "rate_limited",
-        ),
-        (
-            "okron_webhook_files_fetched_total",
-            "Successful changed-files API fallback fetches.",
-            "webhook",
-            "files_fetched",
-        ),
-        (
-            "okron_webhook_file_fetch_failures_total",
-            "Failed changed-files API fallback fetches.",
-            "webhook",
-            "files_fetch_failed",
         ),
         (
             "okron_oauth_discoveries_total",
             "Successful automatic OAuth metadata discoveries.",
-            "oauth",
-            "discovered",
         ),
         (
             "okron_oauth_discovery_failures_total",
             "Failed automatic OAuth metadata discoveries.",
-            "oauth",
-            "discovery_failed",
         ),
-    ] {
-        let value = log_counter(&core::home(), kind, action);
-        out.push_str(&format!(
-            "# HELP {metric} {help}\n# TYPE {metric} counter\n{metric} {value}\n"
-        ));
-    }
-    for (metric, help, kind, action, want_ok) in [
         (
             "okron_broker_http_mcp_requests_total",
             "Successful broker HTTP MCP proxy requests.",
-            "broker",
-            "http_mcp",
-            true,
         ),
         (
             "okron_broker_http_mcp_failures_total",
             "Failed broker HTTP MCP proxy requests.",
-            "broker",
-            "http_mcp",
-            false,
         ),
         (
             "okron_mcp_sampling_requests_total",
             "Successful MCP sampling/createMessage local responses.",
-            "hub",
-            "sampling",
-            true,
         ),
         (
             "okron_mcp_sampling_failures_total",
             "Failed MCP sampling/createMessage local responses.",
-            "hub",
-            "sampling",
-            false,
         ),
     ] {
-        let value = log_bool_counter(&core::home(), kind, action, want_ok);
+        let value = counters.get(metric).copied().unwrap_or(0);
         out.push_str(&format!(
             "# HELP {metric} {help}\n# TYPE {metric} counter\n{metric} {value}\n"
         ));
     }
 
     out
-}
-
-fn log_counter(home: &std::path::Path, kind: &str, action: &str) -> u64 {
-    log_matching_count(home, |row| {
-        if kind == "alert" {
-            row.get("kind").and_then(Value::as_str) == Some("alert")
-                && row.get("code").and_then(Value::as_str) == Some(action)
-        } else {
-            row.get("kind").and_then(Value::as_str) == Some(kind)
-                && row.get("action").and_then(Value::as_str) == Some(action)
-        }
-    })
-}
-
-fn log_bool_counter(home: &std::path::Path, kind: &str, action: &str, want_ok: bool) -> u64 {
-    log_matching_count(home, |row| {
-        row.get("kind").and_then(Value::as_str) == Some(kind)
-            && row.get("action").and_then(Value::as_str) == Some(action)
-            && row.get("ok").and_then(Value::as_bool) == Some(want_ok)
-    })
-}
-
-fn log_matching_count<F>(home: &std::path::Path, mut pred: F) -> u64
-where
-    F: FnMut(&serde_json::Map<String, Value>) -> bool,
-{
-    let backups = core::env_int("OKRON_LOG_BACKUPS", 3).max(0);
-    let mut files: Vec<PathBuf> = Vec::new();
-    for i in 1..=backups {
-        let p = home.join(format!("log.jsonl.{i}"));
-        if p.exists() {
-            files.push(p);
-        }
-    }
-    let main_log = home.join("log.jsonl");
-    if main_log.exists() {
-        files.push(main_log);
-    }
-    let mut count = 0u64;
-    for path in files {
-        let Ok(content) = fs::read_to_string(&path) else {
-            continue;
-        };
-        for line in content.lines() {
-            let Ok(Value::Object(row)) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            if pred(&row) {
-                count += 1;
-            }
-        }
-    }
-    count
 }

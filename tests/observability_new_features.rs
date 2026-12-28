@@ -152,18 +152,6 @@ fn doctor_and_metrics_cover_broker_sandbox_timezone_and_new_counters() {
     );
     append_log_row(
         &home,
-        serde_json::json!({"kind":"webhook","action":"files_fetched"}),
-    );
-    append_log_row(
-        &home,
-        serde_json::json!({"kind":"webhook","action":"files_fetched"}),
-    );
-    append_log_row(
-        &home,
-        serde_json::json!({"kind":"webhook","action":"files_fetch_failed"}),
-    );
-    append_log_row(
-        &home,
         serde_json::json!({"kind":"oauth","action":"discovered"}),
     );
     append_log_row(
@@ -204,8 +192,6 @@ fn doctor_and_metrics_cover_broker_sandbox_timezone_and_new_counters() {
     let text = String::from_utf8_lossy(&metrics.stdout);
     for needle in [
         "okron_webhook_rate_limited_total 1",
-        "okron_webhook_files_fetched_total 2",
-        "okron_webhook_file_fetch_failures_total 1",
         "okron_oauth_discoveries_total 1",
         "okron_oauth_discovery_failures_total 1",
         "okron_broker_http_mcp_requests_total 3",

@@ -201,7 +201,7 @@ fn webhook_dead_filter_batch_retry_and_jitter_policy() {
             "echo",
             "--prompt",
             "hi",
-            "--webhook-retry-jitter",
+            "--retry-jitter",
             "5",
         ],
     );
@@ -212,7 +212,7 @@ fn webhook_dead_filter_batch_retry_and_jitter_policy() {
     );
     let shown: Value =
         serde_json::from_slice(&run_cmd(&home, &["job", "show", "jitjob"]).stdout).unwrap();
-    assert_eq!(shown["webhook_retry_jitter_s"], 5);
+    assert_eq!(shown["retry_jitter_s"], 5);
     let bad_jitter = run_cmd(
         &home,
         &[
@@ -227,7 +227,7 @@ fn webhook_dead_filter_batch_retry_and_jitter_policy() {
             "echo",
             "--prompt",
             "hi",
-            "--webhook-retry-jitter",
+            "--retry-jitter",
             "9999",
         ],
     );

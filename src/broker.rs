@@ -1,10 +1,8 @@
 //! 本地凭据 Broker（MVP）：Unix socket 上代理 HTTP MCP 请求，由 Broker 注入 secrets/OAuth，
 //! 客户端不接触原始凭据且 Broker 只允许访问 `mcp` 注册表中已配置的上游 URL。
 
-use crate::{core, hub, mcp, oauth};
-use reqwest::blocking::Client;
+use crate::{core, http_mcp, hub, mcp, oauth};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
-use reqwest::redirect::Policy;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -403,9 +401,9 @@ fn handle_http_mcp(
     timeout_ms: u64,
     has_write_auth: bool,
 ) -> Result<Value, String> {
-    if method != "POST" {
+    if method != "POST" && method != "DELETE" {
         return Err(format!(
-            "broker only supports POST http_mcp (got {method:?})"
+            "broker only supports POST/DELETE http_mcp (got {method:?})"
         ));
     }
     let spec = mcp::load(server)?;
@@ -415,7 +413,9 @@ fn handle_http_mcp(
     if mcp::check_transport(&spec)? != "http" {
         return Err(format!("server {server:?} is not an HTTP MCP server"));
     }
-    let is_tools_list = if !has_write_auth {
+    let is_tools_list = if method == "DELETE" {
+        false
+    } else if !has_write_auth {
         check_readonly_rpc_allowed(server, &spec, body)?
     } else {
         serde_json::from_str::<Value>(body)
@@ -460,10 +460,10 @@ fn handle_http_mcp(
             headers.insert(name, val);
         }
     }
-    if !headers.contains_key(CONTENT_TYPE) {
+    if !headers.contains_key(CONTENT_TYPE) && method == "POST" {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     }
-    if !headers.contains_key(ACCEPT) {
+    if !headers.contains_key(ACCEPT) && method == "POST" {
         headers.insert(
             ACCEPT,
             HeaderValue::from_static("application/json, text/event-stream"),
@@ -477,34 +477,67 @@ fn handle_http_mcp(
             headers.insert(name, val);
         }
     }
-    let has_auth = headers.contains_key(AUTHORIZATION);
-    if !has_auth && spec.get("oauth").is_some_and(|v| !v.is_null()) {
+    let has_static_auth = headers.contains_key(AUTHORIZATION);
+    let uses_oauth = !has_static_auth && spec.get("oauth").is_some_and(|v| !v.is_null());
+    let mut used_oauth_token: Option<String> = None;
+    if uses_oauth {
         let token = oauth::bearer_token(server, &spec)?;
         headers.insert(
             AUTHORIZATION,
             HeaderValue::from_str(&format!("Bearer {token}"))
                 .map_err(|_| "invalid OAuth access token header value".to_string())?,
         );
+        used_oauth_token = Some(token);
     }
 
     let timeout = Duration::from_millis(timeout_ms.clamp(100, 130_000));
-    let client = Client::builder()
-        .timeout(timeout)
-        .redirect(Policy::none())
-        .build()
+    let client = http_mcp::build_client(timeout)
         .map_err(|e| format!("cannot build broker HTTP client: {e}"))?;
-    let resp = client
+
+    if method == "DELETE" {
+        let resp =
+            client.delete(url).headers(headers).send().map_err(|e| {
+                http_mcp::sanitize_http_error(&e, url, "broker upstream DELETE failed")
+            })?;
+        return Ok(json!({
+            "ok": true,
+            "status": resp.status().as_u16(),
+            "session_id": Value::Null,
+            "content_type": "",
+            "body": "",
+        }));
+    }
+
+    let mut resp = client
         .post(url)
         .headers(headers.clone())
         .body(body.to_string())
         .send()
         .map_err(|e| {
-            if e.is_timeout() {
-                "timeout".to_string()
-            } else {
-                format!("broker upstream HTTP request failed: {e}")
-            }
+            http_mcp::sanitize_http_error(&e, url, "broker upstream HTTP request failed")
         })?;
+    if resp.status().as_u16() == 401 && uses_oauth {
+        if let Ok(fresh) =
+            oauth::force_refresh_bearer_token(server, &spec, used_oauth_token.as_deref())
+        {
+            if let Ok(val) = HeaderValue::from_str(&format!("Bearer {fresh}")) {
+                headers.insert(AUTHORIZATION, val);
+                resp = client
+                    .post(url)
+                    .headers(headers.clone())
+                    .body(body.to_string())
+                    .send()
+                    .map_err(|e| {
+                        http_mcp::sanitize_http_error(
+                            &e,
+                            url,
+                            "broker upstream HTTP request failed",
+                        )
+                    })?;
+            }
+        }
+    }
+
     let status = resp.status().as_u16();
     let session_id = resp
         .headers()
@@ -524,80 +557,27 @@ fn handle_http_mcp(
         .to_ascii_lowercase()
         .contains("text/event-stream")
     {
-        let mut reader = BufReader::new(resp);
-        let mut raw = String::new();
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = reader.read_line(&mut line).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::TimedOut
-                    || e.kind() == std::io::ErrorKind::WouldBlock
-                {
-                    "timeout".to_string()
-                } else {
-                    format!("broker upstream SSE read failed: {e}")
-                }
-            })?;
-            if n == 0 {
-                break;
-            }
-            raw.push_str(&line);
-            let Some(data) = line.trim_start().strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data.is_empty() || data == "[DONE]" {
-                continue;
-            }
-            let Ok(Value::Object(msg)) = serde_json::from_str::<Value>(data) else {
-                continue;
-            };
-            if let Some(method) = msg.get("method").and_then(Value::as_str) {
-                if let Some(server_id) = msg.get("id").cloned() {
-                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                    let reply = match hub::handle_sampling_request(method, &params) {
-                        Ok(result) => {
-                            json!({"jsonrpc": "2.0", "id": server_id, "result": result})
-                        }
-                        Err(err) => json!({
-                            "jsonrpc": "2.0",
-                            "id": server_id,
-                            "error": {"code": -32601, "message": err}
-                        }),
-                    };
-                    let mut reply_headers = headers.clone();
-                    reply_headers
-                        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                    if let Some(ref sid) = session_id {
-                        if let Ok(val) = HeaderValue::from_str(sid) {
-                            reply_headers.insert(HeaderName::from_static("mcp-session-id"), val);
-                        }
-                    }
-                    let reply_req = client.post(url).headers(reply_headers).json(&reply);
-                    let reply_resp = reply_req.send().map_err(|e| {
-                        if e.is_timeout() {
-                            "timeout sending broker sampling reply".to_string()
-                        } else {
-                            format!("broker sampling reply failed: {e}")
-                        }
-                    })?;
-                    let reply_status = reply_resp.status().as_u16();
-                    if !(200..300).contains(&reply_status) {
-                        return Err(format!(
-                            "broker sampling reply returned status {reply_status}"
-                        ));
-                    }
-                }
-                continue;
-            }
-            if req_id.is_some() && msg.get("id") == req_id.as_ref() {
-                break;
-            }
-        }
+        let sid_owned = session_id.clone();
+        let mut reply_fn = |reply: &Value| {
+            http_mcp::post_sampling_reply(
+                &client,
+                url,
+                &headers,
+                sid_owned.as_deref(),
+                reply,
+                timeout,
+                "broker",
+            )
+        };
+        let (raw, _) = http_mcp::read_sse_exchange(
+            resp,
+            req_id.as_ref(),
+            http_mcp::MAX_HTTP_MCP_BYTES,
+            &mut reply_fn,
+        )?;
         raw
     } else {
-        resp.text()
-            .map_err(|e| format!("broker upstream body read failed: {e}"))?
+        http_mcp::read_bounded_body(resp, http_mcp::MAX_HTTP_MCP_BYTES)?
     };
     if is_tools_list && (200..300).contains(&status) {
         cache_tools_list_annotations(server, &content_type, &text);
@@ -732,7 +712,7 @@ fn install_signal_handlers() {
 
 pub fn serve(socket: &Path) -> Result<(), String> {
     let _ = core::ensure_dirs();
-    let Some(lock_path) = core::acquire_lock("broker", 86_400.0) else {
+    let Some(lock_path) = core::acquire_lock("broker") else {
         return Err(format!(
             "credential broker already running for {}",
             core::home().display()
