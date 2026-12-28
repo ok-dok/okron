@@ -201,9 +201,8 @@ fn write_stdin_message(stdin: &Arc<Mutex<Option<ChildStdin>>>, msg: &Value) -> R
 }
 
 fn run_command_input(command: &str, input: &str, timeout: Duration) -> Result<String, String> {
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", command])
-        .stdin(Stdio::piped())
+    let mut cmd = crate::sandbox::hook_command("/bin/sh", &["-c", command])?;
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd

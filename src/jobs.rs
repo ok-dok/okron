@@ -8,7 +8,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -732,9 +732,30 @@ fn notify(job: &Map<String, Value>, record: &Map<String, Value>) {
         .unwrap_or_else(|| "null".to_string());
     let mut success = false;
     for attempt in 1..=3u32 {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", cmd_str])
-            .stdin(Stdio::piped())
+        let mut cmd = match crate::sandbox::hook_command("/bin/sh", &["-c", cmd_str]) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                core::append_log(json!({
+                    "kind": "sandbox",
+                    "action": "hook_failed",
+                    "hook": "notify",
+                    "job": job_name,
+                    "error": core::truncate_head_chars(&err, 200),
+                }));
+                if attempt < 3 {
+                    core::append_log(json!({
+                        "kind": "notify",
+                        "action": "retry",
+                        "job": job_name,
+                        "run_id": run_id,
+                        "attempt": attempt,
+                    }));
+                    thread::sleep(Duration::from_millis(200 * u64::from(attempt)));
+                }
+                continue;
+            }
+        };
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         for prefix in ["OKRON", "OKCRON", "OKDO"] {

@@ -176,6 +176,7 @@ hook.example.com {
 - `sampling_command`：MCP Hub 应答上游 `sampling/createMessage` 请求的本地命令（环境变量 `OKRON_HUB_SAMPLING_COMMAND` 可覆盖），JSON 从 stdin 输入并从 stdout 返回结果；支持 stdio 上游以及 HTTP 上游在 POST SSE 响应流内发起的采样请求（启用凭据 Broker 时由 Broker 处理 SSE 采样并代发应答）。
 - `broker_socket`：本地凭据 Broker 的 Unix socket 路径（环境变量 `OKRON_BROKER_SOCKET` 可覆盖；默认 socket 路径 `$OKRON_HOME/run/broker.sock`）。设置后 Hub 将 HTTP MCP 请求经 Broker 转发，由 Broker 注入 secrets/OAuth 并刷新令牌；未设置时回退为 Hub 直接读取凭据。
 - `gate_sandbox`：门控执行沙箱模式：`off`（默认）| `auto` | `sandbox-exec` | `bwrap`（环境变量 `OKRON_GATE_SANDBOX` 可覆盖）。启用后门控不能读取 `secrets/` 也不能写任务/门控/MCP 定义与配置，只能写 `state/`、`locks/`、`run/`、`log.jsonl` 与临时目录；后端不可用时 fail-closed。
+- `hook_sandbox`：钩子命令沙箱模式：`off`（默认）| `auto` | `sandbox-exec` | `bwrap`（环境变量 `OKRON_HOOK_SANDBOX` 可覆盖）。作用于 `alert_command`、`notify_command`、`sampling_command`，边界与 `gate_sandbox` 相同；后端不可用时 fail-closed 并记录 `sandbox.hook_failed` 审计。启用后 alert/notify 命令不能写 `$HOME` 其它路径，需写到 `$OKRON_HOME/state/` 或临时目录。
 
 ```bash
 okron config set alert_command 'curl -fsS -X POST http://127.0.0.1:9000/hook --data-binary @-'
@@ -188,7 +189,8 @@ okron broker serve                           # 启动凭据 Broker（默认 $OKR
 okron broker status                          # 探测 Broker（--socket 可覆盖路径）
 okron config set broker_socket ~/.okron/run/broker.sock  # 启用 Hub HTTP MCP 经 Broker 转发
 okron config set gate_sandbox auto           # 启用门控沙箱（macOS sandbox-exec / Linux bwrap）
-okron sandbox status                         # 查看沙箱配置、后端与可用性
+okron config set hook_sandbox auto           # 启用 alert/notify/sampling 钩子沙箱
+okron sandbox status                         # 查看 gate/hook 沙箱配置、后端与可用性
 ```
 
 ## 状态目录结构

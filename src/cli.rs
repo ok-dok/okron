@@ -139,9 +139,9 @@ pub enum Commands {
         cmd: GateCommands,
     },
 
-    /// 管理本地运维配置（alert_command / runs_keep / sampling_command / broker_socket，存储于 $OKRON_HOME/config.json）
+    /// 管理本地运维配置（alert_command / runs_keep / sampling_command / broker_socket / gate_sandbox / hook_sandbox，存储于 $OKRON_HOME/config.json）
     #[command(
-        after_help = "示例:\n  okron config show\n  okron config set alert_command 'curl -fsS -X POST https://example.com/hook -d @-'\n  okron config set runs_keep 200\n  okron config set sampling_command 'python3 sampler.py'\n  okron config set broker_socket ~/.okron/run/broker.sock\n  okron config unset alert_command\n  okron config set gate_sandbox auto"
+        after_help = "示例:\n  okron config show\n  okron config set alert_command 'curl -fsS -X POST https://example.com/hook -d @-'\n  okron config set runs_keep 200\n  okron config set sampling_command 'python3 sampler.py'\n  okron config set broker_socket ~/.okron/run/broker.sock\n  okron config unset alert_command\n  okron config set gate_sandbox auto\n  okron config set hook_sandbox auto"
     )]
     Config {
         #[command(subcommand)]
@@ -157,7 +157,7 @@ pub enum Commands {
         cmd: BrokerCommands,
     },
 
-    /// 查看门控执行沙箱配置与后端可用性（gate_sandbox / OKRON_GATE_SANDBOX）
+    /// 查看门控与钩子执行沙箱配置及后端可用性（gate_sandbox / hook_sandbox）
     #[command(
         after_help = "示例:\n  okron sandbox status\n  okron config set gate_sandbox auto\n  okron config set gate_sandbox off"
     )]
@@ -689,7 +689,7 @@ pub enum GateCommands {
 pub enum ConfigCommands {
     /// 显示当前配置文件内容（$OKRON_HOME/config.json）
     Show,
-    /// 设置配置项：alert_command | runs_keep | runs_max_age_days | sampling_command | broker_socket | gate_sandbox
+    /// 设置配置项：alert_command | runs_keep | runs_max_age_days | sampling_command | broker_socket | gate_sandbox | hook_sandbox
     Set {
         /// 配置键
         key: String,
@@ -1480,8 +1480,7 @@ fn broker_doctor_summary() -> String {
     }
 }
 
-fn sandbox_doctor_summary() -> String {
-    let info = crate::sandbox::status_json();
+fn sandbox_scope_summary(info: &Value) -> String {
     let setting = info.get("setting").and_then(Value::as_str).unwrap_or("?");
     if info.get("ok").and_then(Value::as_bool) != Some(true) {
         return format!(
@@ -1492,7 +1491,7 @@ fn sandbox_doctor_summary() -> String {
         );
     }
     if setting == "off" {
-        return "off (gate scripts not sandboxed)".to_string();
+        return "off".to_string();
     }
     if info.get("active").and_then(Value::as_bool) == Some(true) {
         format!(
@@ -1507,6 +1506,16 @@ fn sandbox_doctor_summary() -> String {
                 .unwrap_or("no sandbox backend")
         )
     }
+}
+
+fn sandbox_doctor_summary() -> String {
+    let info = crate::sandbox::status_json();
+    let gate = sandbox_scope_summary(&info);
+    let hook = info
+        .get("hook")
+        .map(sandbox_scope_summary)
+        .unwrap_or_else(|| "?".to_string());
+    format!("{gate}; hook={hook}")
 }
 
 fn cmd_doctor(probe_mcp: bool) -> i32 {

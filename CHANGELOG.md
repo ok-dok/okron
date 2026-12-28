@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### 钩子命令可选沙箱（P0 安全边界扩展）
+
+- **`hook_sandbox` 配置**：新增 `hook_sandbox=off|auto|sandbox-exec|bwrap`（环境变量 `OKRON_HOOK_SANDBOX` 可覆盖，默认 `off`），把 `alert_command`、`notify_command`、`sampling_command` 纳入与门控相同的 macOS `sandbox-exec` / Linux `bwrap` 文件边界：禁读 `secrets/`、禁止改写定义/配置，仅允许写 `state/`、`locks/`、`run/`、`log.jsonl` 与临时目录，保留网络与子进程。
+- **fail-closed 与审计**：钩子沙箱配置非法或后端不可用时对应命令不执行并记录 `kind=sandbox, action=hook_failed`；`notify_command` 仍走 3 次重试与 `notify_failed` 告警，sampling 返回 JSON-RPC error。
+- **可观测性与测试**：`okron sandbox status` 增加 `hook` 对象；`doctor` 的 `sandbox` 行显示 `gate` 与 `hook` 状态；`metrics` 增加 `okron_hook_sandbox_active|available|configured`；新增 `hook_sandbox` 测试覆盖配置/状态/doctor/metrics、notify/alert/sampling 三类钩子拦截 secrets 与定义写入、保留 state 写入以及后端缺失 fail-closed。
+
 ## 1.0.1 — 2026-12-24
 
 ### 审计汇总（后续迭代）

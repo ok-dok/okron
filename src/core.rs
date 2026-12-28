@@ -11,7 +11,7 @@ use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -211,7 +211,7 @@ fn normalize_config_value(key: &str, raw: &str) -> Result<Value, String> {
             }
             Ok(Value::String(value.to_string()))
         }
-        "gate_sandbox" => {
+        "gate_sandbox" | "hook_sandbox" => {
             let value = raw.trim().to_ascii_lowercase();
             match value.as_str() {
                 "off" | "disabled" | "none" | "auto" | "sandbox-exec" | "sandbox_exec" | "bwrap"
@@ -225,7 +225,7 @@ fn normalize_config_value(key: &str, raw: &str) -> Result<Value, String> {
                     Ok(Value::String(canonical.to_string()))
                 }
                 _ => Err(format!(
-                    "invalid gate_sandbox {value:?} (supported: off, auto, sandbox-exec, bwrap)"
+                    "invalid {key} {value:?} (supported: off, auto, sandbox-exec, bwrap)"
                 )),
             }
         }
@@ -276,7 +276,7 @@ fn normalize_config_value(key: &str, raw: &str) -> Result<Value, String> {
             Ok(json!(n))
         }
         _ => Err(format!(
-            "unknown config key {key:?} (supported: alert_command, runs_keep, runs_max_age_days, sampling_command, broker_socket, gate_sandbox)"
+            "unknown config key {key:?} (supported: alert_command, runs_keep, runs_max_age_days, sampling_command, broker_socket, gate_sandbox, hook_sandbox)"
         )),
     }
 }
@@ -300,9 +300,10 @@ pub fn config_unset(key: &str) -> Result<Map<String, Value>, String> {
             | "sampling_command"
             | "broker_socket"
             | "gate_sandbox"
+            | "hook_sandbox"
     ) {
         return Err(format!(
-            "unknown config key {key:?} (supported: alert_command, runs_keep, runs_max_age_days, sampling_command, broker_socket, gate_sandbox)"
+            "unknown config key {key:?} (supported: alert_command, runs_keep, runs_max_age_days, sampling_command, broker_socket, gate_sandbox, hook_sandbox)"
         ));
     }
     let mut map = config_load();
@@ -406,9 +407,19 @@ pub fn run_hook_command(
     extra_env: Option<(&str, &str)>,
     timeout_s: f64,
 ) {
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", command])
-        .stdin(Stdio::piped())
+    let mut cmd = match crate::sandbox::hook_command("/bin/sh", &["-c", command]) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            append_log(json!({
+                "kind": "sandbox",
+                "action": "hook_failed",
+                "hook": "alert",
+                "error": truncate_head_chars(&err, 200),
+            }));
+            return;
+        }
+    };
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .env("OKRON_IN_ALERT_HOOK", "1");

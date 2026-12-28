@@ -200,6 +200,39 @@ pub fn render_prometheus() -> String {
             0
         }
     ));
+    let hook_sbx = sbx.get("hook").cloned().unwrap_or(Value::Null);
+    let hook_setting = hook_sbx
+        .get("setting")
+        .and_then(Value::as_str)
+        .unwrap_or("off");
+    let hook_ok = hook_sbx.get("ok").and_then(Value::as_bool) == Some(true);
+    let hook_active = hook_sbx.get("active").and_then(Value::as_bool) == Some(true);
+    let hook_available = hook_sbx
+        .get("available")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    out.push_str("# HELP okron_hook_sandbox_active Whether hook command sandboxing is active.\n");
+    out.push_str("# TYPE okron_hook_sandbox_active gauge\n");
+    out.push_str("# HELP okron_hook_sandbox_available Whether a configured hook sandbox backend is available.\n");
+    out.push_str("# TYPE okron_hook_sandbox_available gauge\n");
+    out.push_str("# HELP okron_hook_sandbox_configured Whether hook_sandbox is configured to a non-off mode.\n");
+    out.push_str("# TYPE okron_hook_sandbox_configured gauge\n");
+    out.push_str(&format!(
+        "okron_hook_sandbox_active {}\n",
+        if hook_active { 1 } else { 0 }
+    ));
+    out.push_str(&format!(
+        "okron_hook_sandbox_available {}\n",
+        if hook_available { 1 } else { 0 }
+    ));
+    out.push_str(&format!(
+        "okron_hook_sandbox_configured {}\n",
+        if !hook_ok || hook_setting != "off" {
+            1
+        } else {
+            0
+        }
+    ));
     out.push_str("# HELP okron_broker_configured Whether broker_socket is configured.\n");
     out.push_str("# TYPE okron_broker_configured gauge\n");
     out.push_str(&format!(
