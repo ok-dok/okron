@@ -9,7 +9,7 @@
 | 判定 | stdout **最后一行非空文本**必须是 JSON，含 `decision: run\|skip`（空输出或旧版 `wakeAgent` 一律按 `parse_error` 失败处理） |
 | 退出码 | 只表示脚本自身健康：`0` 正常，非 `0`（含 `10`）一律按 `crashed` 故障处理。**不要用退出码表达"跳过"** |
 | 超时 | 默认 20 秒（`OKRON_TIMEOUT`），超时按失败策略处理 |
-| 输出 | stdout 上限 8 KiB（`OKRON_MAX_OUTPUT`），超出截断 |
+| 输出 | stdout 上限 8 KiB（`OKRON_MAX_OUTPUT`），超出截断；`okron call` 按 UTF-8 字节限制（`--max-output` / `OKRON_CALL_MAX_OUTPUT`），支持 `--output <path>`（0600、拒绝软链）及超限自动落盘（`runs/<job>/artifacts/` 或沙箱内 `state/call-artifacts/<job>/`，`OKRON_CALL_SPILL=0` 关闭），并由 `okron runs prune` 自动回收 |
 | 状态 | 只有 `run` 才会推进水位线；`skip` 不推进 |
 
 ### 判定对象

@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## 1.1.0 — 2026-12-29
+
+### 任务级 MCP 按需挂载与唤醒前准入预检
+
+- **任务级作用域与预检**：`okron job add` 新增 `--mcp <s1,s2>` 与 `--require-mcp <s1>`（持久化至 `JobDef`，校验存在、启用、不含 `__` 且 `require_mcp ⊆ mcp`）。门控放行后、唤醒 Agent 前执行必需上游预检；不可用时 fail-closed 阻断唤醒，写入 `status="error"`、`attempts=0` 与 `mcp_preflight` 明细并触发 `mcp_required_unavailable` 告警。
+- **Hub 按需挂载与降级提示**：`okron mcp serve` 新增 `--servers <s1,s2>` 与 `--require <s1,s2>`；必需上游失败时同步以退出码 `1` 退出并打印脱敏原因；可选上游失败时保持其余上游可用，对错误文本脱敏（移除 URL query/fragment 及长度 `>= 6` 的 secret 值并截断 180 字符）并在 `tools/call`、`prompts/get` 命中 `<failed>__*` 时返回显式降级提示。
+- **ACP / CLI 透传与指纹隔离**：ACP `hub_servers` 自动透传 `--servers`/`--require`，`AcpRunner` 仅按作用域内上游计算 `mcp_digest`（修改无关上游不再触发常驻会话重启）；CLI/ACP 注入 `OKRON_MCP_SERVERS`。
+
+### Broker 纳管 stdio MCP 与角色感知闭环
+
+- **`stdio_mcp` 常驻池**：`okron broker serve` 新增 `stdio_mcp` 操作，配置 `broker_socket` 后 `McpSession` 将 `stdio` 与 `http` 上游均路由至 Broker（Broker 直连 `hub::StdioMcpClient::connect`，严禁递归回调自身）。支持按 `(spec, merged_secrets.env)` 指纹热轮转、整请求 `deadline` 锁等待与 RPC 超时、断线重连后强制刷新并复检只读性、收到 `SIGTERM`/`SIGINT` 时排空回收全部子进程组，并记录 `kind=broker, action=stdio_mcp` 审计。
+- **HTTP/stdio 角色强制校验**：无写授权调用时在 Broker 侧执行方法白名单、`read_only` 检查与 `tools/list` annotations 自动补全（含多行 SSE 帧解析），打通 `gate_sandbox=auto` 下门控安全调用全部携带 secrets 的 stdio 与 HTTP MCP 闭环。
+
+### `okron call` 字节级上限与受控落盘
+
+- **UTF-8 字节计量与落盘**：`okron call` 新增 `--output <path>` 与 `--max-output <bytes>`（256..=16_777_216，默认 `OKRON_CALL_MAX_OUTPUT=8192`），统一按 UTF-8 字节数（`.len()`）计量并在安全字符边界截断。`--output` 拒绝软链并以 `O_NOFOLLOW` + `0600` 写入完整 JSON；未传 `--output` 且成功输出超限时（`OKRON_CALL_SPILL != "0"`）自动落盘至 `runs/<job>/artifacts/`（沙箱内为 `state/call-artifacts/<job>/`，无有效任务名时用 `_adhoc`），绝不写入 `runs/<job>/*.json` 以免污染 `okron job logs`。
+- **自动裁剪与指标**：`okron runs prune` 一并清理产物目录并报告 `artifacts_removed`；`okron metrics` 新增 `okron_broker_stdio_mcp_requests_total`、`okron_broker_stdio_mcp_failures_total` 与 `okron_mcp_required_unavailable_total`。
+
 ## 1.1.0-alpha — 2026-12-29
 
 ### 架构减法瘦身（1B + 2B）

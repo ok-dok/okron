@@ -4,7 +4,7 @@ use crate::{core, http_mcp, mcp};
 use reqwest::blocking::Client as HttpClient;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::io::{self, BufReader, Write};
@@ -195,6 +195,7 @@ pub fn merge_secrets(spec: &Map<String, Value>) -> MergedSecrets {
 
 pub enum McpSession {
     Stdio(StdioMcpClient),
+    BrokerStdio(BrokerStdioMcpClient),
     Http(Box<HttpMcpClient>),
 }
 
@@ -296,11 +297,11 @@ pub struct StdioMcpClient {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     pending: Arc<Mutex<PendingMap>>,
     next_id: AtomicI64,
-    capabilities: Value,
+    pub(crate) capabilities: Value,
 }
 
 impl StdioMcpClient {
-    fn connect(
+    pub(crate) fn connect(
         command: &str,
         args: &[String],
         env_extra: &HashMap<String, String>,
@@ -409,11 +410,16 @@ impl StdioMcpClient {
         write_stdin_message(&self.stdin, msg)
     }
 
-    fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+    pub(crate) fn notify(&self, method: &str, params: Value) -> Result<(), String> {
         self.write_msg(&json!({"jsonrpc": "2.0", "method": method, "params": params}))
     }
 
-    fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+    pub(crate) fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
         if let Ok(mut map) = self.pending.lock() {
@@ -458,6 +464,49 @@ impl StdioMcpClient {
 impl Drop for StdioMcpClient {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+pub struct BrokerStdioMcpClient {
+    server: String,
+    socket: PathBuf,
+    role: crate::broker::BrokerRole,
+    capabilities: Value,
+}
+
+impl BrokerStdioMcpClient {
+    fn connect(
+        server: &str,
+        socket: &Path,
+        timeout: Duration,
+        role: crate::broker::BrokerRole,
+    ) -> Result<Self, String> {
+        let init = crate::broker::stdio_mcp_request(
+            socket,
+            server,
+            "initialize",
+            json!({}),
+            timeout,
+            &role,
+        )?;
+        let capabilities = init.get("capabilities").cloned().unwrap_or(Value::Null);
+        Ok(Self {
+            server: server.to_string(),
+            socket: socket.to_path_buf(),
+            role,
+            capabilities,
+        })
+    }
+
+    fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        crate::broker::stdio_mcp_request(
+            &self.socket,
+            &self.server,
+            method,
+            params,
+            timeout,
+            &self.role,
+        )
     }
 }
 
@@ -827,6 +876,11 @@ impl McpSession {
             json!({})
         };
         if transport == "stdio" {
+            if let Some(socket) = core::broker_socket() {
+                return Ok(Self::BrokerStdio(BrokerStdioMcpClient::connect(
+                    sname, &socket, timeout, role,
+                )?));
+            }
             let merged = merge_secrets(spec);
             let cmd = spec.get("command").and_then(Value::as_str).unwrap_or("");
             let args: Vec<String> = spec
@@ -881,6 +935,7 @@ impl McpSession {
     pub fn capabilities(&self) -> Value {
         match self {
             Self::Stdio(s) => s.capabilities.clone(),
+            Self::BrokerStdio(b) => b.capabilities.clone(),
             Self::Http(h) => h.capabilities.clone(),
         }
     }
@@ -893,6 +948,7 @@ impl McpSession {
     ) -> Result<Value, String> {
         match self {
             Self::Stdio(s) => s.request(method, params, timeout),
+            Self::BrokerStdio(b) => b.request(method, params, timeout),
             Self::Http(h) => h.request(method, params, timeout),
         }
     }
@@ -967,6 +1023,7 @@ impl McpSession {
             };
             let res = match self {
                 Self::Stdio(s) => s.request("tools/list", params, timeout)?,
+                Self::BrokerStdio(b) => b.request("tools/list", params, timeout)?,
                 Self::Http(h) => h.request("tools/list", params, timeout)?,
             };
             if let Some(arr) = res.get("tools").and_then(Value::as_array) {
@@ -1015,6 +1072,7 @@ impl McpSession {
         });
         match self {
             Self::Stdio(s) => s.request("tools/call", params, timeout),
+            Self::BrokerStdio(b) => b.request("tools/call", params, timeout),
             Self::Http(h) => h.request("tools/call", params, timeout),
         }
     }
@@ -1058,6 +1116,7 @@ struct Upstream {
 #[derive(Default)]
 struct HubCatalog {
     upstreams: Vec<Upstream>,
+    failed_upstreams: BTreeMap<String, String>,
     index: HashMap<String, (usize, String)>,
     blocked: HashMap<String, String>,
     exposed_tools: Vec<Value>,
@@ -1066,6 +1125,50 @@ struct HubCatalog {
     resource_templates: Vec<Value>,
     prompts: Vec<Value>,
     prompt_index: HashMap<String, (usize, String)>,
+}
+
+fn normalize_server_list(list: Option<&[String]>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(items) = list {
+        for raw in items {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !out.iter().any(|x: &String| x == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn sanitize_upstream_error(spec: &Map<String, Value>, raw: &str) -> String {
+    let mut out = http_mcp::sanitize_error_text(raw, spec.get("url").and_then(Value::as_str));
+    let mut secrets: Vec<String> = Vec::new();
+    let name = spec.get("name").and_then(Value::as_str).unwrap_or("");
+    if !name.is_empty() {
+        let merged = merge_secrets(spec);
+        for v in merged.env.into_values().chain(merged.headers.into_values()) {
+            if v.len() >= 6 {
+                secrets.push(v);
+            }
+        }
+        let oauth_path = core::home()
+            .join("secrets")
+            .join(format!("{name}.oauth.json"));
+        if let Some(Value::Object(obj)) = core::read_json(&oauth_path) {
+            for k in ["access_token", "refresh_token", "client_secret"] {
+                if let Some(s) = obj.get(k).and_then(Value::as_str) {
+                    if s.len() >= 6 {
+                        secrets.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for secret in secrets {
+        out = out.replace(&secret, "[REDACTED]");
+    }
+    core::truncate_head_chars(&out, 180)
 }
 
 fn load_upstream_capabilities(
@@ -1119,19 +1222,68 @@ fn load_upstream_capabilities(
 
 fn build_catalog(
     profile: &str,
+    servers_filter: Option<&[String]>,
+    require_servers: &[String],
     default_connect_timeout: Duration,
     default_call_timeout: Duration,
     max_parallel: usize,
 ) -> HubCatalog {
-    let specs: Vec<Map<String, Value>> = mcp::load_all(true)
-        .into_iter()
-        .filter(|s| {
-            profile != "gate" || s.get("read_only").and_then(Value::as_bool).unwrap_or(true)
-        })
-        .collect();
+    let loaded = mcp::load_all(true);
+    let mut failed_upstreams = BTreeMap::new();
+    let mut failed_names: Vec<String> = Vec::new();
+    let specs: Vec<Map<String, Value>> = match servers_filter {
+        Some(filter) => {
+            let mut selected = Vec::new();
+            for name in filter {
+                if let Some(spec) = loaded
+                    .iter()
+                    .find(|s| s.get("name").and_then(Value::as_str) == Some(name.as_str()))
+                {
+                    let ro = spec
+                        .get("read_only")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    if profile == "gate" && !ro {
+                        let msg = "read-write server is not allowed in gate profile".to_string();
+                        failed_upstreams.insert(name.clone(), msg);
+                        failed_names.push(name.clone());
+                        continue;
+                    }
+                    selected.push(spec.clone());
+                } else {
+                    let msg = "server not found or disabled".to_string();
+                    failed_upstreams.insert(name.clone(), msg);
+                    failed_names.push(name.clone());
+                }
+            }
+            selected
+        }
+        None => loaded
+            .into_iter()
+            .filter(|s| {
+                profile != "gate" || s.get("read_only").and_then(Value::as_bool).unwrap_or(true)
+            })
+            .collect(),
+    };
+    for req in require_servers {
+        if failed_upstreams.contains_key(req) {
+            continue;
+        }
+        let in_selected = specs
+            .iter()
+            .any(|s| s.get("name").and_then(Value::as_str) == Some(req.as_str()));
+        if !in_selected {
+            let msg = if servers_filter.is_some() {
+                "required server is not included in --servers".to_string()
+            } else {
+                "required server not found, disabled, or blocked by profile".to_string()
+            };
+            failed_upstreams.insert(req.clone(), msg);
+            failed_names.push(req.clone());
+        }
+    }
 
     let mut upstreams: Vec<Upstream> = Vec::new();
-    let mut failed_names: Vec<String> = Vec::new();
 
     if !specs.is_empty() {
         let queue = Arc::new(Mutex::new(
@@ -1228,12 +1380,14 @@ fn build_catalog(
                         });
                     }
                     Err(err) => {
+                        let clean_err = sanitize_upstream_error(&item.spec, &err);
                         core::append_log(json!({
                             "kind": "hub",
                             "action": "upstream_failed",
                             "server": item.name,
-                            "error": core::truncate_head_chars(&err, 200),
+                            "error": clean_err,
                         }));
+                        failed_upstreams.insert(item.name.clone(), clean_err);
                         failed_names.push(item.name);
                     }
                 }
@@ -1256,6 +1410,7 @@ fn build_catalog(
 
     HubCatalog {
         upstreams,
+        failed_upstreams,
         index: aggregated.index,
         blocked: aggregated.blocked,
         exposed_tools: aggregated.exposed_tools,
@@ -1419,7 +1574,7 @@ impl HubCatalog {
     }
 }
 
-fn is_connection_error(err: &str) -> bool {
+pub(crate) fn is_connection_error(err: &str) -> bool {
     let lower = err.to_lowercase();
     lower.contains("process exited")
         || lower.contains("stdin closed")
@@ -1504,13 +1659,77 @@ fn upstream_matches_resource_template(up: &Upstream, uri: &str) -> bool {
 
 fn ensure_catalog<'a>(
     slot: &'a mut Option<HubCatalog>,
-    rx: &mpsc::Receiver<HubCatalog>,
+    rx: Option<&mpsc::Receiver<HubCatalog>>,
 ) -> &'a mut HubCatalog {
     if slot.is_none() {
-        let catalog = rx.recv().unwrap_or_default();
+        let catalog = rx.and_then(|r| r.recv().ok()).unwrap_or_default();
         *slot = Some(catalog);
     }
     slot.as_mut().expect("catalog initialized")
+}
+
+pub fn preflight_required_servers(reqs: &[String], profile: &str) -> Value {
+    let unique = normalize_server_list(Some(reqs));
+    let default_connect =
+        Duration::from_secs_f64(core::env_float("OKRON_HUB_CONNECT_TIMEOUT", 10.0).max(0.2));
+    let role = if profile == "agent" {
+        crate::broker::BrokerRole::Agent
+    } else {
+        crate::broker::BrokerRole::ReadOnly
+    };
+    let mut checked = Vec::new();
+    let mut failed = Vec::new();
+    for name in &unique {
+        let spec = match mcp::load(name) {
+            Ok(s) => s,
+            Err(err) => {
+                failed.push(json!({
+                    "server": name,
+                    "error": core::truncate_head_chars(&http_mcp::sanitize_error_text(&err, None), 180),
+                }));
+                continue;
+            }
+        };
+        if !spec.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
+            failed.push(json!({"server": name, "error": "server is disabled"}));
+            continue;
+        }
+        let ro = spec
+            .get("read_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if profile == "gate" && !ro {
+            failed.push(json!({
+                "server": name,
+                "error": "read-write server is not allowed in gate profile",
+            }));
+            continue;
+        }
+        let timeout = spec
+            .get("connect_timeout")
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite() && *n >= 0.1)
+            .map(Duration::from_secs_f64)
+            .unwrap_or(default_connect);
+        let outcome = (|| -> Result<(), String> {
+            let sess = McpSession::connect_with_role(&spec, timeout, role.clone())?;
+            let _ = sess.list_tools(timeout)?;
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => checked.push(name.clone()),
+            Err(err) => failed.push(json!({
+                "server": name,
+                "error": sanitize_upstream_error(&spec, &err),
+            })),
+        }
+    }
+    json!({
+        "ok": failed.is_empty(),
+        "required": unique,
+        "checked": checked,
+        "failed": failed,
+    })
 }
 
 pub fn probe_server(name: &str, timeout_s: Option<f64>) -> Result<Value, String> {
@@ -1563,30 +1782,91 @@ impl Drop for HubSignalGuard {
 }
 
 pub fn serve(profile: &str) -> i32 {
+    serve_with_options(profile, None, None)
+}
+
+pub fn serve_with_options(
+    profile: &str,
+    servers: Option<&[String]>,
+    require: Option<&[String]>,
+) -> i32 {
     let connect_timeout =
         Duration::from_secs_f64(core::env_float("OKRON_HUB_CONNECT_TIMEOUT", 10.0).max(0.2));
     let call_timeout =
         Duration::from_secs_f64(core::env_float("OKRON_HUB_CALL_TIMEOUT", 120.0).max(0.5));
     let max_parallel = core::env_int("OKRON_HUB_PARALLEL", 8).max(1) as usize;
+    let servers_opt = servers.map(|_| normalize_server_list(servers));
+    let require_list = normalize_server_list(require);
     let _sig_guard = HubSignalGuard::install();
 
-    // 上游发现放到后台线程：若主循环先 EOF/SIGTERM 退出，shutdown_flag 确保后台线程完成即刻回收全部子进程。
-    let (catalog_tx, catalog_rx) = mpsc::channel::<HubCatalog>();
     let shutting_down = Arc::new(AtomicBool::new(false));
-    let shutting_down_bg = shutting_down.clone();
-    let init_profile = profile.to_string();
-    thread::Builder::new()
-        .name("okron-hub-init".to_string())
-        .spawn(move || {
-            let catalog = build_catalog(&init_profile, connect_timeout, call_timeout, max_parallel);
-            if shutting_down_bg.load(Ordering::SeqCst) {
-                drop(catalog);
-                return;
+    let (mut catalog, catalog_rx): (Option<HubCatalog>, Option<mpsc::Receiver<HubCatalog>>) =
+        if !require_list.is_empty() {
+            let built = build_catalog(
+                profile,
+                servers_opt.as_deref(),
+                &require_list,
+                connect_timeout,
+                call_timeout,
+                max_parallel,
+            );
+            let missing_req: Vec<Value> = require_list
+                .iter()
+                .filter_map(|name| {
+                    built
+                        .failed_upstreams
+                        .get(name)
+                        .map(|err| json!({"server": name, "error": err}))
+                })
+                .collect();
+            if !missing_req.is_empty() {
+                core::emit_alert(
+                    "mcp_required_unavailable",
+                    json!({
+                        "phase": "hub_start",
+                        "profile": profile,
+                        "failed": missing_req,
+                    }),
+                );
+                for item in &missing_req {
+                    let srv = item.get("server").and_then(Value::as_str).unwrap_or("?");
+                    let err = item
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unavailable");
+                    eprintln!("okron: required MCP server {srv:?} unavailable: {err}");
+                }
+                drop(built);
+                return 1;
             }
-            let _ = catalog_tx.send(catalog);
-        })
-        .ok();
-    let mut catalog: Option<HubCatalog> = None;
+            (Some(built), None)
+        } else {
+            // 上游发现放到后台线程：若主循环先 EOF/SIGTERM 退出，shutdown_flag 确保后台线程完成即刻回收全部子进程。
+            let (tx, rx) = mpsc::channel::<HubCatalog>();
+            let shutting_down_bg = shutting_down.clone();
+            let init_profile = profile.to_string();
+            let init_servers = servers_opt.clone();
+            let init_require = require_list.clone();
+            thread::Builder::new()
+                .name("okron-hub-init".to_string())
+                .spawn(move || {
+                    let built = build_catalog(
+                        &init_profile,
+                        init_servers.as_deref(),
+                        &init_require,
+                        connect_timeout,
+                        call_timeout,
+                        max_parallel,
+                    );
+                    if shutting_down_bg.load(Ordering::SeqCst) {
+                        drop(built);
+                        return;
+                    }
+                    let _ = tx.send(built);
+                })
+                .ok();
+            (None, Some(rx))
+        };
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -1643,7 +1923,7 @@ pub fn serve(profile: &str) -> i32 {
             }
             "ping" => json!({"jsonrpc": "2.0", "id": req_id, "result": {}}),
             "tools/list" => {
-                let cat = ensure_catalog(&mut catalog, &catalog_rx);
+                let cat = ensure_catalog(&mut catalog, catalog_rx.as_ref());
                 json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -1651,7 +1931,7 @@ pub fn serve(profile: &str) -> i32 {
                 })
             }
             "tools/call" => {
-                let cat = ensure_catalog(&mut catalog, &catalog_rx);
+                let cat = ensure_catalog(&mut catalog, catalog_rx.as_ref());
                 let tool_name = params
                     .and_then(|p| p.get("name"))
                     .and_then(Value::as_str)
@@ -1712,6 +1992,22 @@ pub fn serve(profile: &str) -> i32 {
                             "isError": true,
                         }),
                     }
+                } else if let Some((srv, _)) = tool_name
+                    .split_once("__")
+                    .filter(|(s, _)| cat.failed_upstreams.contains_key(*s))
+                {
+                    let reason = cat
+                        .failed_upstreams
+                        .get(srv)
+                        .map(String::as_str)
+                        .unwrap_or("unavailable");
+                    json!({
+                        "content": [{
+                            "type": "text",
+                            "text": format!("upstream {srv:?} unavailable (degraded): {reason}")
+                        }],
+                        "isError": true,
+                    })
                 } else {
                     let mut avail: Vec<&str> = cat.index.keys().map(String::as_str).collect();
                     avail.sort_unstable();
@@ -1731,7 +2027,7 @@ pub fn serve(profile: &str) -> i32 {
                 })
             }
             "resources/list" => {
-                let cat = ensure_catalog(&mut catalog, &catalog_rx);
+                let cat = ensure_catalog(&mut catalog, catalog_rx.as_ref());
                 json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -1739,7 +2035,7 @@ pub fn serve(profile: &str) -> i32 {
                 })
             }
             "resources/templates/list" => {
-                let cat = ensure_catalog(&mut catalog, &catalog_rx);
+                let cat = ensure_catalog(&mut catalog, catalog_rx.as_ref());
                 json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -1758,7 +2054,7 @@ pub fn serve(profile: &str) -> i32 {
                         "error": {"code": -32602, "message": "resources/read requires params.uri"},
                     })
                 } else {
-                    let cat = ensure_catalog(&mut catalog, &catalog_rx);
+                    let cat = ensure_catalog(&mut catalog, catalog_rx.as_ref());
                     let mut outcome: Option<Result<Value, String>> = None;
                     if let Some((idx, original)) = cat.resource_index.get(uri).cloned() {
                         let timeout = cat.upstreams[idx].call_timeout;
@@ -1812,7 +2108,7 @@ pub fn serve(profile: &str) -> i32 {
                 }
             }
             "prompts/list" => {
-                let cat = ensure_catalog(&mut catalog, &catalog_rx);
+                let cat = ensure_catalog(&mut catalog, catalog_rx.as_ref());
                 json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -1831,7 +2127,7 @@ pub fn serve(profile: &str) -> i32 {
                         "error": {"code": -32602, "message": "prompts/get requires params.name"},
                     })
                 } else {
-                    let cat = ensure_catalog(&mut catalog, &catalog_rx);
+                    let cat = ensure_catalog(&mut catalog, catalog_rx.as_ref());
                     if let Some((idx, original)) = cat.prompt_index.get(pname).cloned() {
                         let arguments = params.and_then(|p| p.get("arguments")).cloned();
                         let timeout = cat.upstreams[idx].call_timeout;
@@ -1849,6 +2145,23 @@ pub fn serve(profile: &str) -> i32 {
                                 "error": {"code": -32000, "message": err},
                             }),
                         }
+                    } else if let Some((srv, _)) = pname
+                        .split_once("__")
+                        .filter(|(s, _)| cat.failed_upstreams.contains_key(*s))
+                    {
+                        let reason = cat
+                            .failed_upstreams
+                            .get(srv)
+                            .map(String::as_str)
+                            .unwrap_or("unavailable");
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32000,
+                                "message": format!("upstream {srv:?} unavailable (degraded): {reason}")
+                            },
+                        })
                     } else {
                         json!({
                             "jsonrpc": "2.0",
@@ -1874,8 +2187,10 @@ pub fn serve(profile: &str) -> i32 {
 
     shutting_down.store(true, Ordering::SeqCst);
     drop(catalog);
-    while let Ok(late) = catalog_rx.try_recv() {
-        drop(late);
+    if let Some(rx) = catalog_rx {
+        while let Ok(late) = rx.try_recv() {
+            drop(late);
+        }
     }
     0
 }

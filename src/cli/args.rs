@@ -190,6 +190,12 @@ pub enum Commands {
         /// 超时时间（秒，默认 20，也可由 OKRON_CALL_TIMEOUT 指定）
         #[arg(long, allow_hyphen_values = true)]
         timeout: Option<f64>,
+        /// 将完整未截断的 JSON 输出写入指定文件（0600，拒绝符号链接；stdout 返回有界摘要与路径）
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
+        /// stdout 输出字节上限（UTF-8 字节，256..=16777216，默认 OKRON_CALL_MAX_OUTPUT=8192）
+        #[arg(long = "max-output", value_name = "BYTES", allow_hyphen_values = true)]
+        max_output: Option<i64>,
     },
 
     /// 本机回环 Webhook 签名网关与 SQLite 持久化事件队列（支持 okron / github / gitlab / codeup）
@@ -450,6 +456,12 @@ pub enum McpCommands {
         /// 暴露视图：agent 暴露全部工具；gate 严格过滤并拒绝非只读服务器与写工具
         #[arg(long, default_value = "agent", value_parser = ["agent", "gate"])]
         profile: String,
+        /// 仅挂载指定的 MCP 上游（逗号分隔或重复传入；默认挂载全部已启用上游）
+        #[arg(long = "servers", action = clap::ArgAction::Append, value_delimiter = ',')]
+        servers: Option<Vec<String>>,
+        /// 声明必需的 MCP 上游（逗号分隔或重复传入；启动时同步校验，不可用则退出码 1）
+        #[arg(long = "require", action = clap::ArgAction::Append, value_delimiter = ',')]
+        require: Option<Vec<String>>,
     },
 }
 
@@ -490,6 +502,12 @@ pub enum JobCommands {
         /// 授权该任务的门控脚本在显式加 `--allow-write` 时调用写工具
         #[arg(long = "allow-write")]
         allow_write: bool,
+        /// 仅向该任务挂载的 MCP 上游名称（逗号分隔或重复传入；缺省挂载全部已启用上游）
+        #[arg(long = "mcp", action = clap::ArgAction::Append, value_delimiter = ',')]
+        mcp: Option<Vec<String>>,
+        /// 唤醒 Agent 前必须可用的 MCP 上游名称（逗号分隔或重复传入；不可用则阻断唤醒并告警）
+        #[arg(long = "require-mcp", action = clap::ArgAction::Append, value_delimiter = ',')]
+        require_mcp: Option<Vec<String>>,
         /// 失败后最大重试次数（0..10；定时/手工任务默认 0，Webhook 任务默认 2）
         #[arg(long = "max-retries", allow_hyphen_values = true)]
         max_retries: Option<i64>,

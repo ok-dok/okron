@@ -171,7 +171,11 @@ pub fn cmd_mcp(cmd: McpCommands) -> i32 {
                 }
             }
         }
-        McpCommands::Serve { profile } => hub::serve(&profile),
+        McpCommands::Serve {
+            profile,
+            servers,
+            require,
+        } => hub::serve_with_options(&profile, servers.as_deref(), require.as_deref()),
     }
 }
 
@@ -181,6 +185,8 @@ pub fn cmd_call(
     args: Option<&str>,
     allow_write: bool,
     timeout: Option<f64>,
+    output: Option<&std::path::Path>,
+    max_output: Option<i64>,
 ) -> i32 {
     if let Some(t) = timeout {
         if t <= 0.0 {
@@ -188,5 +194,28 @@ pub fn cmd_call(
             return 2;
         }
     }
-    call::execute(server, tool, args, allow_write, timeout)
+    let max_output_bytes = match max_output {
+        Some(n)
+            if !(call::MIN_MAX_OUTPUT_BYTES as i64..=call::MAX_MAX_OUTPUT_BYTES as i64)
+                .contains(&n) =>
+        {
+            eprintln!(
+                "okron: --max-output must be between {} and {} bytes",
+                call::MIN_MAX_OUTPUT_BYTES,
+                call::MAX_MAX_OUTPUT_BYTES
+            );
+            return 2;
+        }
+        Some(n) => Some(n as usize),
+        None => None,
+    };
+    call::execute_with_options(
+        server,
+        tool,
+        args,
+        allow_write,
+        timeout,
+        output,
+        max_output_bytes,
+    )
 }

@@ -958,6 +958,7 @@ pub fn metric_counter_key(row: &Value) -> Option<&'static str> {
     if kind == "alert" {
         return match row.get("code").and_then(Value::as_str) {
             Some("webhook_failed") => Some("okron_webhook_failures_total"),
+            Some("mcp_required_unavailable") => Some("okron_mcp_required_unavailable_total"),
             _ => None,
         };
     }
@@ -974,6 +975,11 @@ pub fn metric_counter_key(row: &Value) -> Option<&'static str> {
         ("broker", "http_mcp") => match row.get("ok").and_then(Value::as_bool) {
             Some(true) => Some("okron_broker_http_mcp_requests_total"),
             Some(false) => Some("okron_broker_http_mcp_failures_total"),
+            None => None,
+        },
+        ("broker", "stdio_mcp") => match row.get("ok").and_then(Value::as_bool) {
+            Some(true) => Some("okron_broker_stdio_mcp_requests_total"),
+            Some(false) => Some("okron_broker_stdio_mcp_failures_total"),
             None => None,
         },
         ("hub", "sampling") => match row.get("ok").and_then(Value::as_bool) {

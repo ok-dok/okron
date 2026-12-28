@@ -4,7 +4,8 @@
 use crate::{core, http_mcp, hub, mcp, oauth};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
@@ -100,34 +101,54 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 type ToolAnnCache = HashMap<String, HashMap<String, Value>>;
 
+struct StdioUpstreamSlot {
+    fingerprint: String,
+    client: hub::StdioMcpClient,
+    capabilities: Value,
+    #[allow(dead_code)]
+    last_used: Instant,
+}
+
+type StdioPool = Mutex<HashMap<String, Arc<Mutex<Option<StdioUpstreamSlot>>>>>;
+
+fn stdio_pool() -> &'static StdioPool {
+    static POOL: OnceLock<StdioPool> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn stdio_slot_arc(server: &str) -> Arc<Mutex<Option<StdioUpstreamSlot>>> {
+    let mut pool = stdio_pool().lock().unwrap_or_else(|e| e.into_inner());
+    pool.entry(server.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(None)))
+        .clone()
+}
+
+fn clear_tool_ann_cache(server: &str) {
+    if let Ok(mut guard) = tool_ann_cache().lock() {
+        guard.remove(server);
+    }
+}
+
+fn shutdown_stdio_pool() {
+    let slots: Vec<Arc<Mutex<Option<StdioUpstreamSlot>>>> = {
+        let mut pool = stdio_pool().lock().unwrap_or_else(|e| e.into_inner());
+        pool.drain().map(|(_, arc)| arc).collect()
+    };
+    for arc in slots {
+        let mut guard = arc.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut slot) = guard.take() {
+            slot.client.shutdown();
+        }
+    }
+}
+
 fn tool_ann_cache() -> &'static Mutex<ToolAnnCache> {
     static CACHE: OnceLock<Mutex<ToolAnnCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn cache_tools_list_annotations(server: &str, ctype: &str, body: &str) {
-    let msg_val: Option<Value> = if ctype.to_ascii_lowercase().contains("text/event-stream") {
-        body.lines().find_map(|line| {
-            let data = line.trim_start().strip_prefix("data:")?.trim();
-            if data.is_empty() || data == "[DONE]" {
-                return None;
-            }
-            let v = serde_json::from_str::<Value>(data).ok()?;
-            if v.get("method").is_none() {
-                Some(v)
-            } else {
-                None
-            }
-        })
-    } else {
-        serde_json::from_str::<Value>(body).ok()
-    };
-    let Some(tools) = msg_val
-        .as_ref()
-        .and_then(|v| v.get("result"))
-        .and_then(|r| r.get("tools"))
-        .and_then(Value::as_array)
-    else {
+fn cache_tools_list_annotations_value(server: &str, result: &Value) {
+    let Some(tools) = result.get("tools").and_then(Value::as_array) else {
         return;
     };
     let mut map = HashMap::new();
@@ -142,14 +163,80 @@ fn cache_tools_list_annotations(server: &str, ctype: &str, body: &str) {
     }
 }
 
-fn cached_tool_annotation(server: &str, tool_name: &str) -> Option<Value> {
+fn parse_sse_first_response(body: &str) -> Option<Value> {
+    let mut data_lines: Vec<String> = Vec::new();
+    let check_event = |lines: &mut Vec<String>| -> Option<Value> {
+        if lines.is_empty() {
+            return None;
+        }
+        let joined = lines.join("\n");
+        lines.clear();
+        let trimmed = joined.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return None;
+        }
+        let v = serde_json::from_str::<Value>(trimmed).ok()?;
+        if v.get("method").is_none() {
+            Some(v)
+        } else {
+            None
+        }
+    };
+    for raw_line in body.lines() {
+        let stripped = raw_line.trim_end_matches('\r');
+        if stripped.is_empty() {
+            if let Some(v) = check_event(&mut data_lines) {
+                return Some(v);
+            }
+            continue;
+        }
+        if let Some(rest) = stripped.strip_prefix("data:") {
+            let value = rest.strip_prefix(' ').unwrap_or(rest);
+            data_lines.push(value.to_string());
+        }
+    }
+    check_event(&mut data_lines)
+}
+
+fn cache_tools_list_annotations(server: &str, ctype: &str, body: &str) {
+    let msg_val: Option<Value> = if ctype.to_ascii_lowercase().contains("text/event-stream") {
+        parse_sse_first_response(body)
+    } else {
+        serde_json::from_str::<Value>(body).ok()
+    };
+    if let Some(result) = msg_val.as_ref().and_then(|v| v.get("result")) {
+        cache_tools_list_annotations_value(server, result);
+    }
+}
+
+fn lookup_cached_tool_annotation(server: &str, tool_name: &str) -> Option<Option<Value>> {
     let guard = tool_ann_cache().lock().ok()?;
     let val = guard.get(server)?.get(tool_name)?.clone();
     if val.is_null() {
-        None
+        Some(None)
     } else {
-        Some(val)
+        Some(Some(val))
     }
+}
+
+fn cached_tool_annotation(server: &str, tool_name: &str) -> Option<Value> {
+    lookup_cached_tool_annotation(server, tool_name).flatten()
+}
+
+fn is_readonly_rpc_method(method: &str) -> bool {
+    matches!(
+        method,
+        "initialize"
+            | "ping"
+            | "tools/list"
+            | "resources/list"
+            | "resources/templates/list"
+            | "resources/read"
+            | "prompts/list"
+            | "prompts/get"
+            | "notifications/initialized"
+            | "notifications/cancelled"
+    )
 }
 
 fn check_readonly_rpc_allowed(
@@ -389,8 +476,316 @@ fn handle_request(req: &Map<String, Value>) -> Value {
                 Err(err) => json!({"ok": false, "error": err}),
             }
         }
+        "stdio_mcp" => {
+            let Some(server) = req.get("server").and_then(Value::as_str) else {
+                return json!({"ok": false, "error": "stdio_mcp requires server"});
+            };
+            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+            let timeout_ms = req
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(120_000);
+            let has_write_auth = caller_has_write_auth(req);
+            let result = handle_stdio_mcp(server, method, &params, timeout_ms, has_write_auth);
+            core::append_log(json!({
+                "kind": "broker",
+                "action": "stdio_mcp",
+                "server": server,
+                "ok": result.is_ok(),
+            }));
+            match result {
+                Ok(res) => json!({"ok": true, "result": res}),
+                Err(err) => json!({"ok": false, "error": err}),
+            }
+        }
         _ => json!({"ok": false, "error": format!("unknown broker op {op:?}")}),
     }
+}
+
+fn stdio_fingerprint(spec: &Map<String, Value>, env_map: &HashMap<String, String>) -> String {
+    let sorted_env: BTreeMap<&String, &String> = env_map.iter().collect();
+    let bytes = serde_json::to_vec(&json!([spec, sorted_env])).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    hex::encode(hasher.finalize())
+}
+
+fn lock_slot_until<'a>(
+    arc: &'a Mutex<Option<StdioUpstreamSlot>>,
+    deadline: Instant,
+) -> Result<std::sync::MutexGuard<'a, Option<StdioUpstreamSlot>>, String> {
+    loop {
+        match arc.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err("timeout".to_string());
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+fn refresh_stdio_tool_annotations(
+    server: &str,
+    client: &hub::StdioMcpClient,
+    deadline: Instant,
+) -> Result<(), String> {
+    let mut all_tools = Vec::new();
+    let mut map = HashMap::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..32 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("timeout".to_string());
+        }
+        let params = match cursor {
+            Some(ref c) => json!({"cursor": c}),
+            None => json!({}),
+        };
+        let res = client.request("tools/list", params, remaining)?;
+        if let Some(arr) = res.get("tools").and_then(Value::as_array) {
+            for tool in arr {
+                if let Some(name) = tool.get("name").and_then(Value::as_str) {
+                    let ann = tool.get("annotations").cloned().unwrap_or(Value::Null);
+                    map.insert(name.to_string(), ann);
+                }
+                all_tools.push(tool.clone());
+            }
+        }
+        cursor = res
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let _ = all_tools;
+    if let Ok(mut guard) = tool_ann_cache().lock() {
+        guard.insert(server.to_string(), map);
+    }
+    Ok(())
+}
+
+fn check_stdio_tool_readonly(
+    server: &str,
+    client: &hub::StdioMcpClient,
+    tool_name: &str,
+    deadline: Instant,
+    force_refresh: bool,
+) -> Result<(), String> {
+    let cached = if force_refresh {
+        None
+    } else {
+        lookup_cached_tool_annotation(server, tool_name)
+    };
+    let ann = match cached {
+        Some(a) => a,
+        None => {
+            refresh_stdio_tool_annotations(server, client, deadline)?;
+            match lookup_cached_tool_annotation(server, tool_name) {
+                Some(a) => a,
+                None => {
+                    return Err(format!(
+                        "refused: unknown tool {tool_name:?} on server {server:?}"
+                    ));
+                }
+            }
+        }
+    };
+    if !mcp::tool_is_read_only(tool_name, ann.as_ref()) {
+        return Err(format!(
+            "refused: write tool {tool_name:?} is not permitted without write grant"
+        ));
+    }
+    Ok(())
+}
+
+fn connect_stdio_slot(
+    server: &str,
+    spec: &Map<String, Value>,
+    merged_env: &HashMap<String, String>,
+    fp: &str,
+    deadline: Instant,
+    guard: &mut Option<StdioUpstreamSlot>,
+) -> Result<(), String> {
+    let needs_reconnect = !matches!(guard.as_ref(), Some(slot) if slot.fingerprint == fp);
+    if !needs_reconnect {
+        return Ok(());
+    }
+    if let Some(mut old) = guard.take() {
+        old.client.shutdown();
+    }
+    clear_tool_ann_cache(server);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("timeout".to_string());
+    }
+    let cmd = spec.get("command").and_then(Value::as_str).unwrap_or("");
+    let args: Vec<String> = spec
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let client_capabilities = if core::sampling_command().is_some() {
+        json!({"sampling": {}})
+    } else {
+        json!({})
+    };
+    // 直接启动上游 StdioMcpClient，禁止经由 McpSession::connect_with_role 递归回调 Broker。
+    let mut client =
+        hub::StdioMcpClient::connect(cmd, &args, merged_env, remaining, &client_capabilities)?;
+    if STOP.load(Ordering::SeqCst) {
+        client.shutdown();
+        return Err("credential broker is shutting down".to_string());
+    }
+    let capabilities = client.capabilities.clone();
+    *guard = Some(StdioUpstreamSlot {
+        fingerprint: fp.to_string(),
+        client,
+        capabilities,
+        last_used: Instant::now(),
+    });
+    Ok(())
+}
+
+fn handle_stdio_mcp(
+    server: &str,
+    rpc_method: &str,
+    params: &Value,
+    timeout_ms: u64,
+    has_write_auth: bool,
+) -> Result<Value, String> {
+    let spec = mcp::load(server)?;
+    if !spec.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
+        return Err(format!("server {server:?} is disabled"));
+    }
+    if mcp::check_transport(&spec)? != "stdio" {
+        return Err(format!("server {server:?} is not a stdio MCP server"));
+    }
+    if rpc_method.is_empty() {
+        return Err("stdio_mcp requires RPC method".to_string());
+    }
+    if !has_write_auth {
+        if rpc_method == "tools/call" {
+            if !spec
+                .get("read_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+            {
+                return Err(format!(
+                    "refused: server {server:?} is read-write and caller has no write grant"
+                ));
+            }
+            let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            if tool_name.is_empty() {
+                return Err("refused: tools/call missing tool name".to_string());
+            }
+        } else if !is_readonly_rpc_method(rpc_method) {
+            return Err(format!(
+                "refused: RPC method {rpc_method:?} is not permitted without write grant"
+            ));
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(100, 130_000));
+    let merged = hub::merge_secrets(&spec);
+    let fp = stdio_fingerprint(&spec, &merged.env);
+    let slot_arc = stdio_slot_arc(server);
+    let mut guard = lock_slot_until(&slot_arc, deadline)?;
+    connect_stdio_slot(server, &spec, &merged.env, &fp, deadline, &mut guard)?;
+
+    let finish_result = (|| -> Result<Value, String> {
+        if rpc_method == "initialize" {
+            let caps = guard
+                .as_ref()
+                .map(|s| s.capabilities.clone())
+                .unwrap_or(Value::Null);
+            return Ok(json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": caps,
+                "serverInfo": {"name": "okron-broker", "version": env!("CARGO_PKG_VERSION")},
+            }));
+        }
+        if rpc_method == "notifications/initialized" {
+            return Ok(json!({}));
+        }
+        if rpc_method == "notifications/cancelled" {
+            if let Some(slot) = guard.as_ref() {
+                let _ = slot.client.notify(rpc_method, params.clone());
+            }
+            return Ok(json!({}));
+        }
+
+        if !has_write_auth && rpc_method == "tools/call" {
+            let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let slot = guard
+                .as_ref()
+                .ok_or_else(|| "stdio slot unavailable".to_string())?;
+            check_stdio_tool_readonly(server, &slot.client, tool_name, deadline, false)?;
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("timeout".to_string());
+        }
+        let first = guard
+            .as_ref()
+            .ok_or_else(|| "stdio slot unavailable".to_string())?
+            .client
+            .request(rpc_method, params.clone(), remaining);
+
+        let res = match first {
+            Ok(v) => Ok(v),
+            Err(err) if hub::is_connection_error(&err) && Instant::now() < deadline => {
+                if let Some(mut dead) = guard.take() {
+                    dead.client.shutdown();
+                }
+                connect_stdio_slot(server, &spec, &merged.env, &fp, deadline, &mut guard)?;
+                if !has_write_auth && rpc_method == "tools/call" {
+                    let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                    let slot = guard
+                        .as_ref()
+                        .ok_or_else(|| "stdio slot unavailable".to_string())?;
+                    check_stdio_tool_readonly(server, &slot.client, tool_name, deadline, true)?;
+                }
+                let retry_rem = deadline.saturating_duration_since(Instant::now());
+                if retry_rem.is_zero() {
+                    return Err("timeout".to_string());
+                }
+                guard
+                    .as_ref()
+                    .ok_or_else(|| "stdio slot unavailable".to_string())?
+                    .client
+                    .request(rpc_method, params.clone(), retry_rem)
+            }
+            Err(err) => Err(err),
+        }?;
+        if rpc_method == "tools/list" {
+            cache_tools_list_annotations_value(server, &res);
+        }
+        if let Some(slot) = guard.as_mut() {
+            slot.last_used = Instant::now();
+        }
+        Ok(res)
+    })();
+
+    if STOP.load(Ordering::SeqCst) {
+        if let Some(mut slot) = guard.take() {
+            slot.client.shutdown();
+        }
+    }
+    finish_result
 }
 
 fn handle_http_mcp(
@@ -416,7 +811,95 @@ fn handle_http_mcp(
     let is_tools_list = if method == "DELETE" {
         false
     } else if !has_write_auth {
-        check_readonly_rpc_allowed(server, &spec, body)?
+        let tool_list_flag = check_readonly_rpc_allowed(server, &spec, body)?;
+        if let Ok(parsed) = serde_json::from_str::<Value>(body) {
+            if parsed.get("method").and_then(Value::as_str) == Some("tools/call") {
+                if let Some(tname) = parsed
+                    .get("params")
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+                {
+                    if lookup_cached_tool_annotation(server, tname).is_none() {
+                        // 自动补全工具 annotations 缓存，避免未经 tools/list 的直连请求绕过 annotations 判定。
+                        let url_opt = spec.get("url").and_then(Value::as_str).unwrap_or("");
+                        if url_opt.starts_with("http://") || url_opt.starts_with("https://") {
+                            let merged = hub::merge_secrets(&spec);
+                            let mut hdrs = HeaderMap::new();
+                            hdrs.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                            hdrs.insert(
+                                ACCEPT,
+                                HeaderValue::from_static("application/json, text/event-stream"),
+                            );
+                            for (k, v) in req_headers {
+                                let lower = k.to_ascii_lowercase();
+                                if lower == "mcp-session-id" || lower == "mcp-protocol-version" {
+                                    if let (Ok(hn), Ok(hv)) = (
+                                        HeaderName::from_bytes(k.as_bytes()),
+                                        HeaderValue::from_str(v),
+                                    ) {
+                                        hdrs.insert(hn, hv);
+                                    }
+                                }
+                            }
+                            for (k, v) in &merged.headers {
+                                if let (Ok(hn), Ok(hv)) = (
+                                    HeaderName::from_bytes(k.as_bytes()),
+                                    HeaderValue::from_str(v),
+                                ) {
+                                    hdrs.insert(hn, hv);
+                                }
+                            }
+                            if !hdrs.contains_key(AUTHORIZATION)
+                                && spec.get("oauth").is_some_and(|v| !v.is_null())
+                            {
+                                if let Ok(tok) = oauth::bearer_token(server, &spec) {
+                                    if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {tok}"))
+                                    {
+                                        hdrs.insert(AUTHORIZATION, hv);
+                                    }
+                                }
+                            }
+                            let timeout = Duration::from_millis(timeout_ms.clamp(100, 15_000));
+                            if let Ok(client) = http_mcp::build_client(timeout) {
+                                let list_body = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": "okron-broker-ann-check",
+                                    "method": "tools/list",
+                                    "params": {},
+                                })
+                                .to_string();
+                                if let Ok(resp) =
+                                    client.post(url_opt).headers(hdrs).body(list_body).send()
+                                {
+                                    if (200..300).contains(&resp.status().as_u16()) {
+                                        let ct = resp
+                                            .headers()
+                                            .get(CONTENT_TYPE)
+                                            .and_then(|v| v.to_str().ok())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        if let Ok(raw) = http_mcp::read_bounded_body(
+                                            resp,
+                                            http_mcp::MAX_HTTP_MCP_BYTES,
+                                        ) {
+                                            cache_tools_list_annotations(server, &ct, &raw);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ann) = lookup_cached_tool_annotation(server, tname) {
+                            if !mcp::tool_is_read_only(tname, ann.as_ref()) {
+                                return Err(format!(
+                                    "refused: write tool {tname:?} is not permitted without write grant"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tool_list_flag
     } else {
         serde_json::from_str::<Value>(body)
             .ok()
@@ -634,6 +1117,52 @@ pub fn ping(socket: &Path) -> Result<Value, String> {
     Ok(resp)
 }
 
+fn attach_role_auth(payload: &mut Value, role: &BrokerRole) {
+    if let Some(obj) = payload.as_object_mut() {
+        match role {
+            BrokerRole::ReadOnly => {}
+            BrokerRole::Agent => {
+                if let Some(tok) = read_broker_agent_token() {
+                    obj.insert("agent_token".to_string(), json!(tok));
+                }
+            }
+            BrokerRole::WriteGrant(tok) => {
+                if !tok.is_empty() {
+                    obj.insert("write_grant".to_string(), json!(tok));
+                }
+            }
+        }
+    }
+}
+
+pub fn stdio_mcp_request(
+    socket: &Path,
+    server: &str,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+    role: &BrokerRole,
+) -> Result<Value, String> {
+    let timeout_ms = timeout.as_millis().min(130_000) as u64;
+    let mut payload = json!({
+        "op": "stdio_mcp",
+        "server": server,
+        "method": method,
+        "params": params,
+        "timeout_ms": timeout_ms,
+    });
+    attach_role_auth(&mut payload, role);
+    let resp = send_request(socket, &payload, timeout)?;
+    if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(resp
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("credential broker request failed")
+            .to_string());
+    }
+    Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+}
+
 pub fn http_mcp_request(
     socket: &Path,
     server: &str,
@@ -656,21 +1185,7 @@ pub fn http_mcp_request(
         "body": body,
         "timeout_ms": timeout_ms,
     });
-    if let Some(obj) = payload.as_object_mut() {
-        match role {
-            BrokerRole::ReadOnly => {}
-            BrokerRole::Agent => {
-                if let Some(tok) = read_broker_agent_token() {
-                    obj.insert("agent_token".to_string(), json!(tok));
-                }
-            }
-            BrokerRole::WriteGrant(tok) => {
-                if !tok.is_empty() {
-                    obj.insert("write_grant".to_string(), json!(tok));
-                }
-            }
-        }
-    }
+    attach_role_auth(&mut payload, role);
     let resp = send_request(socket, &payload, timeout)?;
     if resp.get("ok").and_then(Value::as_bool) != Some(true) {
         return Err(resp
@@ -796,6 +1311,7 @@ fn serve_inner(socket: &Path) -> Result<(), String> {
             Err(_) => thread::sleep(Duration::from_millis(20)),
         }
     }
+    shutdown_stdio_pool();
     let _ = fs::remove_file(&tok_path);
     let _ = fs::remove_file(socket);
     Ok(())

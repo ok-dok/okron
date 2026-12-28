@@ -1,12 +1,12 @@
 # 安装与服务管理
 
-`v1.1.0-alpha`（自 `v1.0.0` 起），`okron` 为**零外部运行时依赖的 Rust 原生单二进制**——内置 ACP 运行时、MCP Hub（`stdio` + Streamable `http`）与 SQLite Webhook 队列，无需安装 Python、`pipx` 或 `mcp` SDK。
+`v1.1.0`（自 `v1.0.0` 起），`okron` 为**零外部运行时依赖的 Rust 原生单二进制**——内置 ACP 运行时、MCP Hub（`stdio` + Streamable `http`）与 SQLite Webhook 队列，无需安装 Python、`pipx` 或 `mcp` SDK。
 
 > 自 `v1.1.0-alpha` 起统一使用单一命名空间：`okron` 命令、`OKRON_*` 环境变量与 `~/.okron` 状态目录（不再回退 `OKCRON_*` / `OKDO_*`、`~/.okcron` / `~/.okdokit` 或创建 `okcron` 软链）。若仍使用更早的 `0.x` 目录，请一次性执行 `mv ~/.okcron ~/.okron` 迁移；若此前通过 `uv tool` 或 `pipx` 安装过旧版，先执行 `uv tool uninstall okron`（或 `pipx uninstall okron`）。
 
 ## 源码编译与全局安装（推荐）
 
-v1.1.0-alpha 支持 **macOS 与 Linux（systemd）**，需要 Rust 工具链（`rustc >= 1.88`；尚未支持 Windows）：
+v1.1.0 支持 **macOS 与 Linux（systemd）**，需要 Rust 工具链（`rustc >= 1.88`；尚未支持 Windows）：
 
 ```bash
 git clone https://github.com/ok-dok/okron.git

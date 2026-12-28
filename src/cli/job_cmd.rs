@@ -76,6 +76,8 @@ pub fn cmd_job(cmd: JobCommands) -> i32 {
             timeout,
             notify_cmd,
             allow_write,
+            mcp: mcp_servers,
+            require_mcp,
             max_retries,
             retry_backoff,
             retry_jitter,
@@ -143,6 +145,16 @@ pub fn cmd_job(cmd: JobCommands) -> i32 {
                 spec.insert("notify_command".to_string(), json!(nc));
             }
             spec.insert("allow_write".to_string(), json!(allow_write));
+            if let Some(vals) = mcp_servers {
+                if !vals.is_empty() {
+                    spec.insert("mcp".to_string(), json!(vals));
+                }
+            }
+            if let Some(vals) = require_mcp {
+                if !vals.is_empty() {
+                    spec.insert("require_mcp".to_string(), json!(vals));
+                }
+            }
             if let Some(n) = max_retries {
                 spec.insert("max_retries".to_string(), json!(n));
             }

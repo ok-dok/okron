@@ -126,5 +126,5 @@
 |---|---|---|---|
 | 1 | `fix-security-boundaries-and-data-loss` | 阶段 0 (`v1.0.2`) | ✅ 已完成：沙箱/ACP/MCP/OAuth/Broker 安全漏洞清零 + Webhook 丢数据/调度/时间戳/CLI/CI 修复 |
 | 2 | `slim-legacy-and-unify-runtime-primitives` | 阶段 1 (`v1.1.0-alpha`) | ✅ 已完成：落地 1B（移除 `webhook_files.rs` + `github-pr-files` 模板 + 统一重试）与 2B（单一 `OKRON_*` 命名空间 + 移除 v0 门控输入回退与导出残余 + Rust 实测 `docs/perf.md`）+ 四大原语去重收敛 |
-| 3 | `add-job-mcp-scope-and-stdio-broker` | 阶段 2 (`v1.1.0`) | 任务级 `--mcp`/`--require-mcp` 唤醒前预检 + Broker stdio MCP 角色感知闭环 + `call` 大输出支持 |
+| 3 | `add-job-mcp-scope-and-stdio-broker` | 阶段 2 (`v1.1.0`) | ✅ 已完成：任务级 `--mcp`/`--require-mcp` 唤醒前预检 + Broker `stdio_mcp` 角色感知闭环 + `call` UTF-8 字节上限与受控落盘 |
 | 4 | `harden-write-policy-and-slot-quarantine` | 阶段 3 (`v1.2.0`) | `strict_read_only` + `mcp_write_allow` 工具级写白名单 + 写审计 `fsync` fail-closed + 槽位残留隔离 |

@@ -479,6 +479,9 @@ pub fn spawn_interruptible(
     let run_id = vals.get("run_id").cloned().unwrap_or_default();
     cmd.env("OKRON_JOB", &job);
     cmd.env("OKRON_RUN_ID", &run_id);
+    if let Some(mcp_srvs) = vals.get("mcp_servers").filter(|s| !s.is_empty()) {
+        cmd.env("OKRON_MCP_SERVERS", mcp_srvs);
+    }
 
     let timeout = timeout_s
         .or_else(|| agent.get("timeout_s").and_then(Value::as_f64))

@@ -1400,7 +1400,11 @@ fn resolve_okron_exe() -> PathBuf {
     PathBuf::from("okron")
 }
 
-fn hub_servers(profile: Option<&str>) -> Vec<Value> {
+fn hub_servers(
+    profile: Option<&str>,
+    mcp_servers: Option<&[String]>,
+    require_mcp: Option<&[String]>,
+) -> Vec<Value> {
     let Some(prof) = profile.filter(|s| !s.is_empty()) else {
         return Vec::new();
     };
@@ -1409,12 +1413,46 @@ fn hub_servers(profile: Option<&str>) -> Vec<Value> {
         .unwrap_or_else(|_| core::home())
         .to_string_lossy()
         .to_string();
+    let mut args = vec![
+        "--home".to_string(),
+        home_dir,
+        "mcp".to_string(),
+        "serve".to_string(),
+        "--profile".to_string(),
+        prof.to_string(),
+    ];
+    if let Some(srvs) = mcp_servers.filter(|s| !s.is_empty()) {
+        args.push("--servers".to_string());
+        args.push(srvs.join(","));
+    }
+    if let Some(reqs) = require_mcp.filter(|s| !s.is_empty()) {
+        args.push("--require".to_string());
+        args.push(reqs.join(","));
+    }
     vec![json!({
         "name": "okron",
         "command": exe,
-        "args": ["--home", home_dir, "mcp", "serve", "--profile", prof],
+        "args": args,
         "env": [],
     })]
+}
+
+fn parse_csv_field(fields: &HashMap<String, String>, key: &str) -> Option<Vec<String>> {
+    let raw = fields.get(key)?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if list.is_empty() {
+        None
+    } else {
+        Some(list)
+    }
 }
 
 fn build_env_for(
@@ -1431,6 +1469,9 @@ fn build_env_for(
     let job = fields.get("job").cloned().unwrap_or_default();
     let run_id = fields.get("run_id").cloned().unwrap_or_default();
     env_map.insert("OKRON_JOB".to_string(), job);
+    if let Some(mcp_srvs) = fields.get("mcp_servers").filter(|s| !s.is_empty()) {
+        env_map.insert("OKRON_MCP_SERVERS".to_string(), mcp_srvs.clone());
+    }
     if resident {
         env_map.remove("OKRON_RUN_ID");
     } else {
@@ -1515,14 +1556,29 @@ impl AcpRunner {
         config: &Map<String, Value>,
         cwd: &str,
         env_map: &HashMap<String, String>,
+        mcp_servers: Option<&[String]>,
+        require_mcp: Option<&[String]>,
     ) -> Result<(String, String), AcpError> {
-        let servers = hub_servers(config.get("mcp_hub").and_then(Value::as_str));
+        let servers = hub_servers(
+            config.get("mcp_hub").and_then(Value::as_str),
+            mcp_servers,
+            require_mcp,
+        );
         let mcp_digest: Vec<Map<String, Value>> = if config
             .get("mcp_hub")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.is_empty())
         {
             crate::mcp::load_all(true)
+                .into_iter()
+                .filter(|spec| match mcp_servers.filter(|s| !s.is_empty()) {
+                    Some(allowed) => spec
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|n| allowed.iter().any(|a| a == n)),
+                    None => true,
+                })
+                .collect()
         } else {
             Vec::new()
         };
@@ -1683,8 +1739,16 @@ impl AcpRunner {
         let mut status = "error".to_string();
         let mut stderr = String::new();
 
+        let mcp_servers = parse_csv_field(&fields, "mcp_servers");
+        let require_mcp = parse_csv_field(&fields, "require_mcp");
         let outcome: Result<(), AcpError> = (|| {
-            let (sid, act) = self.connect(&config, &cwd, &env_map)?;
+            let (sid, act) = self.connect(
+                &config,
+                &cwd,
+                &env_map,
+                mcp_servers.as_deref(),
+                require_mcp.as_deref(),
+            )?;
             session_id = Some(sid.clone());
             action = Some(act);
             let prov = self.provider.as_ref().unwrap();

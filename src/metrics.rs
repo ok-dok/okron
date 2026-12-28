@@ -319,6 +319,18 @@ pub fn render_prometheus() -> String {
             "Failed broker HTTP MCP proxy requests.",
         ),
         (
+            "okron_broker_stdio_mcp_requests_total",
+            "Successful broker stdio MCP proxy requests.",
+        ),
+        (
+            "okron_broker_stdio_mcp_failures_total",
+            "Failed broker stdio MCP proxy requests.",
+        ),
+        (
+            "okron_mcp_required_unavailable_total",
+            "Alerts raised when a required MCP upstream was unavailable.",
+        ),
+        (
             "okron_mcp_sampling_requests_total",
             "Successful MCP sampling/createMessage local responses.",
         ),

@@ -46,6 +46,10 @@ pub struct JobDef {
     pub webhook_filter: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_rate_per_min: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_mcp: Option<Vec<String>>,
     #[serde(default)]
     pub created_at: f64,
     #[serde(default)]
@@ -303,6 +307,71 @@ pub fn effective_retry_params(job: &Map<String, Value>) -> (u32, f64, f64) {
     (max_retries, backoff_s, jitter_s)
 }
 
+fn normalize_mcp_list(val: Option<&Value>, field: &str) -> Result<Option<Vec<String>>, String> {
+    let Some(v) = val.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(arr) = v.as_array() else {
+        return Err(format!("{field} must be an array of server names"));
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(raw) = item.as_str() else {
+            return Err(format!("{field} must contain only strings"));
+        };
+        let name = raw.trim();
+        if name.is_empty() || !crate::mcp::name_re().is_match(name) || name.contains("__") {
+            return Err(format!("{field} contains invalid server name {raw:?}"));
+        }
+        if !out.iter().any(|existing: &String| existing == name) {
+            out.push(name.to_string());
+        }
+    }
+    if out.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(out))
+    }
+}
+
+fn extract_string_list(job: &Map<String, Value>, key: &str) -> Option<Vec<String>> {
+    let arr = job.get(key)?.as_array()?;
+    let out: Vec<String> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn mcp_scope_problem(job: &Map<String, Value>) -> Option<String> {
+    let mcp_list = match normalize_mcp_list(job.get("mcp"), "mcp") {
+        Ok(v) => v,
+        Err(e) => return Some(e),
+    };
+    let req_list = match normalize_mcp_list(job.get("require_mcp"), "require_mcp") {
+        Ok(v) => v,
+        Err(e) => return Some(e),
+    };
+    if let (Some(ref allowed), Some(ref reqs)) = (&mcp_list, &req_list) {
+        for r in reqs {
+            if !allowed.iter().any(|a| a == r) {
+                return Some(format!(
+                    "require_mcp server {r:?} must be included in mcp ({})",
+                    allowed.join(", ")
+                ));
+            }
+        }
+    }
+    None
+}
+
 pub fn definition_problem(job: &Map<String, Value>) -> Option<String> {
     if let Some(removed) = check_removed_webhook_file_fields(job) {
         return Some(removed);
@@ -421,6 +490,9 @@ pub fn definition_problem(job: &Map<String, Value>) -> Option<String> {
                 return Some(format!("{key} must be an integer between 0 and {max}"));
             }
         }
+    }
+    if let Some(problem) = mcp_scope_problem(job) {
+        return Some(problem);
     }
     None
 }
@@ -572,6 +644,28 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
     let retry_backoff_s = parse_retry("retry_backoff_s", "webhook_retry_backoff_s", 3600, 30)?;
     let retry_jitter_s = parse_retry("retry_jitter_s", "webhook_retry_jitter_s", 3600, 0)?;
 
+    let mcp_list = normalize_mcp_list(spec.get("mcp"), "mcp").map_err(|e| format!("okron: {e}"))?;
+    let require_mcp_list = normalize_mcp_list(spec.get("require_mcp"), "require_mcp")
+        .map_err(|e| format!("okron: {e}"))?;
+    if let (Some(ref allowed), Some(ref reqs)) = (&mcp_list, &require_mcp_list) {
+        for r in reqs {
+            if !allowed.iter().any(|a| a == r) {
+                return Err(format!(
+                    "okron: require_mcp server {r:?} must be included in mcp ({})",
+                    allowed.join(", ")
+                ));
+            }
+        }
+    }
+    for list in [&mcp_list, &require_mcp_list].into_iter().flatten() {
+        for sname in list {
+            let s = crate::mcp::load(sname)?;
+            if !s.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
+                return Err(format!("okron: MCP server {sname:?} is disabled"));
+            }
+        }
+    }
+
     let def = JobDef {
         name: name.to_string(),
         schedule,
@@ -625,6 +719,8 @@ pub fn validate(spec: &Map<String, Value>) -> Result<Map<String, Value>, String>
         } else {
             None
         },
+        mcp: mcp_list,
+        require_mcp: require_mcp_list,
         created_at: spec
             .get("created_at")
             .and_then(Value::as_f64)
@@ -1170,6 +1266,65 @@ fn run_job_with_mode(
         .unwrap_or("cli");
     record.insert("protocol".to_string(), json!(proto));
 
+    let mcp_servers = extract_string_list(&job, "mcp");
+    let require_mcp = extract_string_list(&job, "require_mcp");
+    if let Some(ref reqs) = require_mcp {
+        let preflight_profile = agent
+            .get("mcp_hub")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("gate");
+        let preflight = crate::hub::preflight_required_servers(reqs, preflight_profile);
+        record.insert("mcp_preflight".to_string(), preflight.clone());
+        if preflight.get("ok").and_then(Value::as_bool) != Some(true) {
+            let failed = preflight
+                .get("failed")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            let err_summary = failed
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|item| {
+                            format!(
+                                "{}: {}",
+                                item.get("server").and_then(Value::as_str).unwrap_or("?"),
+                                item.get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unavailable")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .unwrap_or_else(|| "required MCP upstream unavailable".to_string());
+            core::emit_alert(
+                "mcp_required_unavailable",
+                json!({
+                    "job": job_name,
+                    "run_id": run_id,
+                    "phase": "preflight",
+                    "failed": failed,
+                }),
+            );
+            record.insert("attempts".to_string(), json!(0));
+            record.insert("status".to_string(), json!("error"));
+            record.insert("exit".to_string(), json!(-1));
+            record.insert(
+                "ms".to_string(),
+                json!(started.elapsed().as_millis() as u64),
+            );
+            record.insert(
+                "stderr_tail".to_string(),
+                json!(core::truncate_head_chars(
+                    &format!("required MCP preflight failed: {err_summary}"),
+                    4000
+                )),
+            );
+            return Ok(finish_run(&mut job, record, &now, scheduled));
+        }
+    }
+
     let mut values = HashMap::new();
     values.insert("prompt".to_string(), prompt.clone());
     values.insert("job".to_string(), job_name.clone());
@@ -1178,6 +1333,12 @@ fn run_job_with_mode(
         "gate_context".to_string(),
         gate::format_context(verdict_opt.as_ref().and_then(|v| v.get("context"))),
     );
+    if let Some(ref srvs) = mcp_servers {
+        values.insert("mcp_servers".to_string(), srvs.join(","));
+    }
+    if let Some(ref reqs) = require_mcp {
+        values.insert("require_mcp".to_string(), reqs.join(","));
+    }
 
     let timeout_s = job
         .get("timeout_s")
@@ -1431,6 +1592,51 @@ pub fn prune_runs(
     prune_runs_with(keep, 0, job, dry_run)
 }
 
+fn prune_json_dir(
+    dir: &std::path::Path,
+    keep: usize,
+    cutoff: Option<std::time::SystemTime>,
+    dry_run: bool,
+) -> (usize, usize, u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (0, 0, 0);
+    };
+    let mut files: Vec<(PathBuf, std::time::SystemTime, u64)> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .map(|p| {
+            let meta = fs::metadata(&p).ok();
+            let mtime = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            let sz = meta.map(|m| m.len()).unwrap_or(0);
+            (p, mtime, sz)
+        })
+        .collect();
+    files.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let mut kept = 0usize;
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    for (idx, (path, mtime, sz)) in files.into_iter().enumerate() {
+        let too_old = cutoff.map(|limit| mtime < limit).unwrap_or(false);
+        if idx < keep && !too_old {
+            kept += 1;
+            continue;
+        }
+        freed += sz;
+        if !dry_run {
+            let _ = fs::remove_file(&path);
+        }
+        removed += 1;
+    }
+    if !dry_run {
+        let _ = fs::remove_dir(dir); // 仅空目录时成功
+    }
+    (kept, removed, freed)
+}
+
 pub fn prune_runs_with(
     keep: usize,
     max_age_days: u64,
@@ -1461,49 +1667,50 @@ pub fn prune_runs_with(
     };
 
     let mut removed = 0usize;
+    let mut artifacts_removed = 0usize;
     let mut kept = 0usize;
     let mut freed = 0u64;
 
     for root in roots {
-        let Ok(entries) = fs::read_dir(&root) else {
-            continue;
-        };
-        let mut files: Vec<(PathBuf, std::time::SystemTime, u64)> = entries
+        let art_dir = root.join("artifacts");
+        let (_, art_rem, art_freed) = prune_json_dir(&art_dir, keep, cutoff, dry_run);
+        artifacts_removed += art_rem;
+        freed += art_freed;
+
+        let (k, r, f) = prune_json_dir(&root, keep, cutoff, dry_run);
+        kept += k;
+        removed += r;
+        freed += f;
+    }
+
+    let state_art_base = core::home().join("state").join("call-artifacts");
+    let state_art_roots: Vec<PathBuf> = if let Some(j) = job {
+        vec![state_art_base.join(j)]
+    } else if let Ok(entries) = fs::read_dir(&state_art_base) {
+        let mut dirs: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
-            .map(|p| {
-                let meta = fs::metadata(&p).ok();
-                let mtime = meta
-                    .as_ref()
-                    .and_then(|m| m.modified().ok())
-                    .unwrap_or(std::time::UNIX_EPOCH);
-                let sz = meta.map(|m| m.len()).unwrap_or(0);
-                (p, mtime, sz)
-            })
+            .filter(|p| p.is_dir())
             .collect();
-        files.sort_by_key(|a| std::cmp::Reverse(a.1));
-        for (idx, (path, mtime, sz)) in files.into_iter().enumerate() {
-            let too_old = cutoff.map(|limit| mtime < limit).unwrap_or(false);
-            if idx < keep && !too_old {
-                kept += 1;
-                continue;
-            }
-            freed += sz;
-            if !dry_run {
-                let _ = fs::remove_file(&path);
-            }
-            removed += 1;
-        }
-        if !dry_run {
-            let _ = fs::remove_dir(&root); // 仅空目录时成功
-        }
+        dirs.sort();
+        dirs
+    } else {
+        Vec::new()
+    };
+    for art_dir in state_art_roots {
+        let (_, art_rem, art_freed) = prune_json_dir(&art_dir, keep, cutoff, dry_run);
+        artifacts_removed += art_rem;
+        freed += art_freed;
+    }
+    if !dry_run {
+        let _ = fs::remove_dir(&state_art_base);
     }
 
     Ok(json!({
         "job": job.unwrap_or("*"),
         "kept": kept,
         "removed": removed,
+        "artifacts_removed": artifacts_removed,
         "bytes": freed,
         "max_age_days": max_age_days,
         "dry_run": dry_run,

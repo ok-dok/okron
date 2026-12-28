@@ -23,7 +23,7 @@ cron + Agent 的常见形态是"到点就起一整轮会话"：system prompt、�
 
 ## 状态
 
-- **架构**：Rust 单二进制（`v1.1.0-alpha`，零 Python / Node 运行时依赖，内置 MCP Hub、ACP JSON-RPC 运行时与 SQLite Webhook 队列）。
+- **架构**：Rust 单二进制（`v1.1.0`，零 Python / Node 运行时依赖，内置 MCP Hub、ACP JSON-RPC 运行时与 SQLite Webhook 队列）。
 - **平台**：当前正式支持 **macOS 与 Linux（systemd）**；Windows 不在 v1.0 支持范围，后续版本另行评估。
 - **规格与验证**：规格见 `openspec/specs/`（`openspec validate --all --strict`）；自动化测试见 `tests/*.rs`（`cargo test`，含本机真实 OpenCode ACP 与 Hermes ACP 端到端验收）。
 - **开源仓库**：GitHub `https://github.com/ok-dok/okron`（Apache-2.0）；安全边界与漏洞报告见 [SECURITY.md](SECURITY.md)，Provider 兼容矩阵见 [docs/providers.md](docs/providers.md)，v1.0.1 发布说明见 [docs/release-v1.0.1.md](docs/release-v1.0.1.md)，v1.0.0 发布说明见 [docs/release-v1.0.0.md](docs/release-v1.0.0.md)。
@@ -87,9 +87,11 @@ okron doctor --probe                                 # 额外探测每个 MCP �
 okron audit export --since 24h --kind alert          # 导出过滤后的审计日志（JSON Lines，含轮转文件）
 okron audit export --code circuit_open --limit 50 --pretty
 okron audit summary --since 24h                      # 聚合审计日志（kind/告警码/门控/任务/调用/Hub 动作）
-okron broker serve                                   # 启动本地凭据 Broker（HTTP MCP 凭据/OAuth 注入）
-okron config set broker_socket ~/.okron/run/broker.sock  # 让 Hub 经 Broker 转发 HTTP MCP 请求
+okron broker serve                                   # 启动本地凭据 Broker（HTTP 与 stdio MCP 凭据/OAuth 注入）
+okron config set broker_socket ~/.okron/run/broker.sock  # 让 Hub/call 经 Broker 转发 HTTP 与 stdio MCP 请求
 okron broker status                                  # 探测 Broker 是否可达及版本
+okron job add triage --schedule '*/15 * * * *' --gate inbox --agent coder --mcp core,docs --require-mcp core --prompt '处理新工单'
+okron call big search --max-output 8192 --output /tmp/out.json  # 严格按 UTF-8 字节限制 stdout，完整 JSON 0600 落盘
 okron config set gate_sandbox auto                   # 可选：为门控启用 sandbox-exec(macOS)/bwrap(Linux) 沙箱
 okron config set hook_sandbox auto                   # 可选：为 alert/notify/sampling 钩子启用沙箱
 okron sandbox status                                 # 查看 gate_sandbox / hook_sandbox 配置与后端可用性
