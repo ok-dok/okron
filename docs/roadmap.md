@@ -1,133 +1,130 @@
-# Okron 演进路线图（v1.1 – v1.3）
+# Okron 全量审计盘点与演进路线图（v1.0.2 – v1.2）
 
-本文档沉淀 `okron` 在完成 Rust 单二进制重写（`v1.0.0`）及 P0–P2 安全与运维加固（`v1.0.1+`：HTTP 凭据 Broker、门控与钩子沙箱、HTTP MCP Sampling、OAuth 自动发现、IANA 时区调度、多源 Webhook 限流与文件过滤）之后的下一阶段演进规划，重点吸收同系项目 **`okdo`（5 项能力门面与上下文治理经验）** 与 **`okom`（3 项可信边界、故障隔离与原生协议经验）** 的硬核设计。
-
----
-
-## 一、演进总原则（架构护栏）
-
-1. **交接为主、桥接为辅**：`okron` 坚决不内置大模型推理循环或业务知识/记忆主权，始终专注**「确定性前置零 Token 门控 + 多宿主触发交接 + 薄而可审计的工具与凭据治理层」**。
-2. **单二进制零外部运行时依赖**：所有新能力继续收敛在单一 Rust 原生可执行文件中，不引入 Python / Node 运行时依赖。
-3. **默认向后兼容、按需渐进开启**：存量 `~/.okron` 状态文件、`agent` / `gate` MCP profile、CLI 参数与退出码保持 100% 兼容；更严格的隔离或紧凑门面通过新 profile 或显式配置项启用。
-4. **OpenSpec + 端到端实机验证驱动**：每项迭代均遵循「OpenSpec 提案与严格校验 → 实现 → 单元/集成与真实 Provider 端到端测试 → 代码 Review → 文档与归档」闭环。
+本文档基于对 `okron` 全部 22 个 Rust 源码模块（约 1.77 万行）、9 份 OpenSpec 主规格、CI 流水线与文档的逐行审计，并结合对同系项目 `okdo` / `okom` 借鉴项的奥卡姆剃刀裁剪评估，确立**「先止血修复 → 再减法瘦身 → 后精准增强」**的整体演进路线。
 
 ---
 
-## 二、跨项目借鉴来源对照表
+## 一、架构护栏与已拍板取舍决策
 
-| 编号 | 能力主题 | 借鉴来源 | 解决 `okron` 当前的核心痛点 | 规划阶段 |
-|---|---|---|---|---|
-| R1 | **必需 vs 可选 MCP 上游分级与优雅降级（`required`）** | `okom` | 关键 MCP 失联时 Agent 仍被唤醒空烧 Token；非关键增强工具离线时缺少脱敏降级引导 | `v1.1` |
-| R2 | **紧凑发现/调用门面（`--profile compact` / `gate-compact`）** | `okdo` | 多 MCP 上游挂载后全量工具 schema 挤占宿主上下文，弱模型工具选择准确率下降 | `v1.1` |
-| R3 | **大结果落盘与摘要投影（Artifact Spillover & Digest）** | `okdo` | `okron call` 超 8192 字符时直接截断丢弃尾部数据，既可能丢失关键字段又缺乏原文留存 | `v1.1` |
-| R4 | **MCP 健康账本、TTL 缓存与 `[stale]` 状态标记** | `okdo` | `doctor --probe` 仅为瞬时探测，Hub 与 `metrics` 缺少持久化的上游健康度与过期退避视图 | `v1.1` |
-| R5 | **全传输凭据 Broker（扩展托管 stdio MCP + 跨 UID 模式）** | `okdo` | 当前 Broker 仅覆盖 HTTP MCP；开启 `gate_sandbox` 后沙箱内无法通过 `okron call` 调带凭据的 stdio MCP | `v1.2` |
-| R6 | **`cleanup_unconfirmed` 与 `audit_unavailable` 故障隔离态** | `okom` | 子进程树回收未确认时若继续复用槽位存在残留隐患；高敏写操作需保证“审计先落盘再放行” | `v1.2` |
-| R7 | **严格写工具判定与带外一次性审批令牌（`okron approve`）** | `okdo` | 未标注 `readOnlyHint` 的未知工具可能漏判；高风险写操作缺少绑定参数哈希的人工单次放行机制 | `v1.2` |
-| R8 | **`codex app-server` 原生协议适配与动态工具治理** | `okom` | `codex` 预设目前仅走 `codex exec` CLI，不支持会话复用、Webhook `replace` 取消与细粒度权限拦截 | `v1.3` |
+### 1.1 核心护栏
+1. **交接为主、桥接为辅**：`okron` 坚决不内置大模型推理循环、业务记忆或复杂平台业务客户端，专注**「确定性前置零 Token 门控 + 多宿主触发交接 + 薄而可审计的工具与凭据治理层」**。
+2. **单二进制零外部运行时依赖**：保持纯 Rust 单可执行文件交付。
+3. **单一命名空间（决策 2B）**：彻底清理历史改名包袱，全局唯一保留 `OKRON_*` 环境变量、`~/.okron` 状态目录与 `okron` 命令入口。
 
----
+### 1.2 已确认的架构减法与不采纳清单
 
-## 三、分阶段演进路线
-
-### 阶段一（`v1.1`）：MCP 上下文经济性与依赖韧性分级
-
-目标：在不改变安全心智的前提下，直接降低多工具场景下的 Token 开销与上游故障时的无效唤醒成本。
-
-#### 1.1 必需 / 可选 MCP 上游分级与优雅降级（源自 `okom`）
-- **配置与 CLI**：
-  - `okron mcp add <name> ... [--required]`（默认 `required: false`，保持现有容错启动兼容）；
-  - `okron job add <name> ... [--require-mcp <server>...]` 支持按任务声明强依赖的 MCP 上游。
-- **运行期语义**：
-  - **唤醒前准入拦截（`required=true`）**：在 `tick`、`job run` 或 `webhook` 准备唤醒 Agent 前（以及 Hub 初始化必需上游时），若声明为必需的 MCP 上游连接失败、凭据缺失或处于隔离态，**直接 fail-closed 阻断本次唤醒**，记录 `mcp_required_unavailable` 告警与任务失败状态，避免拉起大模型空耗一轮冷启动 Token。
-  - **可选工具优雅降级（`required=false`）**：可选增强型上游离线或超时时，不阻断主流程；当 Agent 调用该上游工具时，Hub 返回脱敏的非致命降级引导（告知该可选工具暂时不可用，请基于其余可用工具或已有上下文继续处理，绝不泄露本机命令、内部 URL 或凭据错误原文）。
-- **涉及模块**：`src/mcp.rs`、`src/jobs.rs`、`src/hub.rs`、`src/cli.rs`。
-
-#### 1.2 紧凑发现 / 调用门面 Profile（源自 `okdo`）
-- **CLI 与挂载**：`okron mcp serve --profile compact`（读写全量）与 `--profile gate-compact`（严格只读），同时允许 `okron agent add --mcp-hub compact|gate-compact`。
-- **两级披露协议**：
-  - `tools/list` 仅暴露两个低开销元工具：
-    1. `okron__search`：按关键字 / 上游名检索可用工具，返回精简工具名、一句话描述与只读标记，并支持 `detail=true`（或 `inspect`）按需拉取单个工具的完整 `inputSchema`；
-    2. `okron__call`：传入 `tool: "<server>__<tool>"` 与 `arguments` 路由至对应上游执行（在 `gate-compact` 下复用严格只读拦截）。
-  - 原有 `agent` 与 `gate` profile 原样保留，供工具数量少或 prompt cache 命中率高的长会话继续使用原生直出 schema。
-- **涉及模块**：`src/hub.rs`、`src/acp.rs`、`src/agents.rs`、`src/cli.rs`。
-
-#### 1.3 大结果落盘与摘要投影（源自 `okdo`）
-- **行为升级**：
-  - 当 `okron call`（以及可选开启落盘的 Hub `okron__call`）返回结果超过 `OKRON_CALL_MAX_OUTPUT`（默认 8192 字符）时，不再简单丢弃尾部内容，而是将完整原始 JSON 原子写入 `$OKRON_HOME/state/artifacts/<ts>-<short_sha256>.json`（权限 `0600`）。
-  - 标准输出返回紧凑摘要信封：包含 `truncated: true`、`artifact_path`、`artifact_bytes`、`artifact_sha256` 以及头部预览片段；门控脚本或受控进程可按需流式/分段读取落盘文件。
-- **生命周期清理**：`runs prune`、自动留存清理与 `doctor` 同步纳管 `state/artifacts/`（按保留条数与 `runs_max_age_days` 回收过期产物）。
-- **涉及模块**：`src/call.rs`、`src/hub.rs`、`src/jobs.rs`、`src/cli.rs`。
-
-#### 1.4 MCP 健康账本与 TTL / `[stale]` 状态（源自 `okdo`）
-- **状态账本**：Hub 连接/重连与 `okron doctor --probe` 将每个上游的健康快照（`status: healthy|degraded|unreachable`、`checked_at`、`ttl_s`、`latency_ms`、`tool_count`、脱敏 `last_error_code`）更新至 `$OKRON_HOME/state/mcp-health.json`（`0600`）。
-- **观测与退避**：
-  - `okron mcp list` 与 `okron doctor` 直接展示各上游新鲜度（超过 TTL 标注 `[stale]`）；
-  - `okron metrics` 导出每个上游的健康 gauge 与最近探测耗时；
-  - `compact` 门面的 `okron__search` 对处于瞬时退避期的可选上游标注 `[stale/offline]`，引导模型避开故障工具。
-- **涉及模块**：`src/mcp.rs`、`src/hub.rs`、`src/metrics.rs`、`src/cli.rs`。
+| 决策项 | 结论 | 取舍依据 |
+|---|---|---|
+| **Webhook 平台查文件客户端 (`webhook_files.rs`)** | **彻底移除（1B）** | 在 `v1.1` 移除 `src/webhook_files.rs` 及 `--webhook-fetch-files` / `--webhook-api-token-env` / `--webhook-api-base`，改由 `okron gate init github-pr-files` 门控模板读取 `OKRON_EVENT_FILE` 实现；让 HTTP 入口回归纯粹验签与入队，消除同步翻页阻塞 HTTP 线程池与 URL 路径穿越风险，并归并 Webhook 双层重试参数。 |
+| **三代历史兼容别名与 v0 门控遗产** | **彻底清理（2B）** | 移除 `OKCRON_*` / `OKDO_*` 环境变量读写与子进程 3 倍注入、移除 `~/.okcron` / `~/.okdokit` 目录回退、移除 `scripts/install.sh` 的 `okcron` 软链；清理 `gate.rs` 中违背 `gate-protocol` 规格的 v0 隐式规则（空输出/`exit 10` 当 `skip`、`wakeAgent` 旧格式）及 `mcp export` / `{{mcp_config}}` 残余。 |
+| **紧凑元工具门面 (`--profile compact`: `search`+`call`)** | **不采纳** | OpenCode ACP（Code Mode JS Proxy）、Hermes ACP（`tool_search`/`tool_call`）、Claude Code 均已原生实现工具延迟披露；再包一层会导致双重套娃发现、推理轮次翻倍。改用**任务级 `--mcp` 按需挂载**从源头消除 schema 膨胀。 |
+| **带外交互审批流 (`okron approve`)** | **不采纳** | 与 `okron` 无人值守批处理、`tick` 跑完即退无常驻进程的设计根基冲突；改用**严格只读判定 + 工具级写白名单**在事前做确定性边界控制。 |
+| **独立 `state/mcp-health.json` + TTL 状态机** | **不采纳** | 避免短生命周期进程频繁争抢健康状态文件锁及陈旧状态误导；直接复用现有 `audit summary` / `metrics` 按 `server` 聚合失败计数。 |
+| **`codex app-server` 实验私有协议适配** | **搁置** | 依赖 `experimentalApi: true` 且协议维护成本高；`okron` 已有标准 ACP（OpenCode / Hermes）承载常驻 `replace`，待 Codex 官方稳定支持标准 ACP 后再零包袱接入。 |
 
 ---
 
-### 阶段二（`v1.2`）：强安全边界、故障隔离态与写操作受控审批
+## 二、现存问题全量盘点清单（审计基线：`ba2cb5b`）
 
-目标：把“同 UID 策略边界”推进到可支撑半可信门控脚本、多类型 MCP 凭据全外置与关键写操作防混淆代理的企业级边界。
+### 2.1 安全漏洞与边界绕过（P0 必达）
+1. **系统沙箱（`gate_sandbox` / `hook_sandbox`）跨平台逃逸与越权（`src/sandbox.rs`、`src/core.rs`）**
+   - **可写 `state/` 软链劫持主进程**：沙箱可写挂载整个 `$OKRON_HOME/state`，而主进程读写/删除 `state/defects/<kind>/<name>.json`、`state/writes/` 未加 `O_NOFOLLOW`；门控将 `state/defects/job` 软链至 `$OKRON_HOME/jobs` 或 `secrets` 即可借下次 `tick` 删改真实配置。
+   - **macOS 二跳软链提权与无限制 `mach-lookup`**：Seatbelt 允许替换 `locks` / `log.jsonl` 为软链，下一轮 `canonical_ish` 会将软链目标写进 SBPL `(allow file-write*)`；全局 `(allow mach-lookup)` 允许借 `launchd` 派生无沙箱进程；相对路径或含 `~` 的 `OKRON_HOME` 会导致 SBPL 编译失败。
+   - **Linux `bwrap` 缺少命名空间隔离与轮转绑定**：挂载 `--proc /proc` 未加 `--unshare-pid`、`--unshare-ipc`、`--new-session`（沙箱进程可 `kill` 宿主 `broker`/`webhook`）；未挂载 `log.jsonl.1..3` 导致沙箱内 `okron call` 触发日志轮转失败。
+   - **`/tmp` / `$TMPDIR` 下 `$OKRON_HOME` 沙箱完全失效**：放行临时目录写入后未对 `$OKRON_HOME` 重新收紧只读，可改写 `config.json` 或在 macOS 下 `rename` 移走 `secrets/`。
+   - **`run/` 与 `locks/` 目录级可写及默认权限过宽**：沙箱内可 `unlink` 并抢绑 `run/broker.sock` 或软链锁死 `locks/*.lock`；`ensure_dirs()`（`0755`）与 `touch_log()`（`0644`）未强制 `0700` / `0600`。
+2. **沙箱门控对 MCP 写保护的双重绕过（`src/broker.rs`、`src/call.rs`）**
+   - `broker.rs` 在原始 HTTP POST 层盲转并注入凭据，不校验 MCP 方法、只读策略与 `enabled` 状态，沙箱内直连 `run/broker.sock` 可执行任意写工具；且客户端 `send_request` 未校验服务端 `peer_uid`。
+   - `call.rs::task_grant()` 仅读自身 `OKRON_JOB` 环境变量，门控通过 `env -u OKRON_JOB okron call ... --allow-write` 即可绕过任务级 `allow_write=false`。
+3. **ACP 权限策略绕过与常驻会话提权（`src/permissions.rs`、`src/acp.rs`）**
+   - `command:<glob>` 使用纯 `fnmatchcase` 匹配整串，`--allow-command 'git *'` 会自动放行 `git status && <任意命令>`、`;`、`|`、`$(...)` 及多行命令；
+   - Provider 省略 `kind` 时，`read:title` 仅看 `title` 首词读动词，忽略 `toolCall.name` 与 `rawInput`（如 `name="bash", title="View status"` 在 `read` 策略下被误批）；
+   - `rawInput` 为 `{"code": "..."}` 等未知键名时回退拿 `title` 匹配 `command:`；`{"command":"git","args":[...]}` 漏拼 `args`；
+   - `choose_allow_option` 在无 `allow_once` 时会选中 `allow_always`，导致常驻会话后续操作永久免审。
+4. **MCP 只读启发式（`tool_is_read_only`）系统性漏判（`src/mcp.rs`、`src/hub.rs`）**
+   - 先 `to_lowercase()` 再按非字母数字切词，导致所有未标 `readOnlyHint` 的 `camelCase` 写工具（`createIssue`、`deleteRepository`、`executeSql`）均不切词、100% 误判为只读；
+   - 原始工具名含 `__`（如 `delete__record`）被误剥前缀；名词前缀写工具（`issue_close`、`pr_merge`）与未知动词默认返回 `true`；`readOnlyHint: true` 优先于 `destructiveHint: true`；Hub 重连重试时漏检 `cat.blocked`；`resources/read` 未知 URI 顺序广播给所有上游存在跨源 URI 泄露风险。
+5. **OAuth 自动发现 SSRF、明文降级与凭据外泄（`src/oauth.rs`）**
+   - `WWW-Authenticate: resource_metadata` 及发现的 `authorization_servers` / `token_endpoint` 未强制 `https://`（非本机回环时）、未校验 RFC 9728/8414 `resource`/`issuer` 一致性；`bearer_token()` 刷新时不读已缓存的 `token_url`，过期重跑发现会将 `client_secret` / `refresh_token` 发送至未授信端点；`open_browser` 未限制 `http(s)://` scheme。
 
-#### 2.1 全传输凭据 Broker（扩展覆盖 stdio MCP + 跨 UID 部署）（源自 `okdo`）
-- **stdio MCP 纳入 Broker**：
-  - 扩展 `okron broker serve` 协议，除 `http_mcp` 外新增 `stdio_mcp`（支持 `list_tools` / `call_tool` / `resources` / `prompts` 请求转发）；
-  - 由 Broker 在沙箱外统一读取 `secrets/<server>.json`、注入环境变量并托管/回收 stdio MCP 子进程；
-  - 开启 `broker_socket` + `gate_sandbox=auto` 时，沙箱内的门控脚本执行 `okron call <stdio-server> <tool>` 自动经 `broker.sock` 完成调用，彻底打通**“门控禁读 `secrets/` 但仍能受控调用全部 stdio/HTTP MCP”**的闭环。
-- **跨 UID 强隔离部署支持**：
-  - 支持在 Broker 配置中声明允许连接的客户端 UID 白名单（如 `broker_allowed_uids`）与受控 socket 目录权限指南，使管理员可将 `okron broker serve` 与 `secrets/` 运行在独立系统账号或独立容器中，与运行门控/Agent 的账号彻底物理隔离。
-- **涉及模块**：`src/broker.rs`、`src/hub.rs`、`src/call.rs`、`src/sandbox.rs`、`SECURITY.md`。
-
-#### 2.2 `cleanup_unconfirmed` 与 `audit_unavailable` 故障隔离态（源自 `okom`）
-- **进程清理确认与 `quarantined` 隔离态**：
-  - 在 ACP 运行时（`acp.rs`）、stdio MCP 管理（`hub.rs` / `broker.rs`）及门控执行（`gate.rs`）回收子进程组（`SIGTERM` → `SIGKILL`）后，显式核验进程组存活状态（`killpg(pgid, 0)` == `ESRCH`）与管道关闭情况；
-  - 若出现无法确认回收的僵尸/脱离进程（`cleanup_unconfirmed`），将该常驻会话槽位（如 `webhook serve` 中对应任务的 `AcpRunner`）或 Broker 上游槽位标记为 **`quarantined`（隔离态）**，写入高优告警 `process_cleanup_unconfirmed` 与 `okron_quarantined_slots` 指标，**严禁在未确认清理的现场上继续复用会话或静默重放任务**，直至复检确认进程消亡或管理员显式恢复。
-- **审计优先放行（Audit-First Fail-Closed）**：
-  - 新增 `strict_audit=true|false`（写操作默认可开启严格模式）：对所有写类调用（`okron call --allow-write`、Hub 写工具转发、审批令牌消费），必须在审计记录成功写入并 `fsync` 确认后才执行/向客户端返回结果；
-  - 若审计日志不可写或磁盘满（`audit_unavailable`），立即进入写操作熔断拒绝态，绝不发生“执行了外部写操作却无迹可查”的静默漏记。
-- **涉及模块**：`src/acp.rs`、`src/core.rs`、`src/webhook.rs`、`src/hub.rs`、`src/broker.rs`、`src/call.rs`、`src/metrics.rs`。
-
-#### 2.3 严格写工具判定与带外一次性审批令牌（源自 `okdo`）
-- **严格只读判定模式与显式写白名单**：
-  - 新增 MCP 级/全局策略 `strict_read_only`：启用后不再把“缺少 `readOnlyHint` 且名字不像写动词”的未知工具默认当只读，凡未显式声明 `annotations.readOnlyHint == true` 或带有 `destructiveHint == true` 的工具一律归入写类；
-  - 支持任务级与 Agent 级 `mcp_write_allow`（如 `github__create_issue`、`linear__update_*`），把“整库 `--allow-write`”收窄到具体工具白名单。
-- **带外一次性审批（Out-of-Band Single-Use Approval）**：
-  - 对标记为需审批的高危写工具，首次触发时不直接执行，而是在 `$OKRON_HOME/state/approvals/` 生成 `0600` 待审批单（绑定 `job`、`server`、`tool`、`canonical_args_sha256` 与 `expires_at`），通过 `alert_command` 发出待审批通知并返回 `approval_required`；
-  - 管理员核对摘要后通过 `okron approve <id>`（或签发单次令牌）批准，令牌仅限同任务、同工具、同参数摘要单次原子消费，过期或篡改参数即拒绝。
-- **涉及模块**：`src/mcp.rs`、`src/call.rs`、`src/hub.rs`、`src/jobs.rs`、`src/cli.rs`。
-
----
-
-### 阶段三（`v1.3`）：一等 Provider 协议纵深扩展
-
-目标：将 `okom` 已验证的原生协议适配能力引入 `okron`，消除 CLI 模式在会话取消、热复用与工具治理上的短板。
-
-#### 3.1 `codex app-server` 原生协议适配与预设 `codex-app`（源自 `okom`）
-- **背景**：当前 `codex` 预设基于 `codex exec "{{prompt}}"` 一次性子进程，无法用于 Webhook `after_agent=replace` 运行中取消替换，也无法在会话层统一拦截权限请求或按需注入动态工具。
-- **设计要点**：
-  - 新增 `protocol = "codex-app"`（及内置预设 `codex-app` → `codex app-server`）：复用 `okron` 行分隔 JSON-RPC 传输与进程组管理，实现 `initialize` → `thread/start` → `turn/start` → `turn/interrupt` 状态机及兼容性指纹校验；
-  - **权限与工具桥接**：将未授权的原生宿主权限请求统一按 `permission_policy` / `permission_allow` 审批或拒绝；当配置 `--mcp-hub gate|agent|compact` 时，既支持标准 MCP 注入，也支持映射为 `codex app-server` 动态工具（`item/tool/call`）直连 `okron` Hub / Broker；
-  - **常驻复用与替换取消**：接入 `webhook serve` 常驻运行器，支持同线程多轮复用与新事件到达时的 `turn/interrupt` 优雅取消（`status=replaced`）；
-  - **实机验证**：在 `tests/real_cli_providers.rs` / `tests/real_acp_providers.rs` 中基于本地 mock Responses 服务完成本机 Codex CLI `app-server` 全链路端到端验收。
-- **附加生态补齐**：
-  - 待测试环境安装 `qodercli` 后补齐 `qoder-acp` 实机端到端验收；补齐 `hermes` CLI 预设的本地 mock 实机回归。
-- **涉及模块**：`src/agents.rs`、`src/acp.rs`（或独立 `src/codex_app.rs`）、`src/permissions.rs`、`src/webhook.rs`、`docs/providers.md`。
+### 2.2 代码逻辑缺陷、丢数据、死锁与资源泄漏（P0 / P1）
+1. **Webhook 队列 3 处静默丢数据与告警缺失（`src/webhook.rs`、`src/webhook_queue.rs`）**
+   - **正常重启丢失在途事件**：`SIGTERM` / `service restart` 打断在途 ACP 轮次返回 `interrupted`，误走 `queue.finish()` 清空 `payload = NULL`，同时 `webhook_dedupe` 拦截上游重投（`200 duplicate`）且 `webhook retry` 仅支持 `dead`，在途事件永久丢失；
+   - **死信被裁剪误删**：自动裁剪与 `webhook prune` 按 `status NOT IN ('queued', 'running')` 删除，把未重放的 `dead` 死信一并删掉；任务定义瞬时损坏时也会把队列事件置 `invalid` 并抹空 `payload`；
+   - **告警/重试/替换缺陷**：真实失败分支漏调 `emit_alert("webhook_failed")`（`okron_webhook_failures_total` 恒为 `0`）；积压超单批上限时 `latest_pending == watermark` 导致 `replace` 失效；CLI 任务无意义创建并淘汰常驻 `AcpRunner`；停机不打断 CLI 任务最长卡 30 分钟；SQLite 未开 WAL（空闲每秒开关连接 25 次）；HTTP 请求头上限 64 偏小且未剥离 URL query string。
+2. **子进程组泄漏与管道同步写死锁（`src/hub.rs`、`src/acp.rs`、`src/core.rs`、`src/jobs.rs`、`src/gate.rs`）**
+   - `StdioMcpClient::shutdown` 仅在 `try_wait() == Ok(None)` 时 `killpg`，外层包装进程先退出时 100% 泄漏孙进程；`mcp serve` 遇 `SIGTERM` 或提前 EOF 时泄漏后台初始化线程创建的全部子进程；
+   - `acp.rs`、`hub.rs`、`core::run_hook_command`、`jobs::notify` 均存在超时循环外同步阻塞写 `stdin`（子进程卡死写满管道即永久死锁，击穿超时），且钩子未建独立进程组、`gate.rs`/`agents.rs` 超时后无条件 `join` 继承了管道的逃逸孙进程。
+3. **无界读内存（OOM）与 HTTP MCP 会话断链（`src/hub.rs`、`src/broker.rs`、`src/acp.rs`、`src/agents.rs`）**
+   - HTTP/SSE 响应、ACP 单轮累计分块、CLI/Gate 子进程输出均无总字节上限；`sampling/createMessage` 无并发/次数上限与递归保护；`broker.rs` 存在单字节慢速连接占满 32 槽位及 panic 永久漏槽问题；
+   - 直连 HTTP MCP 缺少 `401` OAuth 动态刷新与 `404` `Mcp-Session-Id` 会话重建，不支持多行 `data:` SSE 帧，退出未发 `HTTP DELETE`，且默认跟随 HTTP 重定向、报错原样回显含 query 密钥的 URL。
+4. **调度精度、锁竞争、ACP 指纹与可观测性缺陷**
+   - `core::is_locked` 用排他 `LOCK_EX` 探测导致与并发 `tick` 撞车漏跑；`file_lock` 无 `O_NOFOLLOW` 且打开失败静默无锁；
+   - `every 1m` 精确浮点秒差判定在定时器微抖动下漏跑率 ~50%；macOS `launchd` 用 `StartInterval=60` 未对齐整分 `StartCalendarInterval`；`jobs/` 文件名与 `"name"` 不一致时无限重跑；手工 `job run` 覆盖 `last_slot`，`--force` 污染门控跳过计数；断路器恢复撞上 `source="budget"` 时漏清 `consecutive_errors`；内置门控模板在 `okron check` 干跑时写盘吃掉变更；
+   - `acp.rs` 先展开 `{{run_id}}` / `{{gate_context}}` 再算 `fingerprint` 导致占位符常驻会话每次重启，而 `mcp/*.json` 变更却不更新指纹；`replace` 后同 `sessionId` 迟到分块跨轮串流；
+   - `oauth.rs` macOS PKCE 回调继承 `O_NONBLOCK` 导致 `WouldBlock` 假失败；`service.rs` 未转义 `systemd` 特殊字符、macOS `start` 覆盖自定义端口、`disable` 重启复燃、删任务后 `--target auto` 漏管残留 webhook 服务；
+   - `metrics.rs` 单次抓取重复全量读盘解析日志 15 遍、轮转后 counter 倒退、对 SQLite 执行两次读写迁移、把 `state/*.json` 杂项文件全当成门控指标；`core::iso()` 输出 `+0800` 被自己的 `--since` / `tick --now` 拒绝；短命令退出时 `flush_alert_hooks` 超时静默丢告警。
+5. **CLI / 文档 / CI 偏差**
+   - `README.md` 与 `okron job -h` 的 `--filter-action opened,synchronize` 因缺 `value_delimiter = ','` 导致 100% 事件被静默过滤；`okron agent -h` 的 `--permission-policy read --allow-command ...` 复制即报错；`write` 策略说明隐瞒了 `execute` 权限；
+   - `okron metrics` 与 Webhook `/metrics` 指标名不一致（`running` vs `up`）；`sandbox status` 在 `hook_sandbox` 非法时仍退出 `0`；`hub.rs` 告警未走 `emit_alert`；`release.yml` 发版未跑测试，CI 均未跑 `openspec validate --all --strict`；`docs/perf.md` 仍为旧 Python 数据。
 
 ---
 
-## 四、OpenSpec 变更拆解建议
+## 三、四阶段统一演进路线
 
-后续进入开发时，建议按以下独立 OpenSpec change 依次推进，保持每次变更粒度清晰、易于 Review 与回滚：
+### 阶段 0（`v1.0.2`）：安全止血与丢数据 / 死锁修复（最高优）
 
-| 顺序 | 建议 OpenSpec Change ID | 对应路线项 | 影响的 OpenSpec Specs |
+- **沙箱与权限边界加固**：
+  - 将门控自用目录拆分为独立的 `$OKRON_HOME/gate-state/`，沙箱内严禁写引擎内部 `state/`、`locks/`、`run/` 目录（仅按需单文件只读/套接字挂载 `run/broker.sock`）；全链路内部状态/日志读写加 `O_NOFOLLOW`，目录统一 `0700`、敏感与日志文件统一 `0600`；
+  - 修复 `/tmp` / `$TMPDIR` 下 `$OKRON_HOME` 只读保护、拒绝软链组件、收敛 macOS `mach-lookup` 服务白名单、为 Linux `bwrap` 补齐 `--unshare-pid --unshare-ipc --new-session` 及轮转日志兼容；
+  - 修复 ACP `command:<glob>`（拦截未引号包裹的 `;`、`&`、`|`、`` ` ``、`$`、换行与重定向，禁止未知 `rawInput` 回退匹配 `title`，拼接 `command`+`args`，非 `bypass` 禁用 `allow_always`，收紧无 `kind` 时的 `read:title`）；
+  - 修复 `mcp::tool_is_read_only`（先做 `camelCase` 边界切词、不在原始工具名上剥 `__`、`destructiveHint` 优先、未知动词保守归写、重连后重检 `blocked`）；
+  - 修复 `oauth.rs`（非回环强制 `https://`、校验 RFC 9728/8414 `resource`/`issuer` 一致性、刷新优先锁定已缓存 `token_url`、校验浏览器打开 URL scheme、修复 macOS PKCE 回调阻塞模式与非回调路径容错、校验 `getrandom` 与回环 `redirect_uri`）。
+- **核心正确性与 CLI/CI 修复**：
+  - Webhook 停机/中断将未完成在途事件安全回退为 `queued`（保留 `payload`），`prune` 显式排除 `status = 'dead'`，真实失败路径补发 `webhook_failed` 告警，SQLite 启用 WAL，仅对 ACP 任务分配 `AcpRunner`，修复 `replace` 积压水位判定与 query string 剥离；
+  - 修复 `core::is_locked`（改用不抢锁探测或共享/进程内协调）、`every Nm` 槽位抖动容差与 `launchd StartCalendarInterval` 整分对齐、`jobs/` 文件名与 `"name"` 一致性校验、手工 `job run` 不污染定时槽位、断路器 `budget` 恢复清零、门控模板 `okron check` 干跑不写盘；
+  - 修复 ACP 常驻指纹（基于未展开的静态模板 + MCP 注册表摘要计算）、`service.rs` 转义与启停生命周期、`+0800` 时间戳解析、`--filter-action` 逗号分隔、CLI 帮助文案与示例、`sandbox status` 退出码、`hub.rs` 告警接入 `emit_alert`，以及 GitHub / Codeup CI 的测试与 `openspec validate --all --strict` 发版门禁。
+
+### 阶段 1（`v1.1.0-alpha`）：内部原语收敛与架构大瘦身（落地 1B + 2B）
+
+- **执行减法 1B（移除 `webhook_files.rs` 与归并重试）**：
+  - 删除 `src/webhook_files.rs` 及 `--webhook-fetch-files` / `--webhook-api-token-env` / `--webhook-api-base`，新增 `okron gate init github-pr-files` 官方门控模板；归并任务重试参数，消除双层重试相乘。
+- **执行减法 2B（彻底移除历史别名与 v0 遗产）**：
+  - 全局移除 `OKCRON_*` / `OKDO_*`、`~/.okcron` / `~/.okdokit`、`okcron` 安装软链；移除 `gate.rs` 的 v0 空输出/`exit 10`/`wakeAgent` 隐式分支，严格对齐 `gate-protocol`；清理 `mcp.rs` 与 OpenSpec 中残留的 `mcp export` / `{{mcp_config}}` 条文，重写 Rust 版 `docs/perf.md`。
+- **四大底层原语去重统一**：
+  1. **单一 `ProcessGroupRunner`**：统一封装 `setsid`、异步有界写 `stdin`、有界环形缓冲读 `stdout`/`stderr`、超时无条件 `killpg(SIGTERM -> SIGKILL)` 与进程组消亡确认，替换 `gate`、`agents`、`hub`、`core`、`jobs` 中分散的 5 套子进程代码（彻底根治管道死锁、孙进程泄漏与输出 OOM）；
+  2. **单一 `StreamableHttpTransport`**：合并 `hub.rs` 与 `broker.rs` 重复的 HTTP/SSE/Sampling 客户端栈，统一禁用重定向、响应总字节上限、标准多行 `data:` SSE 解析、`sampling` 次数/递归上限、`401` OAuth 自动刷新、`404` 会话自动重建、`HTTP DELETE` 会话释放与错误 URL 脱敏；
+  3. **单一 RAII `Flock` + 强类型定义模型**：合并 `core.rs` 两套文件锁并移除废弃 `_stale_s` 读盘逻辑；将 `Job` / `Agent` / `McpServer` 升级为 `serde` 强类型结构体单点校验，按模块职责拆分 3,000 行的 `src/cli.rs`；
+  4. **单遍流式日志扫描与持久化单调指标**：合并 3 处日志读取器为流式按行读取，引入轻量持久化累计计数消除 `metrics` 15 次全量读盘、SQLite 写事务副作用与日志轮转 counter 倒退，统一 `/metrics` 指标命名并仅导出已注册/真实门控指标。
+
+### 阶段 2（`v1.1.0`）：高 ROI 核心能力补强
+
+1. **任务级 MCP 按需挂载与唤醒前准入预检**（融合原 R1 + 替代 R2）
+   - `okron job add <name> ... [--mcp <s1,s2>] [--require-mcp <s1>]`：
+     - 任务仅向 Agent 暴露所声明的 MCP 上游（未指定时兼容默认全量），从源头消除无关工具 schema 膨胀与多余上游子进程开销；
+     - 对 `--require-mcp` 声明的必需上游，在唤醒 Agent 前（及 Hub 启动时）执行连通与凭据预检，不可用时直接 fail-closed 阻断唤醒并触发 `mcp_required_unavailable` 告警，不花冤枉 Token；非必需上游故障时返回脱敏降级提示。
+2. **凭据 Broker 纳管 stdio MCP 与调用方角色强约束**（原 R5 核心）
+   - `okron broker serve` 新增 `stdio_mcp` 托管与客户端/服务端双向 `peer_uid` 校验、整请求总超时及 `Drop` 槽位保护；
+   - Broker 升级为 **MCP 语义与调用方角色感知**：区分 `agent` 会话与门控 `call` 请求（结合运行期签发的任务级单次调用凭据而非可伪造的 `OKRON_JOB` 环境变量），在 Broker 侧直接强制执行只读/写授权策略，彻底打通 `gate_sandbox=auto` 下门控安全调用全部 stdio/HTTP MCP 的闭环。
+3. **`okron call` 大输出受控落盘**（轻量版 R3）
+   - `okron call` 支持 `--output <path>` / `--max-output <bytes>`（严格按 UTF-8 字节计量），超限时可选将完整 JSON 落盘至受 `runs prune` 自动回收的私有产物文件并在响应中返回路径与摘要，避免门控 JSON 比对因截断失效。
+
+### 阶段 3（`v1.2.0`）：企业级写边界与故障隔离加固
+
+1. **严格只读策略与工具级写白名单**（原 R7 前半）
+   - 新增 `strict_read_only` 配置（启用后凡未显式标注 `annotations.readOnlyHint == true` 或带 `destructiveHint == true` 的工具一律按写工具拦截）；
+   - 新增任务级 / Agent 级 `--mcp-write-allow <server__tool_glob>`，将原本粗粒度的整任务 `--allow-write` 收窄到具体工具白名单。
+2. **写操作“审计先落盘再执行”与残留进程槽位隔离**（轻量版 R6）
+   - 对所有外部写工具调用（`okron call --allow-write` 与 Hub 写工具转发），要求审计记录写入并 `fsync` 成功后才放行执行（`audit_unavailable` 时对写操作严格 fail-closed）；
+   - 当 `ProcessGroupRunner` 在 `SIGKILL` 后仍检测到进程组未完全消亡（`cleanup_unconfirmed`）时，自动废弃并隔离 `webhook serve` / `broker serve` 中对应的常驻会话槽位并告警，杜绝脏现场复用。
+
+---
+
+## 四、建议的 OpenSpec 实施序列
+
+| 顺序 | OpenSpec Change ID | 阶段 | 核心交付 |
 |---|---|---|---|
-| 1 | `add-mcp-required-tier-and-health-ledger` | R1 + R4 | `mcp-hub`、`job-scheduling`、`ops-observability` |
-| 2 | `add-compact-mcp-facade-and-artifact-spillover` | R2 + R3 | `mcp-hub`、`gate-tool-access`、`acp-runtime`、`ops-observability` |
-| 3 | `extend-broker-to-stdio-mcp` | R5 | `mcp-hub`、`gate-tool-access`、`cli-and-service` |
-| 4 | `add-process-quarantine-and-audit-fail-closed` | R6 | `acp-runtime`、`webhook-trigger`、`mcp-hub`、`ops-observability` |
-| 5 | `add-strict-write-policy-and-oob-approval` | R7 | `gate-tool-access`、`mcp-hub`、`cli-and-service` |
-| 6 | `add-codex-app-server-protocol` | R8 | `agent-harness`、`acp-runtime`、`webhook-trigger` |
+| 1 | `fix-security-boundaries-and-data-loss` | 阶段 0 (`v1.0.2`) | 沙箱/ACP/MCP/OAuth/Broker 安全漏洞清零 + Webhook 丢数据/调度/时间戳/CLI/CI 修复 |
+| 2 | `slim-legacy-and-unify-runtime-primitives` | 阶段 1 (`v1.1-alpha`) | 落地 1B（移除 `webhook_files.rs` + 新增门控模板）与 2B（清理三代旧别名/v0 遗产）+ 四大原语去重收敛 |
+| 3 | `add-job-mcp-scope-and-stdio-broker` | 阶段 2 (`v1.1.0`) | 任务级 `--mcp`/`--require-mcp` 唤醒前预检 + Broker stdio MCP 角色感知闭环 + `call` 大输出支持 |
+| 4 | `harden-write-policy-and-slot-quarantine` | 阶段 3 (`v1.2.0`) | `strict_read_only` + `mcp_write_allow` 工具级写白名单 + 写审计 `fsync` fail-closed + 槽位残留隔离 |
