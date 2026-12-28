@@ -351,6 +351,7 @@ okron call inbox list_new --args '{"limit":10}'
 
 ## 文档
 
+- 演进路线图：`docs/roadmap.md`
 - 规格与决策：`openspec/`
 - ACP 接入与权限：`docs/acp.md`
 - Provider 兼容矩阵：`docs/providers.md`
